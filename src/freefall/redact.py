@@ -30,6 +30,12 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # the value pattern below cannot eat the scheme and leave the token plain.
     (re.compile(r"(authorization\"?\s*[:=]\s*\"?" + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I),
      r"\1" + MARK),
+    # Authorization: a scheme not listed above. An unknown scheme cannot be
+    # told apart from the token, so nothing of the value survives (checking
+    # only the first word let a long scheme be eaten and its token stay).
+    (re.compile(r"(authorization\"?\s*[:=]\s*\"?)"
+                r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+", re.I),
+     r"\1" + MARK),
     # ?key=... &api_key=... &access_token=...
     (re.compile(r"([?&;](?:key|api[_-]?key|apikey|access[_-]?token|token|secret)=)[^&\s\"'<>]+", re.I), r"\1" + MARK),
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>

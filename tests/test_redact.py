@@ -137,3 +137,14 @@ def test_longest_extra_secret_wins_over_its_prefix():
     assert long not in out
     assert "4567890" not in out
     assert out == f"a {MARK} b"
+
+
+@pytest.mark.parametrize("scheme", ["CustomScheme", "Foo", "x"])
+def test_unknown_authorization_scheme_never_leaves_its_token(scheme):
+    # A scheme the scrubber does not know cannot be told apart from the token,
+    # so nothing of the value may survive (a long scheme used to be eaten
+    # itself, leaving the token plain).
+    token = "abcdef" + "1234567890" + "secret"  # synthetic, built at runtime
+    out = redact(f"upstream said Authorization: {scheme} {token} (401)")
+    assert token not in out
+    assert MARK in out
