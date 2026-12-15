@@ -8,6 +8,8 @@
   openai-compatible:<model> a local or self-hosted server; the key is optional
   deepseek:asr            DeepSeek /v1/tools/asr (one model, up to 120 s per request;
                           only when DeepSeek is the model, see cli.serve_notes)
+  parakeet:v3, canary:180m-flash, whisper:small, whisper:turbo
+                          a speech model on this computer, no key (audio/local_speech.py)
   fake:<text>             returns fixed text (tests)
 
 `stt_language` (config, `--stt-language`) is an ISO 639-1 code such as "es"
@@ -30,6 +32,7 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+from .local_speech import LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
 LOCAL_RATE = 16000  # what Whisper models take; resampling here keeps the server simple
@@ -350,9 +353,10 @@ class FakeSTT:
 
 
 def voice_stays_local(config: Config) -> bool:
-    """True when speech-to-text is the loopback Whisper server ("Voice stays
-    on this Mac"). Live mode, which streams the mic to its model, is refused then."""
-    return split_spec(config.stt)[0] == LOCAL_VENDOR
+    """True when speech-to-text is the loopback Whisper server or a speech
+    model the brain runs itself ("Voice stays on this Mac"). Live mode, which
+    streams the mic to its model, is refused then."""
+    return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
 
 
 def make_stt(spec: str, config: Config) -> STT:
@@ -366,6 +370,8 @@ def make_stt(spec: str, config: Config) -> STT:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
+    if is_local(spec):
+        return LocalTranscription(spec)
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")

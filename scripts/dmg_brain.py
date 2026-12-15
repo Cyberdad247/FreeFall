@@ -125,13 +125,25 @@ def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Extras the DMG brain ships with. local-stt: on-device speech (public #115);
+# shipped here, hashed in the lock, so nothing installs packages at runtime.
+BRAIN_EXTRAS = ("local-stt",)
+# What each shipped extra must import in the staged brain (smoke): a broken
+# speech engine then fails the build instead of the first on-device request.
+EXTRA_IMPORTS = {"local-stt": ("onnxruntime", "onnx_asr", "numpy")}
+
+
 def pinned(pyproject: Path, build: bool = False) -> dict[str, str]:
-    """Exact pins of the brain's runtime dependencies (name -> version), or
-    with build=True of its build backend (build-system.requires)."""
+    """Exact pins of the brain's runtime dependencies and BRAIN_EXTRAS (name ->
+    version), or with build=True of its build backend (build-system.requires)."""
     import tomllib
 
     data = tomllib.loads(pyproject.read_text())
-    deps = data["build-system"]["requires"] if build else data["project"]["dependencies"]
+    if build:
+        deps = data["build-system"]["requires"]
+    else:
+        extras = data["project"].get("optional-dependencies", {})
+        deps = data["project"]["dependencies"] + [d for name in BRAIN_EXTRAS for d in extras[name]]
     out = {}
     for d in deps:
         spec = d.split(";")[0].strip()
@@ -439,14 +451,35 @@ def leaks(app: Path, needles: list[bytes]) -> list[str]:
     return found
 
 
-def smoke(py: Path) -> None:
-    """The staged brain imports everything it needs with no outside Python."""
-    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")}
-    code = (
-        "import sys, freefall.cli, freefall.server, websockets, PIL, mss, objc, Quartz, AppKit, "
-        "ScreenCaptureKit, mcp, cryptography, pydantic_core; "
+SMOKE_IMPORTS = (
+    "sys",
+    "freefall.cli",
+    "freefall.server",
+    "websockets",
+    "PIL",
+    "mss",
+    "objc",
+    "Quartz",
+    "AppKit",
+    "ScreenCaptureKit",
+    "mcp",
+    "cryptography",
+    "pydantic_core",
+) + tuple(m for name in BRAIN_EXTRAS for m in EXTRA_IMPORTS[name])
+
+
+def smoke_code() -> str:
+    return (
+        f"import {', '.join(SMOKE_IMPORTS)}; "
         "assert sys.prefix.endswith('/brain/python'), sys.prefix; print(sys.version.split()[0])"
     )
+
+
+def smoke(py: Path) -> None:
+    """The staged brain imports everything it needs with no outside Python,
+    the shipped extras included."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")}
+    code = smoke_code()
     out = subprocess.run([py, "-I", "-B", "-c", code], capture_output=True, text=True, env=env, cwd="/")
     if out.returncode != 0:
         raise SystemExit(f"error: the staged brain did not import:\n{out.stderr[-2000:]}")

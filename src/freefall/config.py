@@ -66,7 +66,8 @@ CONFIG_PATHS = [
     CWD_CONFIG,
 ]
 # A config file in the working directory can ride along with a cloned repo.
-# It may not reroute API traffic or screen frames, pick which env vars are
+# It may not reroute API traffic, screen frames or voice (provider, stt,
+# live_provider, grounder, decider), pick which env vars are
 # read as keys, weaken the safety check, or choose a program to run (codex_bin).
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
@@ -88,6 +89,18 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # another company than the one the user chose.
         "provider",
         "stt",
+        # Live mode streams screen frames and the microphone to live_provider,
+        # and sends screen crops to the grounder.
+        "live_provider",
+        "grounder",
+        # Session logs and run records: a cloned repo must not turn logging on
+        # or point it into a folder it controls, where it could be committed.
+        "data_dir",
+        "runs_dir",
+        "log_sessions",
+        # Which display is captured, and the frame guard's allowed box.
+        "display",
+        "pointer_guard_box",
     }
 )
 
@@ -347,6 +360,20 @@ def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in data.items() if k not in dropped}
 
 
+def _only_adds_exclusions(cfg: Config, data: dict[str, Any]) -> dict[str, Any]:
+    """A working-directory config may hide more apps from capture, never fewer:
+    its exclude_bundle_ids joins the trusted list instead of replacing it (an
+    empty list would otherwise show a password manager in frames again)."""
+    out = {}
+    for key, value in data.items():
+        if str(key).replace("-", "_") == "exclude_bundle_ids":
+            trusted = cfg.exclude_bundle_ids
+            more = _checked("exclude_bundle_ids", trusted, value)
+            value = trusted + [b for b in more if b not in trusted]
+        out[key] = value
+    return out
+
+
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
@@ -354,10 +381,10 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if path is None and not p.is_file():
             continue
         try:
-            with p.open("rb") as fh:
-                data = tomllib.load(fh)
+            # Windows PowerShell 5.1 writes a leading BOM with -Encoding UTF8.
+            data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
-                data = _untrusted(data)
+                data = _only_adds_exclusions(cfg, _untrusted(data))
             _apply(cfg, data)
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)

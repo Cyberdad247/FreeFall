@@ -5,8 +5,10 @@ import json
 import math
 import struct
 import sys
+import time
 import unicodedata
 import uuid
+from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import asdict
 from io import BytesIO
@@ -14,6 +16,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -33,6 +36,7 @@ from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
+ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
@@ -173,6 +177,11 @@ class Session:
         self.stopping = False
         self.stopped = set()
         self.state = {}
+        self.state_t = 0.0  # monotonic time of the last client.state
+        # When and after which command a line last moved keyboard focus
+        # (SessionBrain); a focus report older than that does not count.
+        self.focus_moved_t = 0.0
+        self.focus_moved_serial = 0
         self.held = set()
         self.status = "Listening"
         self.fresh_after = None
@@ -193,7 +202,16 @@ class Session:
         self.platform = None
         self.last_error = None
         self.capabilities = set()
-        self.acted = []  # (t, verb, line) for every acknowledged mutating command
+        # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
+        # only: the lines hold typed text, and benches read just their own run.
+        self.acted: deque[tuple] = deque(maxlen=ACTION_TIMES_KEPT)
+        # Per acknowledged mutating command, session-clock marks for benches:
+        # frame_t (the frame it was planned on reached the brain), decided_t
+        # (the brain had the command), posted_t (the client posted the input,
+        # mapped from the client clock), acked_t (the result came back).
+        # Only the newest ACTION_TIMES_KEPT: the lines hold typed text, and a
+        # long session must not keep all of it in memory.
+        self.action_times: deque[dict] = deque(maxlen=ACTION_TIMES_KEPT)
         self.media_seq = 0
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
@@ -425,6 +443,9 @@ class Session:
                 message=f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
+        except LocalSpeechError as exc:
+            self.last_error = str(exc)
+            await self.emit("error", code="audio", message=str(exc))
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit("error", code="audio", message="Cannot transcribe or start task")
@@ -459,8 +480,16 @@ class Session:
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
-                if not self.audio or self.transcription and not self.transcription.done():
-                    raise ValueError("missing audio or busy")
+                # Both are ordinary at the talk keys, not protocol errors: a
+                # tap shorter than the mic's start-up sends no PCM, and a
+                # second utterance can end while the first is transcribing.
+                if self.transcription and not self.transcription.done():
+                    self.audio.clear()  # never prepend it to the next utterance
+                    await self.emit("error", code="audio_busy", message="Still transcribing, try again")
+                    return
+                if not self.audio:
+                    await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+                    return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
@@ -478,7 +507,11 @@ class Session:
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
                     raise ValueError("invalid held keys")
+                # A report without ax_focus means nothing is focused (or the
+                # client cannot tell): never keep an older focus.
+                self.state.pop("ax_focus", None)
                 self.state.update(d)
+                self.state_t = time.monotonic()
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True
                     if not self.consent and self.mode == "drive":
@@ -507,7 +540,7 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
-                await self.live_start(d.get("provider"))
+                await self.live_start(d.get("provider"), speak=d.get("speak") is True)
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -637,7 +670,10 @@ class Session:
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
-        state_hint = {k: v for k, v in self.state.items() if k != "drive_consent"}
+        # ax_focus (app text: a name and dialog text) is for the safety gate
+        # only; the planner sees the app through the screenshot and the
+        # element table. drive_consent is not the planner's business either.
+        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
@@ -856,7 +892,7 @@ class Session:
         await self.label("Listening")
 
     # ------------------------------------------------------------- live mode
-    async def live_start(self, provider=None):
+    async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
 
         if self.live is not None or self.guard_tripped():
@@ -884,7 +920,7 @@ class Session:
         decider = get_decider(cfg.decider, cfg)
         elements = self.elements if self.target_app and not self.local else None
         resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
-        agent = LiveAgent(self, backend, resolver, decider)
+        agent = LiveAgent(self, backend, resolver, decider, speak=speak)
         try:
             await agent.start()
         except Exception:

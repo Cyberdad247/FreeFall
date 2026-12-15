@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import aclosing
 from pathlib import Path
+from typing import TextIO
 
 from . import __version__
 from .config import Config, ConfigError, load_config, split_spec
@@ -73,6 +74,9 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "parakeet",
+        "canary",
+        "whisper",
     }:
         return None
     if vendor == "structured":
@@ -518,8 +522,10 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     codex = (find or chatgpt.find_codex)(cfg)
     selected = split_spec(cfg.provider)[0] in ("chatgpt", "codex")
     if not codex:
-        if issue := chatgpt.ownership_issue():
-            return "Codex CLI not found (ownership checks unavailable)", issue if selected else None
+        if chatgpt.ownership_issue():
+            line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
+            fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
+            return line, fix if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
             chatgpt.INSTALL_HINT if selected else None,
@@ -893,6 +899,12 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
+    if args.voice or args.voice_file:
+        from .audio import local_speech
+
+        if local_speech.is_local(cfg.stt) and (why := local_speech.problem(cfg.stt)):
+            print(f"error: {why}", file=sys.stderr)
+            return 2
     if args.live:
         if split_spec(cfg.provider)[0] == "fake":
             print(
@@ -927,6 +939,14 @@ def cmd_replay(args) -> int:
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
 
+    def emit(text: str, *, file: TextIO = sys.stdout) -> None:
+        # Redirected Windows streams may use a code page that can't represent the log.
+        try:
+            print(text, file=file)
+        except UnicodeEncodeError:
+            safe = text.encode(file.encoding, errors="backslashreplace").decode(file.encoding)
+            print(safe, file=file)
+
     path = Path(args.run)
     if path.is_dir():
         latest = max(
@@ -935,7 +955,7 @@ def cmd_replay(args) -> int:
             default=None,
         )
         if latest is None:
-            print(f"no runs in {path}")
+            emit(f"no runs in {path}")
             return 1
         path = latest
     events = []
@@ -945,36 +965,35 @@ def cmd_replay(args) -> int:
             events.append(event)
     except RunRecordError as exc:
         if not exc.unterminated or not events:
-            print(f"cannot replay {path}: {exc}", file=sys.stderr)
+            emit(f"cannot replay {path}: {exc}", file=sys.stderr)
             return 1
         incomplete = True
-        print(
+        emit(
             f"warning: {path}: {exc} at the end of the log; showing complete records only",
             file=sys.stderr,
         )
     except OSError as exc:
-        print(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
+        emit(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
         return 1
     timings = []
-    print(f"replay {path}")
+    emit(f"replay {path}")
     for ev in events:
         kind = ev["type"]
         if kind == "session":
-            print(f"session: provider={ev.get('provider')} decider={ev.get('decider')} live={ev.get('live')}")
+            emit(f"session: provider={ev.get('provider')} decider={ev.get('decider')} live={ev.get('live')}")
         elif kind == "turn":
-            print(f"[{ev['t']:7.3f}] turn {ev['turn']} frame #{ev['frame_seq']}")
+            emit(f"[{ev['t']:7.3f}] turn {ev['turn']} frame #{ev['frame_seq']}")
         elif kind == "turn_done":
             for line in (ev.get("text") or "").splitlines():
                 if line.strip():
-                    print(f"           | {line}")
+                    emit(f"           | {line}")
         elif kind == "timing":
             fields = {k: ev.get(k) for k in ActionTiming.__dataclass_fields__}
             timings.append(ActionTiming(**fields))
         elif kind == "run_done":
-            print(f"[{ev['t']:7.3f}] {ev['status']}: {ev.get('summary', '')}")
+            emit(f"[{ev['t']:7.3f}] {ev['status']}: {ev.get('summary', '')}")
     if timings:
-        print()
-        print(timing_table(timings))
+        emit("\n" + timing_table(timings))
     return 1 if incomplete else 0
 
 
@@ -1090,7 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
         "--stt",
-        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe or deepseek:asr, or "
+        help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe, deepseek:asr, or parakeet:v3 or "
         "whisper-local to keep the audio on this Mac (setup: the README section Voice that stays on your Mac)",
     )
     r.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
@@ -1138,6 +1157,11 @@ def build_parser() -> argparse.ArgumentParser:
     lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")
     lb.add_argument("--runs", type=int, default=10)
     lb.add_argument("--modes", default="live,planner", help="comma list: live, planner")
+    lb.add_argument(
+        "--clients",
+        default="headless",
+        help="comma list: headless, overlay (the client with the companion overlay the app shows)",
+    )
     lb.add_argument("--live-provider", default="gemini-live:gemini-4-live")
     lb.add_argument(
         "--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop"
@@ -1161,6 +1185,15 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.set_defaults(func=cmd_serve)
+    speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
+    speech.add_argument("action", choices=["install", "status", "remove"])
+    speech.add_argument(
+        "model",
+        nargs="?",
+        default="parakeet:v3",
+        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+    )
+    speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1269,6 +1302,12 @@ def cmd_serve(args):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
+    from .audio import local_speech
+
+    if local_speech.is_local(cfg.stt):
+        if why := local_speech.problem(cfg.stt):
+            print(f"note: push to talk will not work yet. {why}", flush=True)
+        local_speech.preload(cfg.stt)
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -1300,6 +1339,57 @@ def cmd_serve(args):
         raise
     except KeyboardInterrupt:
         return 0
+
+
+def cmd_speech_model(args):
+    """Short lines Freefall.app reads. status: "unavailable" (wrong Python), or
+    "needs-runtime" if the local-stt extra is missing, then "<spec>
+    ready|missing" per model. install: "progress 0.42" lines, then "ready"
+    or "error <why>". The local-stt extra ships with the brain; nothing here
+    installs Python packages."""
+    import signal
+    import threading
+
+    from .audio import local_speech
+
+    if args.action == "remove":
+        local_speech.remove(args.model)
+        print("missing", flush=True)
+        return 0
+    runtime = local_speech.runtime_available()
+    if args.action == "status":
+        if not local_speech.python_supported():
+            print("unavailable", flush=True)
+            print(local_speech.UNSUPPORTED, file=sys.stderr)
+            return 0
+        if not runtime:
+            print("needs-runtime", flush=True)
+        for spec in local_speech.MODELS:
+            print(spec, "ready" if runtime and local_speech.installed(spec) else "missing", flush=True)
+        return 0
+    # Cancel in the app is a SIGTERM: exit through the cleanup, which deletes
+    # the partial file.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    shown = -1
+
+    def progress(p):
+        nonlocal shown
+        if int(p * 100) > shown:
+            shown = int(p * 100)
+            print(f"progress {p:.2f}", flush=True)
+
+    try:
+        if not local_speech.python_supported():
+            raise local_speech.LocalSpeechError(local_speech.UNSUPPORTED)
+        if not runtime:
+            raise local_speech.LocalSpeechError(local_speech.NO_RUNTIME)
+        local_speech.install(args.model, progress)
+    except local_speech.LocalSpeechError as exc:
+        print(f"error {exc}", flush=True)
+        return 1
+    print("ready", flush=True)
+    return 0
 
 
 def cmd_mcp(args):

@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
@@ -71,6 +71,12 @@ impl D3d {
         .map_err(err("D3D11 device"))?;
         let device = device.ok_or("capture: no D3D11 device")?;
         let context = context.ok_or("capture: no D3D11 context")?;
+        // The frame pools are free-threaded: Windows uses this device from its
+        // capture thread while ours copies and maps on the immediate context.
+        // The immediate context is not thread-safe on its own.
+        let guard: ID3D11Multithread = context.cast().map_err(err("D3D11 multithread"))?;
+        // SAFETY: a valid context; the call only sets a flag.
+        let _ = unsafe { guard.SetMultithreadProtected(true) };
         let dxgi: IDXGIDevice = device.cast().map_err(err("DXGI device"))?;
         // SAFETY: a valid DXGI device.
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
@@ -102,8 +108,16 @@ impl D3d {
             let w = (size.Width.max(1) as u32).min(desc.Width);
             let h = (size.Height.max(1) as u32).min(desc.Height);
             let pitch = mapped.RowPitch as usize;
-            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h as usize);
-            let img = Bgra::from_rows(w, h, pitch, bytes);
+            let row = w as usize * 4;
+            // D3D11 guarantees `pitch` bytes per row except the last, which
+            // may end right after its pixels: never claim more than that.
+            let img = if mapped.pData.is_null() || h == 0 || row == 0 || pitch < row {
+                Err("capture: short texture readback".into())
+            } else {
+                let len = pitch * (h as usize - 1) + row;
+                let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+                Bgra::from_rows(w, h, pitch, bytes)
+            };
             self.context.Unmap(&staging, 0);
             img
         }

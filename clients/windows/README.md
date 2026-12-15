@@ -16,6 +16,12 @@ running instance of that app (pid plus process creation time). The client
 prints what it shares before the first frame, and Windows draws its yellow
 capture border around it while the run lasts. Esc twice stops everything.
 
+Command results and replies go to stdout. The exit status is 0 when the task
+is done, when you stopped it with Esc twice, or when there was no `--text`
+(a connection check); 1 when the brain stopped the task, `--seconds` ran out
+first or the run failed (no brain, for one), with the reason on stderr; 2 for bad arguments, including a blank
+`--text`. The Linux client (`freefall-linux`) shares this runner.
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |
@@ -94,7 +100,7 @@ it from this checkout with its exactly pinned dependencies (wheels only), and
 ships: the client is built with `--remap-path-prefix` for the checkout and
 the cargo home, pip installs with `--no-compile`, `direct_url.json` and the
 `Scripts\` launchers are removed, byte-code is compiled once with
-`compileall -s <stage> -p brain\python --invalidation-mode unchecked-hash`,
+`python -B -m compileall -f -s <stage> -p brain\python --invalidation-mode unchecked-hash`,
 the brain runs with `-B`, and the build fails if any staged file still names
 the checkout, the stage folder or the cargo home. It builds a file; it does
 not sign, upload or publish. The `windows-msi` CI job runs it when the

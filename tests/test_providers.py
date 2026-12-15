@@ -232,6 +232,62 @@ def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, mo
     assert explicit.stt == "deepseek:asr" and explicit.provider == "deepseek:deepseek-flash"
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        # Live mode streams screen frames and the microphone to this company.
+        ("live_provider", "openai-realtime:gpt-realtime"),
+        # The grounder gets screen crops to find what Live points at.
+        ("grounder", "openrouter:some/other-model"),
+        # Session logs and run records must not land in a folder the repo
+        # controls, where they could be committed and pushed.
+        ("data_dir", "repo-data"),
+        ("runs_dir", "repo-runs"),
+        ("log_sessions", True),
+        # Which display is captured, and the frame guard's allowed box.
+        ("display", 2),
+        ("pointer_guard_box", "0,0,4000,4000"),
+    ],
+)
+def test_working_folder_config_cannot_pick_where_frames_voice_or_logs_go(tmp_path, monkeypatch, capsys, key, value):
+    import freefall.config as config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(f"FREEFALL_{key.upper()}", raising=False)
+    literal = "true" if value is True else str(value) if isinstance(value, int) else f'"{value}"'
+    (tmp_path / "freefall.toml").write_text(f"max_turns = 3\n{key} = {literal}\n", encoding="utf-8")
+    cfg = load_config()
+    assert cfg.max_turns == 3  # harmless settings still apply
+    assert getattr(cfg, key) == getattr(Config(), key)
+    assert f"ignoring {key} from ./freefall.toml" in capsys.readouterr().err
+    # An explicit --config path keeps full trust.
+    assert getattr(load_config(tmp_path / "freefall.toml"), key) == value
+
+
+@pytest.mark.parametrize(
+    "cwd_list, expected",
+    [
+        ("[]", ["com.1password.app", "com.bank.app"]),  # cannot wipe the user's exclusions
+        ('["com.bank.app", "com.chat.app"]', ["com.1password.app", "com.bank.app", "com.chat.app"]),  # adds only
+    ],
+)
+def test_working_folder_config_only_adds_capture_exclusions(tmp_path, monkeypatch, cwd_list, expected):
+    import freefall.config as config
+
+    user = tmp_path / "user.toml"
+    user.write_text('exclude_bundle_ids = ["com.1password.app", "com.bank.app"]\n', encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FREEFALL_EXCLUDE_BUNDLE_IDS", raising=False)
+    (tmp_path / "freefall.toml").write_text(f"exclude_bundle_ids = {cwd_list}\n", encoding="utf-8")
+    assert load_config().exclude_bundle_ids == expected
+    # An explicit --config path keeps full trust: it replaces the list.
+    assert load_config(tmp_path / "freefall.toml").exclude_bundle_ids == (
+        [] if cwd_list == "[]" else ["com.bank.app", "com.chat.app"]
+    )
+
+
 def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
     cfg = Config()

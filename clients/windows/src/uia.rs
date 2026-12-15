@@ -33,7 +33,8 @@ pub fn role(control_type: i32) -> &'static str {
     use control::*;
     match control_type {
         BUTTON | SPLIT_BUTTON => "button",
-        EDIT | DOCUMENT => "field",
+        EDIT => "field",
+        DOCUMENT => "document", // a whole page or document: not a text field for the focus floor
         HYPERLINK => "link",
         TAB_ITEM => "tab",
         MENU_ITEM => "menuitem",
@@ -241,7 +242,7 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>) -> Res
         return Err("bad_command: secure text fields are never read or typed by element".into());
     }
     let p = e.patterns;
-    let field = matches!(role(e.control_type), "field" | "combobox");
+    let field = matches!(role(e.control_type), "field" | "combobox" | "document");
     Ok(match action {
         AxAction::Focus => UiaAct::Focus,
         AxAction::Press if p.invoke => UiaAct::Invoke,
@@ -262,6 +263,14 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>) -> Res
 mod tests {
     use super::*;
     use freefall_client_core::privacy::element_table;
+
+    #[test]
+    fn a_document_is_not_a_text_field() {
+        // The brain treats "field" as a text field that keeps focus; a
+        // Document is a whole web page or document.
+        assert_eq!(role(control::DOCUMENT), "document");
+        assert_eq!(role(control::EDIT), "field");
+    }
 
     #[test]
     fn maps_controls_and_never_lists_password_fields_or_other_processes() {

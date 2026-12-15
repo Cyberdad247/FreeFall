@@ -26,7 +26,7 @@ from typing import Any
 from PIL import Image, ImageChops
 
 from .. import draw
-from ..commands import POINTER, Command, Rejected, parse_line
+from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
@@ -105,7 +105,12 @@ TOOLS = [
     ),
 ]
 
-REF = re.compile(r'@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
+_VERB = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?([A-Za-z_]+)\b")
+REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
+# Lines whose @"target" / @tN become coordinates: pointer actions, and
+# Guide's `point` (it shows a place, never acts), whose target is only the
+# word right after it: `point "instruction"` is text and stays verbatim.
+REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
 
 
@@ -231,6 +236,7 @@ class LiveAgent:
         keepalive_s: float = 60.0,
         idle_gap_s: float = 3.0,
         busy_hold_s: float = 4.0,
+        speak: bool = False,
     ):
         self.s = session
         self.backend = backend
@@ -242,6 +248,9 @@ class LiveAgent:
         # speaks or the agent acts, one frame per `idle_gap_s` otherwise.
         self.idle_gap_s = idle_gap_s
         self.busy_hold_s = busy_hold_s
+        # Spoken replies are opt-in: the model's voice goes to the client only
+        # when it asked for it (live.start speak: true); transcripts always do.
+        self.speak = speak
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -399,7 +408,8 @@ class LiveAgent:
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            await s.emit_media(3, ev.audio)
+            if self.speak:
+                await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
@@ -480,33 +490,50 @@ class LiveAgent:
 
     async def _resolve_line(self, line: str) -> tuple[str | None, str | None]:
         """Replace @"target" / @tN with coordinates. Returns (line, error)."""
-        m = REF.search(line)
-        if m:
-            desc = m.group(1) or m.group(2)
-            if desc:
-                f = await self.resolver.find(desc)
-                if f is None:
-                    return None, f"could not find {desc!r} on screen"
-                self._ref(f)
-            else:
-                f = self.refs.get(m.group(3))
-                if f is None:
-                    return None, f"unknown ref {m.group(3)}"
-            return line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :], None
+        m_verb = _VERB.match(line)
+        verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
+        resolved = line
+        if verb in REF_VERBS and REF.search(resolved):
+            parts: list[str] = []
+            pos = 0
+            target_at = len(line) - len(line[m_verb.end() :].lstrip())
+            for m in REF.finditer(resolved):
+                if verb == "point" and m.start() != target_at:
+                    continue
+                parts.append(resolved[pos : m.start()])
+                desc = m.group(1) or m.group(2)
+                if desc:
+                    f = await self.resolver.find(desc)
+                    if f is None:
+                        return None, f"could not find {desc!r} on screen"
+                    self._ref(f)
+                else:
+                    f = self.refs.get(m.group(3))
+                    if f is None:
+                        return None, f"unknown ref {m.group(3)}"
+                parts.append(f"{f.x} {f.y}")
+                pos = m.end()
+            parts.append(resolved[pos:])
+            resolved = "".join(parts)
         frame = self.s.ring.newest()
-        p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
+        p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
             return None, f"not a command: {line!r}"
         if p.verb in POINTER:
-            x, y = p.args.get("x", p.args.get("x1")), p.args.get("y", p.args.get("y1"))
-            near = any(
-                abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
+            pts = (
+                [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
+                if p.verb == "drag"
+                else [(p.args["x"], p.args["y"])]
             )
-            if not near:
-                return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
-        return line, None
+            for x, y in pts:
+                near = any(
+                    abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
+                )
+                if not near:
+                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+        return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):

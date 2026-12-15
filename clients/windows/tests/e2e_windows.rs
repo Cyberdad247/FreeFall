@@ -308,11 +308,15 @@ fn full_screen_capture_sends_the_primary_display() {
     if !enabled() {
         return;
     }
+    // Each step is logged first, so a crash in native code names its call.
+    eprintln!("capture e2e: backends");
     win::init().unwrap();
     let mut b = win::backends(None).unwrap();
     let bounds = b.capture.display_bounds(1).unwrap();
+    eprintln!("capture e2e: display 1 is {bounds:?}, grabbing");
     let plan = privacy::plan_capture(&CaptureScope::FullScreen { display: 1 }, bounds, &[]).unwrap();
     let f = b.capture.grab(1, &plan).unwrap();
+    eprintln!("capture e2e: frame {}x{}", f.width, f.height);
     assert_eq!(&f.jpeg[..2], &[0xFF, 0xD8]);
     assert_eq!(f.owner, None);
     assert!(f.width as f64 <= bounds[2] && f.width <= 1920 && f.height > 0);

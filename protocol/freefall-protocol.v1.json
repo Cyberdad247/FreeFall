@@ -249,7 +249,8 @@
                     "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
         "drive_consent": {"type": "boolean"},
         "ax_focus": {"type": "object", "required": ["role", "title"], "additionalProperties": false,
-                     "properties": {"role": {"type": "string"}, "title": {"type": "string"}}}
+                     "description": "The focused element of the target app (the frontmost app without a target): what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value.",
+                     "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}}
       },
       "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}}]
     },
@@ -271,8 +272,11 @@
     "LiveStart": {
       "x-events": ["live.start"], "x-direction": "client-to-brain", "x-swift": "LiveStart",
       "type": "object", "additionalProperties": false,
-      "properties": {"provider": {"type": ["string", "null"]}},
-      "examples": [{}]
+      "properties": {
+        "provider": {"type": ["string", "null"]},
+        "speak": {"type": ["boolean", "null"], "description": "Play the live model's voice. Spoken replies are opt-in: anything but true keeps it silent (transcripts still arrive)."}
+      },
+      "examples": [{}, {"provider": "gemini-live", "speak": true}]
     },
     "AXElement": {
       "x-swift": "AXElementInfo", "x-direction": "client-to-brain",
@@ -287,6 +291,9 @@
         "id": {"type": "string"},
         "value": {"type": "string"},
         "enabled": {"type": "boolean"},
+        "help": {"type": "string", "description": "AX help text (tooltip)."},
+        "ancestor": {"type": "string", "description": "For an element with no name: its nearest named ancestor (not a window)."},
+        "dialog": {"type": "string", "description": "The title and text of the sheet, dialog or alert the element sits in."},
         "x": {"type": "integer"}, "y": {"type": "integer"}, "w": {"type": "integer"}, "h": {"type": "integer"}
       },
       "examples": [{"n": 2, "role": "field", "placeholder": "Search", "enabled": false, "x": 10, "y": 20, "w": 200, "h": 24}]

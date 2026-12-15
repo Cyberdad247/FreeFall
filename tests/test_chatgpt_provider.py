@@ -114,6 +114,10 @@ def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
     assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path / "x") == str(exe)
 
 
+def unexpected_status(_):
+    pytest.fail("doctor must not probe Codex login status")
+
+
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
@@ -122,17 +126,17 @@ def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(exe.parent))
     monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
 
-    def unexpected_status(_):
-        pytest.fail("doctor must not run the CLI")
-
     assert chatgpt.find_codex() is None
     assert chatgpt.trusted_executable(exe) is None
     line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
-    assert "ownership" in line and fix is None
+    assert "lookup skipped" in line and "ownership" in line and "not found" not in line
+    assert fix is None
     cfg = Config(provider="codex:", codex_bin=str(exe))
     assert chatgpt.find_codex(cfg) is None
-    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
-    assert "ownership" in line and fix and "provider" in fix
+    selected_line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert selected_line == line
+    assert fix and "Choose another provider" in fix and "could not find" not in fix
+    assert chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status) == (line, fix)
     with pytest.raises(ProviderError, match="ownership"):
         collect(get_provider("codex:", cfg))
 
@@ -216,12 +220,13 @@ def test_doctor_with_a_hostile_path_runs_nothing(tmp_path, monkeypatch):
     exe.write_text(f"#!/bin/sh\ntouch {marker}\necho Logged in using ChatGPT\n", encoding="utf-8")
     exe.chmod(0o755)
     monkeypatch.chdir(work)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "nobody")
+    monkeypatch.setattr(chatgpt, "_candidate_dirs", lambda home: [])  # exercise only PATH
+    expected = "lookup skipped" if chatgpt.ownership_issue() else "not found"
     for path in [".", ""]:
         monkeypatch.setenv("PATH", path)
         monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
-        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"))
-        assert "not found" in line
+        line, _ = chatgpt_plan_check(Config(provider="chatgpt:"), status=unexpected_status)
+        assert expected in line
     assert not marker.exists()
 
 
@@ -247,7 +252,7 @@ def test_login_status_runs_only_the_cli(codex):
     assert env <= chatgpt._ENV_KEEP | {"PATH"} | {k for k in env if k.startswith("LC_")}
 
 
-def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
+def test_doctor_reports_presence_and_sign_in_without_tokens(codex):
     cfg = Config(provider="chatgpt:", codex_bin=codex.exe)
     line, fix = chatgpt_plan_check(cfg)
     assert "signed in with ChatGPT" in line and codex.exe in line and fix is None
@@ -257,10 +262,17 @@ def test_doctor_reports_presence_and_sign_in_without_tokens(codex, monkeypatch):
     codex.mode("signed-out")
     line, fix = chatgpt_plan_check(cfg)
     assert "not signed in" in line and "codex login" in fix
-    line, fix = chatgpt_plan_check(Config(provider="openai:gpt-6-luna"), find=lambda cfg: None)
-    assert "not found" in line and fix is None  # optional when not selected
-    line, fix = chatgpt_plan_check(Config(provider="chatgpt:"), find=lambda cfg: None)
-    assert fix and "never" not in fix and "Install it yourself" in fix
+
+
+@pytest.mark.parametrize("provider", ["fake:demo", "chatgpt:", "codex:"])
+def test_doctor_missing_cli_with_ownership_checks(monkeypatch, provider):
+    monkeypatch.setattr(chatgpt, "ownership_issue", lambda: None)
+    line, fix = chatgpt_plan_check(Config(provider=provider), find=lambda cfg: None, status=unexpected_status)
+    assert "Codex CLI not found" in line and "ownership" not in line
+    if provider == "fake:demo":
+        assert fix is None
+    else:
+        assert fix == chatgpt.INSTALL_HINT and "Install it yourself" in fix and "never" not in fix
 
 
 def test_chatgpt_needs_no_api_key_and_no_model():

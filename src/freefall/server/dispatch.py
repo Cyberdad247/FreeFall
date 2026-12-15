@@ -11,6 +11,7 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..elements import _clean_text
 from ..safety.gate import SafetyGate
 
 
@@ -98,13 +99,21 @@ class WireGate(SafetyGate):
         s = self.s
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
+        # A floor on the target names what the line lands on: `press space
+        # (button "Delete selected")`, `press #2 (button "OK" in dialog ...)`.
+        target = (
+            verdict.reason.removeprefix("target is ")
+            if verdict.reason.startswith("target is ")
+            else (verdict.reason if verdict.reason.startswith("the focused element") else "")
+        )
+        what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         approved = await s.request(
             key,
             "confirm.request",
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=describe_command(cmd) + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
         await s.label("Working")
@@ -193,12 +202,23 @@ class WireSink(Executor):
                 return ExecResult(cmd, error="no element table")
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
+        decided = s.clock.now()
         await s.label("Working")
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
-            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+            acked = s.clock.now()
+            s.acted.append((acked, cmd.verb, cmd.raw))
+            s.action_times.append(
+                dict(
+                    line=cmd.raw,
+                    frame_t=frame.t,
+                    decided_t=decided,
+                    posted_t=client_to_session(reply.get("at"), s.ring.newest()),
+                    acked_t=acked,
+                )
+            )
         if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:
             # The picture replaced whatever the user had copied: say so, once per task.
             self.clipboard_said = True
@@ -223,6 +243,14 @@ RECOVERY_HINTS = {
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+
+
+def _cmd_serial(cmd_id) -> int:
+    """c_000000000012 -> 12; 0 for anything else (no command run yet)."""
+    if isinstance(cmd_id, str) and cmd_id.startswith("c_") and cmd_id[2:].isdigit() and len(cmd_id) <= 24:
+        return int(cmd_id[2:])
+    return 0
 
 
 def recoverable(error, mode):
@@ -230,6 +258,16 @@ def recoverable(error, mode):
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
     return RECOVERY_HINTS.get(error.split(":")[0].strip())
+
+
+def client_to_session(at, frame):
+    """A client-clock time on the session clock, offset by the newest frame
+    (its client timestamp vs when it reached the brain; on loopback the
+    upload time, a few ms, is the error). None without both."""
+    client_ts = frame.meta.get("client_ts") if frame is not None else None
+    if not isinstance(at, (int, float)) or not isinstance(client_ts, (int, float)):
+        return None
+    return at + (frame.t - client_ts)
 
 
 class SessionBrain(Brain):
@@ -241,6 +279,48 @@ class SessionBrain(Brain):
         name = self.executor.s.state.get("frontmost_app")
         return name if isinstance(name, str) else None
 
+    def _note_focus_moved(self):
+        # Kept on the session, not this brain: each task (and each Insert)
+        # gets a new brain, and the client's report may predate any of them.
+        super()._note_focus_moved()
+        s = self.executor.s
+        s.focus_moved_t = self._focus_moved_t
+        s.focus_moved_serial = s.serial
+
+    def client_focus(self):
+        """The focused element of the target app (the frontmost app without
+        one) from the client's last client.state `ax_focus`: {role, title,
+        context?}, where context is the title and text of the dialog around
+        it. Untrusted app text, read only by the safety gate.
+
+        None when the report may predate the last line that moved focus.
+        `after_cmd` names the last command the client had run when it started
+        reading focus; a focus-moving line with a later id makes the report
+        stale however recently it arrived (a slow read reports old focus).
+        A report without `after_cmd` counts only before any line moved focus.
+        Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
+        that line ran."""
+        s = self.executor.s
+        if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
+            return None
+        f = s.state.get("ax_focus")
+        if not isinstance(f, dict):
+            return None
+        after = _cmd_serial(f.get("after_cmd"))
+        if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
+            # Older than the last focus move, or naming a command this
+            # session never sent (c_999999999999): not a report to trust.
+            return None
+        role, title, context = (_clean_text(f.get(k)) for k in ("role", "title", "context"))
+        if not role:
+            return None
+        el = {"role": role[:64]}
+        if title:
+            el["title"] = title
+        if context:
+            el["dialog"] = context
+        return el
+
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
@@ -248,7 +328,8 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
-        if self.interrupted.is_set() or self.killswitch.stopped:
+        if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
+            self._not_run(cmd)
             if assessment:
                 assessment.cancel()
             return

@@ -149,9 +149,65 @@ public enum LiveProviders {
     }
 }
 
+/// A speech model the brain can run on this Mac (src/freefall/audio/local_speech.py).
+public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
+    public let id: String  // the brain's --stt spec
+    public let name: String
+    public let size: String
+    public let note: String
+
+    public static let all: [LocalSpeechModel] = [
+        .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
+              note: "Recommended. Accurate and quick, 25 European languages."),
+        .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
+              note: "Fastest, but misses more words. Uses your Mac's language: French, English, German or Spanish."),
+        .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
+              note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
+        .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
+              note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
+    ]
+
+    /// The saved choice, or nil (cloud) when it names no model here.
+    public static func named(_ id: String?) -> LocalSpeechModel? { all.first { $0.id == id } }
+
+    /// `speech-model status` lines: "<spec> ready" or "<spec> missing".
+    public static func status(line: String) -> (id: String, state: SpeechModelState)? {
+        let parts = line.split(separator: " ").map(String.init)
+        guard parts.count == 2, named(parts[0]) != nil, let s = SpeechModelState(line: parts[1]) else { return nil }
+        return (parts[0], s)
+    }
+}
+
+/// One line of `freefall speech-model install` output.
+public enum SpeechModelState: Equatable, Sendable {
+    case checking, unavailable, missing, ready
+    case downloading(Double)
+    case failed(String)
+
+    public init?(line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+        switch parts.first {
+        case "unavailable": self = .unavailable
+        case "missing": self = .missing
+        case "ready": self = .ready
+        case "progress":
+            guard parts.count == 2, let p = Double(parts[1]) else { return nil }
+            self = .downloading(min(1, max(0, p)))
+        case "error": self = .failed(parts.count == 2 ? parts[1] : "The speech model could not be installed.")
+        default: return nil
+        }
+    }
+}
+
 public struct LiveStart: Codable, Equatable, Sendable {
     public var provider: String?
-    public init(provider: String? = nil) { self.provider = provider }
+    /// Play the live model's voice. Spoken replies are opt-in: the brain sends
+    /// no voice unless this is true.
+    public var speak: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil) {
+        self.provider = provider
+        self.speak = speak
+    }
 }
 
 public struct LiveState: Codable, Equatable, Sendable {
@@ -194,10 +250,20 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
     public var n: Int?
     /// false when the element is disabled (`ax.elements` only; omitted when enabled).
     public var enabled: Bool?
+    /// AX help text (tooltip): the name of many icon buttons.
+    public var help: String?
+    /// For an element with no name: its nearest named ancestor (not a window).
+    public var ancestor: String?
+    /// The title and text of the sheet, dialog or alert it sits in.
+    public var dialog: String?
     public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
-                x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil) {
+                x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil,
+                help: String? = nil, ancestor: String? = nil, dialog: String? = nil) {
         self.n = n
         self.enabled = enabled
+        self.help = help
+        self.ancestor = ancestor
+        self.dialog = dialog
         self.role = role
         self.title = title
         self.label = label
@@ -327,16 +393,27 @@ public struct ClientState: Codable, Equatable, Sendable {
         public var y: Double
         public init(x: Double, y: Double) { self.x = x; self.y = y }
     }
-    public struct Focus: Codable, Equatable, Sendable { public var role: String; public var title: String }
+    /// The element with keyboard focus in the target app (the frontmost app
+    /// without a target): what Space or Return would press. `context` is the
+    /// title and text of the dialog around it. Never a field's value.
+    public struct Focus: Codable, Equatable, Sendable {
+        public var role: String
+        public var title: String
+        public var context: String?
+        /// cmd_id of the last command the client had run when it read this focus.
+        public var after_cmd: String?
+    }
     public var held: [String]
     public var frontmost_app: String?
     public var pointer: Point
     public var ax_focus: Focus?
-    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil) {
+    public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
+                focusContext: String? = nil, focusAfterCmd: String? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
-        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title) }
+        let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
     }
 }
 

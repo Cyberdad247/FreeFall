@@ -416,7 +416,7 @@ def test_draw_tool_draws_at_found_targets_and_never_acts():
     assert circle["ok"] and circle["done"][0].startswith("circle ") and circle["done"][0].split()[3] == "30"
     assert not click["ok"] and "not a draw line" in click["error"]
     assert not boxed["ok"] and "not drawn" in boxed["done"][0]
-    assert acted == []
+    assert not acted
 
 
 def test_frame_pacing_fast_when_speaking_slow_when_idle():
@@ -459,6 +459,40 @@ def test_live_protocol_events_route_audio_and_stop():
     assert heard > 0 and buffered == 0  # live audio is not buffered for push-to-talk
     assert live is None  # Esc twice ends the live session
     assert types.count("live.state") == 2
+
+
+@pytest.mark.parametrize(
+    ("data", "voiced"),
+    [({}, False), ({"speak": False}, False), ({"speak": "yes"}, False), ({"speak": True}, True)],
+)
+def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
+    # Spoken replies are opt-in and off by default: the model's voice (0x03)
+    # goes out only after live.start with speak: true. Transcripts always do.
+    class WS:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, m):
+            self.sent.append(m)
+
+    async def run():
+        s, _ = local_session()
+        s.ws, s.local = WS(), False
+        await s.receive(json.dumps({"type": "live.start", "data": data}))
+        try:
+            await s.live.backend.q.put(LiveEvent("audio_out", audio=b"\x01\x02" * 8))
+            await s.live.backend.q.put(LiveEvent("transcript_out", text="Done."))
+            for _ in range(100):
+                if any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in s.ws.sent):
+                    break
+                await asyncio.sleep(0.01)
+            return [m[0] for m in s.ws.sent if isinstance(m, bytes)], s.ws.sent
+        finally:
+            await s.live_stop()
+
+    voice, sent = asyncio.run(run())
+    assert any(isinstance(m, str) and json.loads(m)["type"] == "live.transcript" for m in sent)
+    assert voice == ([3] if voiced else [])
 
 
 def test_scripted_models_need_dry_run_or_a_declared_target_app():
