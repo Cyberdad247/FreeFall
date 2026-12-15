@@ -133,6 +133,11 @@ public final class Executor {
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
     /// How long drive mode waits for the target to come forward after a click.
     public var frontmostWait: Double = 0.5
+    /// How long `axType` polls `AXValue` after an AX write returns success, so
+    /// asynchronous AX trees (Chromium/Electron `contenteditable`) settle before
+    /// falling back to key events (which would otherwise insert a duplicate copy).
+    public var axTypeSettleTimeout: Double = 0.2
+    var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -321,27 +326,111 @@ public final class Executor {
         return nil
     }
 
+    /// Testable seam for `axType`: wraps the AX attributes of one focused text field.
+    struct AXTextField {
+        var isSecure: Bool
+        var readValue: () -> String?
+        var isSettable: (String) -> Bool
+        var set: (String, String) -> Bool
+        var summary: () -> [String: String]
+
+        init(_ node: AXNode) {
+            isSecure = node.isSecure
+            readValue = { node.value }
+            isSettable = { node.isSettable($0) }
+            set = { node.set($0, $1 as CFString) }
+            summary = { node.summary }
+        }
+
+        init(isSecure: Bool = false, readValue: @escaping () -> String?, isSettable: @escaping (String) -> Bool,
+             set: @escaping (String, String) -> Bool, summary: @escaping () -> [String: String] = { ["role": "AXTextArea"] })
+        {
+            self.isSecure = isSecure
+            self.readValue = readValue
+            self.isSettable = isSettable
+            self.set = set
+            self.summary = summary
+        }
+    }
+
+    static func normalizeAXText(_ s: String) -> String {
+        s.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+
+    static func occurrenceCount(of needle: String, in haystack: String) -> Int {
+        guard !needle.isEmpty else { return 0 }
+        var count = 0
+        var start = haystack.startIndex
+        while let range = haystack.range(of: needle, range: start..<haystack.endIndex) {
+            count += 1
+            start = range.upperBound
+        }
+        return count
+    }
+
+    /// True when `after` reflects inserting `text` into `before`, allowing
+    /// editor normalization (e.g. Electron/Chromium `contenteditable` reporting
+    /// `"\n"` when empty and `text + "\n"` after insert, or NBSP spaces).
+    static func didAXInsert(_ text: String, before: String, after: String, requireCountIncrease: Bool) -> Bool {
+        let normText = normalizeAXText(text)
+        guard !normText.isEmpty else { return false }
+        let normBefore = normalizeAXText(before)
+        let normAfter = normalizeAXText(after)
+        guard normAfter != normBefore, normAfter.contains(normText) else { return false }
+        if requireCountIncrease && normBefore.contains(normText) {
+            return occurrenceCount(of: normText, in: normAfter) > occurrenceCount(of: normText, in: normBefore)
+        }
+        return true
+    }
+
+    func waitForAXInsert(_ text: String, before: String, field: AXTextField, requireCountIncrease: Bool) -> String? {
+        let stepUs: useconds_t = 10_000  // 10 ms
+        let maxPolls = max(0, Int((axTypeSettleTimeout * 1000 / 10).rounded()))
+        for attempt in 0...maxPolls {
+            let after = field.readValue() ?? ""
+            if Self.didAXInsert(text, before: before, after: after, requireCountIncrease: requireCountIncrease) {
+                return after
+            }
+            if attempt < maxPolls { axTypeSleep(stepUs) }
+        }
+        return nil
+    }
+
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
         let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
-        guard let field = candidates.first else { return nil }
-        let before = field.value ?? ""
+        guard let node = candidates.first else { return nil }
+        return axType(text, field: AXTextField(node), planned: planned)
+    }
+
+    func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
+        guard !text.isEmpty else { return nil }
+        let before = field.readValue() ?? ""
         let t = clock.now()
         // 1) Replace the selection (inserts at the caret, like typing).
-        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text as CFString) {
-            let after = field.value ?? ""
-            if after != before, after.contains(text) {
-                var obs = field.summary
-                if !field.isSecure { obs["value"] = after }
+        if field.isSettable(kAXSelectedTextAttribute), field.set(kAXSelectedTextAttribute, text) {
+            if field.isSecure {
+                return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: field.summary(), planned: planned)
+            }
+            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: false) {
+                var obs = field.summary()
+                obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
         }
-        // 2) Set the whole value.
-        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, (before + text) as CFString) {
-            let after = field.value ?? ""
-            if after == before + text {
-                var obs = field.summary
-                if !field.isSecure { obs["value"] = after }
+        // 2) Set the whole value. Empty Chromium/Electron `contenteditable`
+        // fields report `"\n"` as their empty-block sentinel; drop it so we do
+        // not prepend a stray leading newline/space before the dictated text.
+        let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : before + text
+        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
+            if field.isSecure {
+                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: field.summary(), planned: planned)
+            }
+            if let after = waitForAXInsert(text, before: before, field: field, requireCountIncrease: true) {
+                var obs = field.summary()
+                obs["value"] = after
                 return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
             }
         }
@@ -545,6 +634,9 @@ public final class Executor {
                                    observed: ["detail": "target app is not frontmost; keys would reach another app"])
             }
         }
+        let prevPreferAX = preferAX
+        preferAX = false
+        defer { preferAX = prevPreferAX }
         return execute(.type(text: text), mapping: mapping)  // keys to the focused field
     }
 

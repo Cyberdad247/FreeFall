@@ -661,4 +661,147 @@ import Testing
         }
         #expect(code != nil && code! < 128)
     }
+
+    // MARK: Regression tests for axType duplicate insertion
+
+    @Test func axTypeWaitsForAsyncChromiumSelectedTextInsteadOfDuplicating() {
+        // Electron/Chromium `contenteditable` starts with `"\n"` and applies
+        // `kAXSelectedTextAttribute` asynchronously across renderer IPC.
+        // Without settling, `axType` saw stale `"\n"`, called `kAXValueAttribute`,
+        // returned nil, and fell back to `pid-events`, inserting the text twice.
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.05
+        var sleeps = 0
+        ex.axTypeSleep = { _ in sleeps += 1 }
+
+        var readsAfterSet = 0
+        var setCalls: [(String, String)] = []
+        let phrase = "Push-to-talk is working now."
+        let field = Executor.AXTextField(
+            readValue: {
+                if setCalls.isEmpty { return "\n" }
+                readsAfterSet += 1
+                // Stale for the first 2 reads, then updated by renderer IPC.
+                return readsAfterSet >= 3 ? "\(phrase)\n" : "\n"
+            },
+            isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+            set: { attr, value in
+                setCalls.append((attr, value))
+                return true
+            }
+        )
+
+        let out = ex.axType(phrase, field: field, planned: [])
+        #expect(out?.ok == true)
+        #expect(out?.via == "ax-insert")
+        #expect(setCalls.count == 1 && setCalls[0].0 == kAXSelectedTextAttribute)
+        #expect(sleeps == 2)
+    }
+
+    @Test func axTypeAcceptsNormalizedContentEditableAXValue() {
+        // When `AXSelectedText` is unsupported and `before` is the empty-block
+        // sentinel `"\n"`, drop the sentinel instead of writing `"\n" + text`,
+        // and accept normalized `text + "\n"` after settling instead of falling
+        // through to `pid-events` and duplicating the text.
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.05
+        ex.axTypeSleep = { _ in }
+
+        var readsAfterSet = 0
+        var setCalls: [(String, String)] = []
+        let phrase = "Hello from dictation."
+        let field = Executor.AXTextField(
+            readValue: {
+                if setCalls.isEmpty { return "\n" }
+                readsAfterSet += 1
+                return readsAfterSet >= 2 ? "\(phrase)\n" : "\n"
+            },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { attr, value in
+                setCalls.append((attr, value))
+                return true
+            }
+        )
+
+        let out = ex.axType(phrase, field: field, planned: [])
+        #expect(out?.ok == true)
+        #expect(out?.via == "ax-value")
+        #expect(setCalls.count == 1 && setCalls[0].0 == kAXValueAttribute)
+        #expect(setCalls[0].1 == phrase)
+
+        // Preserve real multi-line prefixes (non-empty draft ending in newline).
+        var multiWritten: String?
+        let multiField = Executor.AXTextField(
+            readValue: { multiWritten ?? "line 1\n" },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { _, value in multiWritten = value; return true }
+        )
+        let multiOut = ex.axType("line 2", field: multiField, planned: [])
+        #expect(multiOut?.ok == true && multiOut?.via == "ax-value")
+        #expect(multiWritten == "line 1\nline 2")
+    }
+
+    @Test func axTypeAcceptsNBSPNormalizationAndSecureFieldsWithoutFallback() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.03
+        ex.axTypeSleep = { _ in }
+
+        // Contenteditable normalizing spaces to NBSP (U+00A0).
+        var wrote = false
+        let nbspField = Executor.AXTextField(
+            readValue: { wrote ? "hello\u{00A0}world\n" : "\n" },
+            isSettable: { $0 == kAXSelectedTextAttribute },
+            set: { _, _ in wrote = true; return true }
+        )
+        let nbspOut = ex.axType("hello world", field: nbspField, planned: [])
+        #expect(nbspOut?.ok == true && nbspOut?.via == "ax-insert")
+
+        // Secure field never returns plaintext in AXValue; must not fall back and double-type.
+        var secureSets = 0
+        let secureField = Executor.AXTextField(
+            isSecure: true,
+            readValue: { "" },
+            isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+            set: { _, _ in secureSets += 1; return true }
+        )
+        let secureOut = ex.axType("secret", field: secureField, planned: [])
+        #expect(secureOut?.ok == true && secureOut?.via == "ax-insert")
+        #expect(secureOut?.observed["value"] == nil)
+        #expect(secureSets == 1)
+
+        // Genuine AX no-op still returns nil so pid-events fallback remains available.
+        var noopSets = 0
+        let noopField = Executor.AXTextField(
+            readValue: { "" },
+            isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+            set: { _, _ in noopSets += 1; return true }
+        )
+        #expect(ex.axType("hello", field: noopField, planned: []) == nil)
+        #expect(noopSets == 2)
+    }
+
+    @Test func axTypeRequiresCountIncreaseWhenAppendingDuplicateTextViaAXValue() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        // Field already contains "hello"; if AXValue stays "hello!" without adding a second "hello", do not falsely accept.
+        var changed = false
+        let field = Executor.AXTextField(
+            readValue: { changed ? "hello!" : "hello" },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { _, _ in changed = true; return true }
+        )
+        #expect(ex.axType("hello", field: field, planned: []) == nil)
+
+        // When it truly appends a second "hello", accept it.
+        var appended = false
+        let okField = Executor.AXTextField(
+            readValue: { appended ? "hellohello" : "hello" },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { _, _ in appended = true; return true }
+        )
+        let out = ex.axType("hello", field: okField, planned: [])
+        #expect(out?.ok == true && out?.via == "ax-value")
+    }
 }
