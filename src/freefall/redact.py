@@ -85,6 +85,28 @@ def configured_secrets() -> list[str]:
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
+def proxy_passwords() -> list[str]:
+    """Passwords in the proxies this process would use (the *_PROXY env vars,
+    else the macOS system setting), raw and percent-decoded, so an error that
+    quotes one outside a URL is still scrubbed."""
+    import urllib.request
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return []
+    out: set[str] = set()
+    for url in proxies.values():
+        try:
+            password = urlsplit(url if "://" in url else f"//{url}").password
+        except ValueError:
+            continue
+        if password:
+            out |= {password, unquote(password)}
+    return sorted(out)
+
+
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     """`text` with configured key values, `extra` values and token shapes scrubbed."""
     if not text:

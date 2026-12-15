@@ -36,6 +36,7 @@ terminal and a missing answer counts as "no".
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 import unicodedata
@@ -215,12 +216,31 @@ class Verdict:
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
-    if a.score is None:
+    """The answer's score on 0..1, or None when it is unusable: missing, a
+    boolean, not a number, not finite (NaN, infinity) or outside 0..levels-1.
+    Never clamped: a decider that answers -1 or 7 is broken, and the gate
+    asks rather than reading it as "no risk" or "full risk"."""
+    if a.score is None or isinstance(a.score, bool):
         return None
-    s = float(a.score)
-    if levels > 1:
-        s = s / (levels - 1)
-    return max(0.0, min(1.0, s))
+    try:
+        s = float(a.score)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(s):
+        return None
+    top = levels - 1 if levels > 1 else 1
+    if not 0.0 <= s <= top:
+        return None
+    return s / top
+
+
+def risk_answer(answers, name: str) -> Answer | None:
+    """The answer to the question named `name`, or None. A decider may answer
+    in another order or answer something else; only the risk answer counts."""
+    for a in answers or ():
+        if getattr(a, "name", None) == name:
+            return a
+    return None
 
 
 class SafetyGate:
@@ -380,6 +400,18 @@ class SafetyGate:
                 backend = getattr(self.decider, "name", "decider")
             except Exception as exc:
                 backend = f"local (decider failed: {type(exc).__name__})"
+        if answers is not None:
+            # The decider answered. A missing risk answer or an unusable score
+            # (NaN, infinity, out of range, a boolean) means it is broken: no
+            # score, so the gate asks. The offline check is for a decider that
+            # failed or timed out, not one that answered nonsense.
+            a = risk_answer(answers, question.name)
+            score = normalized_score(a, self.levels) if a is not None else None
+            if score is None:
+                problem = "no risk answer" if a is None else f"unusable risk score {a.score!r}"
+                backend = f"{backend} (decider returned {problem})"
+            ms = (time.perf_counter() - t0) * 1000
+            return score, ms, backend
         if answers is None:
             # The keyword heuristic cannot see the screen. With an element it
             # knows what is pressed or typed into (button "Send"), so the
@@ -392,7 +424,11 @@ class SafetyGate:
             answers = await self.fallback.decide([question], text=text if not what or is_focus_key(cmd) else action)
             backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
-        return normalized_score(answers[0], self.levels), ms, backend
+        a = risk_answer(answers, question.name)
+        score = normalized_score(a, self.levels) if a is not None else None
+        if score is None:
+            backend = f"{backend} (offline check returned no usable risk score)"
+        return score, ms, backend
 
     async def assess(
         self,
@@ -424,7 +460,11 @@ class SafetyGate:
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
-            if score is not None and score >= self.threshold:
+            if score is None:
+                # No usable score (a broken decider, see risk()): ask rather
+                # than read nothing as "no risk".
+                v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
+            elif score >= self.threshold:
                 v = Verdict("confirm", f"risk {score:.2f} >= {self.threshold}", score, ms, backend)
             elif floor:
                 # Floor: the decider's score varies from call to call. Live, the

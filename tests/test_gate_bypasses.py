@@ -45,7 +45,7 @@ DELETE = el(3, "AXButton", "Delete selected", 60, 70, w=40)
 SEND = el(4, "AXButton", "Send", 100, 2)
 
 
-async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mode="background"):
+async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mode="background", platform=None):
     """Run `task`; the fake planner writes `script`, every risk question
     scores 0.1, and the client reports `focus` as its ax_focus. Returns the
     lines the client ran and the confirmation summaries, refusing each one."""
@@ -53,7 +53,7 @@ async def replay(monkeypatch, elements, script, task="Tidy up.", focus=None, mod
     planner = FakeProvider(script=[script])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
-    async with client(decider="fake", mode=mode) as (ws, s):
+    async with client(decider="fake", mode=mode, platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(*elements))
         if focus is not None:
             await send(ws, "client.state", held=[], frontmost_app="FixtureApp", pointer=dict(x=1, y=1), ax_focus=focus)
@@ -129,10 +129,20 @@ def test_return_in_a_search_field_still_runs(monkeypatch):
     assert asked == [] and "press return" in ran
 
 
-@pytest.mark.parametrize("combo", ["cmd+return", "cmd+enter", "cmd+shift+d"])
-def test_send_shortcuts_ask(monkeypatch, combo):
-    ran, asked = run(monkeypatch, [FIELD], f'press {combo}\ndone "sent"\n')
-    assert len(asked) == 1 and not any(line.startswith("press cmd") for line in ran)
+@pytest.mark.parametrize(
+    "platform, combo",
+    [
+        ("macos", "cmd+return"),
+        ("macos", "cmd+enter"),
+        ("macos", "cmd+shift+d"),
+        ("windows", "ctrl+return"),
+        ("windows", "ctrl+enter"),
+        ("windows", "alt+s"),
+    ],
+)
+def test_send_shortcuts_ask(monkeypatch, platform, combo):
+    ran, asked = run(monkeypatch, [FIELD], f'press {combo}\ndone "sent"\n', platform=platform)
+    assert len(asked) == 1 and not any(line.startswith("press") for line in ran)
 
 
 def test_windows_send_shortcuts_confirm_by_rule():

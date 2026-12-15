@@ -24,6 +24,7 @@ import certifi
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from ..config import ws_proxy
 from ..redact import redact
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -255,6 +256,7 @@ class GeminiLiveSession:
             url,
             ssl=ssl_ctx,
             additional_headers={"x-goog-api-key": self._key},
+            proxy=ws_proxy(url),
         )
         self._ws = await self._ws_cm.__aenter__()
         if timing is not None:

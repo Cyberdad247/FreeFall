@@ -51,9 +51,11 @@ def test_a_line_break_still_keeps_the_typed_field(monkeypatch):
 
 
 # ------------------------------------------------ 2: lines that never ran
-def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch):
-    turns = ['type #3 "Jev"\npress tab\n', 'press cmd+space\ntype #3 "x"\n', 'press return\ndone "x"\n']
-    ran, asked = run(monkeypatch, [SEARCH, DELETE], turns, step_done=0.0, delay_s=0.05)
+# A global shortcut each OS refuses: Spotlight on macOS, Run on Windows.
+@pytest.mark.parametrize("platform, shortcut", [("macos", "cmd+space"), ("windows", "win+r")])
+def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch, platform, shortcut):
+    turns = ['type #3 "Jev"\npress tab\n', f'press {shortcut}\ntype #3 "x"\n', 'press return\ndone "x"\n']
+    ran, asked = run(monkeypatch, [SEARCH, DELETE], turns, step_done=0.0, delay_s=0.05, platform=platform)
     assert 'type #3 "x"' not in ran  # skipped with the refused shortcut
     assert asked == [f"press return {UNKNOWN}"], asked
     assert "press return" not in ran

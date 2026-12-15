@@ -3,19 +3,21 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict
 from io import BytesIO
 
 from PIL import Image
 
 from .. import draw, instant
+from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
@@ -29,7 +31,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
-from ..redact import redact
+from ..redact import proxy_passwords, redact
 from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame
@@ -42,6 +44,10 @@ GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+
+
+class LiveStartError(ValueError):
+    """Live mode did not start, and the client already got a live.state saying why."""
 
 
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
@@ -200,6 +206,7 @@ class Session:
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
+        self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
         # (t, verb, line) per acknowledged mutating command, newest ACTION_TIMES_KEPT
@@ -330,6 +337,8 @@ class Session:
         if platform is not None and platform not in PLATFORMS:
             raise ValueError("invalid platform")
         self.platform = platform
+        if data.get("app_notes") is False:
+            self.app_notes = False
         await self.emit(
             "session.created",
             session=self.id,
@@ -540,7 +549,10 @@ class Session:
             case "draw.event":
                 self.draw_event(d)
             case "live.start":
-                await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                # The client already has a live.state with the reason; keep the
+                # session open so it can retry. Direct callers (bench) still get it.
+                with suppress(LiveStartError):
+                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
             case "live.stop":
                 await self.live_stop()
             case "ax.result":
@@ -645,6 +657,7 @@ class Session:
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
+            app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
@@ -898,6 +911,8 @@ class Session:
         if self.live is not None or self.guard_tripped():
             return
         cfg = self.cfg
+        if provider is not None and not isinstance(provider, str):
+            raise ValueError("invalid live provider")
         spec = provider or cfg.live_provider
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
             # Live streams the microphone to its model; "voice stays on this
@@ -909,24 +924,35 @@ class Session:
                 error="Voice stays on this Mac is on: Live mode would stream your voice to its model",
             )
             raise ValueError("live mode is off while voice stays on this Mac")
-        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
-        grounder = None
-        if cfg.grounder:
-            try:
-                grounder = ProviderGrounder(cfg.grounder, cfg)
-            except Exception:
-                grounder = None
-        ax = self.ax_query if "ax.query" in self.capabilities else None
-        decider = get_decider(cfg.decider, cfg)
-        elements = self.elements if self.target_app and not self.local else None
-        resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
-        agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+        backend = None
         try:
+            backend = make_backend(spec, cfg, silence_ms=cfg.live_silence_ms)
+            grounder = None
+            if cfg.grounder:
+                try:
+                    grounder = ProviderGrounder(cfg.grounder, cfg)
+                except Exception:
+                    grounder = None
+            ax = self.ax_query if "ax.query" in self.capabilities else None
+            decider = get_decider(cfg.decider, cfg)
+            elements = self.elements if self.target_app and not self.local else None
+            resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
+            agent = LiveAgent(self, backend, resolver, decider, speak=speak)
             await agent.start()
-        except Exception:
-            await backend.close()
-            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
-            raise ValueError("live session failed to start") from None
+        except Exception as exc:
+            # Say why (no key, a dead proxy) instead of a bare "cannot start".
+            # Proxy URLs in connection errors can carry user:password, and the
+            # password may hold "/" or "@": scrub up to the last "@" of the URL,
+            # and the configured proxy passwords wherever they appear.
+            detail = re.sub(r"://\S*@", "://[redacted]@", str(exc))
+            reason = " ".join(redact(f"{type(exc).__name__}: {detail}", extra=proxy_passwords()).split())[:300]
+            print(f"Live startup failed: {reason}", file=sys.stderr, flush=True)
+            if backend is not None:
+                with suppress(Exception):  # keep the original startup error
+                    await backend.close()
+            name = backend.name if backend is not None else spec
+            await self.emit("live.state", on=False, provider=redact(name), error=reason)
+            raise LiveStartError(reason) from None
         self.live = agent
         self.audio.clear()
         self.audio_overflow = False

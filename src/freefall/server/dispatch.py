@@ -272,12 +272,18 @@ def client_to_session(at, frame):
 
 class SessionBrain(Brain):
     _recoveries = 0
+    stops_on_refused_point_line = False  # _dispatch below stops or recovers on each line
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
         another app is in front, or before the first report."""
         name = self.executor.s.state.get("frontmost_app")
         return name if isinstance(name, str) else None
+
+    def notes_app(self):
+        """The target app when the session has one (input goes only there),
+        else the app the client reports in front."""
+        return self.executor.s.target_app or self.frontmost_app()
 
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)

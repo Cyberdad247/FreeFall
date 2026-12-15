@@ -590,7 +590,7 @@ def format_command(cmd: Command) -> str:
     return cmd.raw
 
 
-def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
+def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     """Convert a command written on the 0-1000 grid to frame pixels.
 
     Points, inspect and highlight sizes are scaled; a circle's radius is

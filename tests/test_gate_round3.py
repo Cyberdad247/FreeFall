@@ -58,6 +58,7 @@ async def replay(
     delay_s=0.0,
     fail_after_refusal=False,
     until_ran=None,
+    platform=None,
 ):
     """Run a task; the fake planner writes `script` (a list: one entry per
     turn), risk scores 0.1, `focus` is the client's ax_focus before the
@@ -68,7 +69,7 @@ async def replay(
     planner = FakeProvider(script=script, delay_s=delay_s)
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
-    async with client(decider="fake") as (ws, s):
+    async with client(decider="fake", platform=platform) as (ws, s):
         if elements:
             await send(ws, "ax.elements", **payload(*elements))
         if focus is not None:
@@ -188,14 +189,16 @@ def test_every_line_break_in_typed_text_asks(brk):
 
 # ------------------------------------------------ F6: typing under held modifiers
 @pytest.mark.parametrize(
-    "script",
+    "platform, script",
     [
-        'hold cmd\nhold shift\ntype "d"\nrelease all\ndone "sent"\n',
-        'hold cmd\ntype "x\\n"\nrelease all\ndone "sent"\n',
+        ("macos", 'hold cmd\nhold shift\ntype "d"\nrelease all\ndone "sent"\n'),
+        ("macos", 'hold cmd\ntype "x\\n"\nrelease all\ndone "sent"\n'),
+        ("windows", 'hold alt\ntype "s"\nrelease all\ndone "sent"\n'),
+        ("windows", 'hold ctrl\ntype "x\\n"\nrelease all\ndone "sent"\n'),
     ],
 )
-def test_typing_under_held_modifiers_is_a_chord(monkeypatch, script):
-    ran, asked = run(monkeypatch, [SEARCH], [script], focus=FIELD)
+def test_typing_under_held_modifiers_is_a_chord(monkeypatch, platform, script):
+    ran, asked = run(monkeypatch, [SEARCH], [script], focus=FIELD, platform=platform)
     assert len(asked) == 1 and asked[0].startswith("type ")
     assert not any(x.startswith("type ") for x in ran)
 

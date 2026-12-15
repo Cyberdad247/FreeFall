@@ -78,10 +78,24 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 Copy-Item (Join-Path $Here "freefall-brain.cmd") $Stage
 Copy-Item (Join-Path $Root "LICENSE") (Join-Path $Stage "LICENSE.txt")
 
-# Nothing in the package may name the checkout, the stage folder or the cargo
-# home (the build user's profile): fail the build if any file does.
-$Needles = @($Root, $Stage, $CargoHome) | ForEach-Object { $_; $_.Replace('\', '/') } | Select-Object -Unique
-$Hits = Get-ChildItem -Path $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List
+# Nothing in the package may name the checkout or the stage folder: fail the
+# build if any file does. The cargo home (the build user's profile) is checked
+# in the files we build ourselves: the client, the brain's own package, its
+# dist-info and the launcher. Not in the prebuilt PyPI wheels: their Rust
+# extensions (cryptography, pydantic-core, rpds-py) are built by their
+# maintainers on GitHub-hosted runners and carry that runner's
+# C:\Users\runneradmin\.cargo paths, the same string as this runner's cargo
+# home but not this machine.
+$Needles = @($Root, $Stage) | ForEach-Object { $_; $_.Replace('\', '/') } | Select-Object -Unique
+$CargoNeedles = @($CargoHome) | ForEach-Object { $_; $_.Replace('\', '/') } | Select-Object -Unique
+$SitePackages = Join-Path $PyDir "Lib\site-packages"
+$Own = @(Get-ChildItem -Path (Join-Path $Stage "bin") -Recurse -File) +
+  @(Get-ChildItem -Path $SitePackages -Directory | Where-Object { $_.Name -eq "freefall" -or $_.Name -like "freefall-*.dist-info" } |
+    Get-ChildItem -Recurse -File) +
+  @(Get-Item (Join-Path $Stage "freefall-brain.cmd"))
+if ($Own.Count -lt 3) { throw "the files to check for the cargo home were not found" }
+$Hits = @(Get-ChildItem -Path $Stage -Recurse -File | Select-String -SimpleMatch -Pattern $Needles -List) +
+  @($Own | Select-String -SimpleMatch -Pattern $CargoNeedles -List)
 if ($Hits) {
   $Hits | ForEach-Object { Write-Host "build path in: $($_.Path)" }
   throw "build-machine paths left in the package (see above)"

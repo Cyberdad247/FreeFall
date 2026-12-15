@@ -20,6 +20,7 @@ import certifi
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from ..config import ws_proxy
 from ..providers.base import ProviderError
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, Usage
@@ -107,11 +108,13 @@ class OpenAIRealtimeBackend:
         return {"type": "session.update", "session": session}
 
     async def connect(self, system: str, tools: Sequence[ToolSpec]) -> None:
+        url = self.url()
         self._cm = connect(
-            self.url(),
+            url,
             ssl=ssl.create_default_context(cafile=certifi.where()),
             additional_headers={"Authorization": f"Bearer {self._key}"},
             max_size=16 << 20,
+            proxy=ws_proxy(url),
         )
         self._ws = await self._cm.__aenter__()
         await self._send(self.session_update(system, tools))

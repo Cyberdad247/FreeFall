@@ -1200,7 +1200,58 @@ def build_parser() -> argparse.ArgumentParser:
     from .update import add_parser as add_update_parser
 
     add_update_parser(sub)  # freefall update check|download (design: src/freefall/update.py)
+
+    notes = sub.add_parser("notes", help="per-app notes: instructions the model follows in one app only")
+    notes.add_argument("--config", help="TOML config path")
+    nsub = notes.add_subparsers(dest="notes_cmd")
+    nsub.add_parser("list", help="show every app's notes (the default)")
+    na = nsub.add_parser("add", help='add a note for an app: freefall notes add Mail "Sign emails with Best, Sam"')
+    na.add_argument("app")
+    na.add_argument("text")
+    nr = nsub.add_parser("remove", help="forget every note for an app")
+    nr.add_argument("app")
+    nsub.add_parser("clear", help="forget all notes for all apps")
+    notes.set_defaults(func=cmd_notes)
     return p
+
+
+def cmd_notes(args) -> int:
+    from .app_notes import MAX_APPS, MAX_CHARS, MAX_LINES, AppNotes, AppNotesError
+
+    cfg = _config_from_args(args)
+    store = AppNotes.in_data_dir(cfg.data_dir)
+    try:
+        match args.notes_cmd or "list":
+            case "add":
+                app, lines = store.add(args.app, args.text)
+                print(f"{app}: {len(lines)} of {MAX_LINES} notes")
+            case "remove":
+                app = store.remove(args.app)
+                if app is None:
+                    print(f"no notes for {args.app.strip()}")
+                    return 1
+                print(f"removed the notes for {app}")
+            case "clear":
+                store.clear()
+                print("removed all app notes")
+            case _:
+                notes = store.all()
+                if not notes:
+                    print('no app notes yet: freefall notes add <App> "<note>"')
+                for app, lines in notes.items():
+                    print(f"{app}:")
+                    for line in lines:
+                        print(f"  - {line}")
+                print(
+                    f"(up to {MAX_APPS} apps, {MAX_LINES} notes each, {MAX_CHARS} characters per note; "
+                    f"stored in {store.path})"
+                )
+                if not cfg.app_notes:
+                    print("note: app_notes is off in the config, so these are not sent to the model")
+    except AppNotesError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
 
 
 def serve_notes(cfg: Config) -> list[str]:

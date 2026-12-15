@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 import certifi
 from websockets.asyncio.client import connect
 
+from ..config import ws_proxy
 from .base import ProviderError, StreamTiming
 from .openai_responses import image_part
 
@@ -40,6 +41,7 @@ class OpenAIRealtime:
             url,
             ssl=ssl.create_default_context(cafile=certifi.where()),
             additional_headers={"Authorization": f"Bearer {key}"},
+            proxy=ws_proxy(url),
         ) as ws:
             self.timing.mark_headers()
 

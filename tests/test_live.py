@@ -126,6 +126,58 @@ def test_gemini_events_parsing():
     assert kinds[-1][0] == "closed"
 
 
+@pytest.mark.parametrize("backend", [GeminiLiveBackend, OpenAIRealtimeBackend])
+def test_live_uses_system_socks_proxy(backend, monkeypatch):
+    from python_socks.async_.asyncio import Proxy
+
+    # macOS reports a system SOCKS proxy with an http:// prefix.
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"socks": "http://127.0.0.1:1080"})
+    monkeypatch.setattr("urllib.request.proxy_bypass", lambda host: False)
+    dial = AsyncMock(side_effect=OSError("mock SOCKS dial"))
+    monkeypatch.setattr(Proxy, "connect", dial)
+
+    async def run():
+        # Stay offline even if a backend stops using the system proxy.
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "create_connection", AsyncMock(side_effect=AssertionError("unexpected network")))
+        with pytest.raises(OSError, match="mock SOCKS dial"):
+            await backend(api_key="k", base_url="https://live.invalid").connect("sys", [])
+
+    asyncio.run(run())
+    dial.assert_awaited_once()
+    assert dial.await_args.args == ("live.invalid", 443)
+
+
+@pytest.mark.parametrize("site", ["gemini-live", "openai-live", "openai-realtime-planner"])
+@pytest.mark.parametrize("base_url", ["https://127.0.0.1:9/v1", "https://localhost:9/v1", "https://[::1]:9/v1"])
+def test_loopback_base_url_never_goes_through_the_proxy(site, base_url, monkeypatch):
+    # With SOCKS_PROXY set and no NO_PROXY, a local server's key and frames
+    # must not be handed to the proxy (the httpx clients and dexter skip it too).
+    from python_socks.async_.asyncio import Proxy
+
+    from freefall.providers.openai_realtime import OpenAIRealtime
+
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"socks": "http://127.0.0.1:1080"})
+    monkeypatch.setattr("urllib.request.proxy_bypass", lambda host: False)
+    proxied = AsyncMock(side_effect=AssertionError("dialed the proxy"))
+    monkeypatch.setattr(Proxy, "connect", proxied)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "create_connection", AsyncMock(side_effect=OSError("direct dial")))
+        with pytest.raises(OSError, match="direct dial"):
+            if site == "gemini-live":
+                await GeminiLiveBackend(api_key="k", base_url=base_url).connect("sys", [])
+            elif site == "openai-live":
+                await OpenAIRealtimeBackend(api_key="k", base_url=base_url).connect("sys", [])
+            else:
+                async for _ in OpenAIRealtime(api_key="k", base_url=base_url).stream([]):
+                    pass
+
+    asyncio.run(run())
+    proxied.assert_not_awaited()
+
+
 def test_openai_session_update_has_tools_and_vad():
     b = OpenAIRealtimeBackend(api_key="k")
     from freefall.live import TOOLS
@@ -765,3 +817,82 @@ def test_live_agent_cancels_inflight_tool_on_tool_cancel():
         await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_live_missing_key_keeps_session_available_for_retry(monkeypatch, capsys):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        try:
+            spec = "gemini-live:gemini-4-live"
+            await s.receive(json.dumps({"type": "live.start", "data": {"provider": spec}}))
+            assert s.live is None
+            event = s.emit.await_args
+            assert event.args == ("live.state",) and event.kwargs["on"] is False
+            assert event.kwargs["provider"] == spec
+            assert "GEMINI_API_KEY" in event.kwargs["error"]
+            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            assert s.live is not None
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+    assert "GEMINI_API_KEY" in capsys.readouterr().err
+
+
+def test_live_connection_failure_closes_backend_and_redacts_error(monkeypatch, capsys):
+    secret = "synthetic-proxy-token"
+    monkeypatch.setenv("TEST_PROXY_TOKEN", secret)
+    connect = AsyncMock(
+        side_effect=ImportError(f"python-socks required for socks5://user:proxy-pass@localhost\n{secret}")
+    )
+    close = AsyncMock(side_effect=RuntimeError("cleanup failed"))
+    monkeypatch.setattr(FakeLiveBackend, "connect", connect)
+    monkeypatch.setattr(FakeLiveBackend, "close", close)
+
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            close.assert_awaited_once()
+            assert s.live is None
+            error = s.emit.await_args.kwargs["error"]
+            assert "python-socks" in error and secret not in error and "proxy-pass" not in error
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+    log = capsys.readouterr().err
+    assert "python-socks" in log and secret not in log and "proxy-pass" not in log
+
+
+@pytest.mark.parametrize("password", ["ab/Pr0xyS3cretPw", "ab@Pr0xyS3cretPw", "ab/c@Pr0xy:S3cret"])
+def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, capsys, password):
+    # A password stops neither at "/" nor at "@". It is also scrubbed where an
+    # error quotes it outside the URL, because the proxy setting names it.
+    from urllib.parse import quote
+
+    monkeypatch.setenv("SOCKS_PROXY", f"socks5://user:{quote(password, safe='')}@127.0.0.1:9")
+    url = f"socks5://user:{password}@127.0.0.1:9"
+    error = ValueError(f"InvalidProxy: {url} (password {password} rejected)")
+    monkeypatch.setattr(FakeLiveBackend, "connect", AsyncMock(side_effect=error))
+
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        try:
+            await s.receive(json.dumps({"type": "live.start", "data": {}}))
+            assert s.live is None
+            return s.emit.await_args.kwargs["error"]
+        finally:
+            await s.close()
+
+    shown = asyncio.run(run())
+    log = capsys.readouterr().err
+    for text in (shown, log):
+        assert "InvalidProxy" in text and "127.0.0.1:9" in text
+        assert "Pr0xy" not in text and "S3cret" not in text, text
