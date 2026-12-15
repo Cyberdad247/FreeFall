@@ -11,6 +11,7 @@ import FreefallCore
 //   freefall-client ax --app NAME [--depth N]                         print the AX tree
 //   freefall-client locate --app NAME --id IDENT [--in-app-frame] [--rect]   element center (or x y w h) in frame pixels
 //   freefall-client read --app NAME --id IDENT                        element value or title
+//   freefall-client elements --app NAME [--mode ...] [LINE...]        the element table; run `press #N` lines on it
 //   freefall-client overlay-demo [--seconds N] [--state all|...]      show the overlay states
 //   freefall-client doctor                                            permissions and displays
 
@@ -59,6 +60,7 @@ usage: freefall-client <command> [options]
   ax            print an app's accessibility tree
   locate        print an element's center in frame pixels
   read          print an element's value
+  elements      print the element table the client sends; act on it by id
   overlay-demo  show the overlay states (companion, bubble, pill, ink)
   doctor        check permissions and displays
 """
@@ -106,6 +108,12 @@ case "hit":
     if let n = root.elementOrDeepest(at: p) {
         print("refined:  \(n.description) actions=\(n.actions) focusSettable=\(n.isSettable(kAXFocusedAttribute))")
     }
+case "elements":
+    // freefall-client elements --app NAME [--mode dry-run|background] ['press #2' ...]
+    guard let app = args.app else { fail("elements needs --app") }
+    let mode = args.mode()
+    if mode == .drive { fail("elements refuses drive mode") }
+    Probe.elements(app: app, lines: args.positional, mode: mode)
 case "doctor":
     Doctor.run()
 case "connect":

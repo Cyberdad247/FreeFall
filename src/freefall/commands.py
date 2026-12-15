@@ -9,8 +9,12 @@ One command per line; a line is executed as soon as its newline arrives.
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
+    press #N | click #N  type #N "text"  focus #N   (act on element N of the
+                                                     accessibility table)
 
-Coordinates are screenshot pixels. The parser is lenient with what models
+Coordinates are screenshot pixels. Element lines are valid only when the
+parser has the element table the model was shown (`elements=`); the id must
+be in it. They carry no coordinates: the client acts on the element itself. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
 numbers, `click(10, 20)` and smart quotes are accepted. Prose lines that do
 not start with a verb are ignored (kept in `LineParser.prose`).
@@ -25,7 +29,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note", "point",
+    "wait", "inspect", "say", "done", "task", "note", "point", "focus",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -34,12 +38,56 @@ VERB_ALIASES = {
     "finish": "done", "write": "type",
 }
 # Commands that change the outside world (used by safety and timing).
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"}
+# Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
+# `focus #N`). They act on an accessibility element by its id in the table.
+ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 STRING_VERBS = {"type", "say", "done", "note", "point"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
+MAX_ELEMENT_ID = 100_000
+_ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
+
+
+def quote(text: str) -> str:
+    """Double-quoted, with the escapes `_unquote` (and the Swift parser) read."""
+    s = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    return f'"{s}"'
+
+
+def element_name(el: dict) -> str:
+    """The element's visible name: title, label, placeholder, then id."""
+    for k in ("title", "label", "placeholder", "id"):
+        v = el.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def element_role(el: dict) -> str:
+    """AXButton -> button, AXTextField -> textfield."""
+    r = str(el.get("role") or "")
+    return (r[2:] if r.startswith("AX") else r).lower() or "element"
+
+
+def element_text(cmd: "Command") -> str:
+    """What an element id stands for: `button "Send"` (name capped at 80
+    characters), or "" for other commands. Role and name come from the
+    target app, so callers treat this as untrusted app text."""
+    el = cmd.args.get("element") if cmd.verb in ELEMENT_VERBS else None
+    if not el:
+        return ""
+    name = element_name(el)
+    return f"{element_role(el)}{' ' + quote(name[:80]) if name else ''}"
+
+
+def describe_command(cmd: "Command") -> str:
+    """The line plus what an element id stands for, for the confirmation pill
+    and logs: `press #12 (button "Send")`."""
+    what = element_text(cmd)
+    return f"{cmd.raw} ({what})" if what else cmd.raw
 
 
 @dataclass
@@ -115,8 +163,62 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     return out
 
 
-def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0) -> Parsed | None:
-    """Parse one line. Returns None for blank lines and prose."""
+def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
+    """`press #N`, `click #N`, `type #N "text"`, `focus #N`."""
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    m = _ELEMENT.match(rest)
+    if not m:
+        return None if verb_word[0].isupper() else bad(f"{verb} needs #N (an element id from the table)")
+    n, tail = int(m.group(1)), m.group(2).strip()
+    if not 1 <= n <= MAX_ELEMENT_ID:
+        return bad(f"no element #{n} in the table")
+    text = None
+    if verb in {"press", "click"}:
+        if verb_raw in {"rightclick", "right_click"} or tail:
+            return bad("press #N takes no options; use coordinates for right or multiple clicks")
+        kind = "el_press"
+    elif verb == "focus":
+        if tail:
+            return bad("focus #N takes no options")
+        kind = "el_focus"
+    else:
+        if tail.startswith(":"):
+            tail = tail[1:].strip()
+        if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+            return bad('type #N needs quoted text: type #N "text"')
+        text = _unquote(tail)
+        if not text:
+            return bad("type needs text")
+        if len(text) > MAX_TYPE_CHARS:
+            return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+        kind = "el_type"
+    if elements is None:
+        return bad("no element table this turn; use coordinates")
+    el = elements.get(n)
+    if not isinstance(el, dict):
+        return bad(f"no element #{n} in the table")
+    if kind != "el_focus" and el.get("enabled") is False:
+        return bad(f"element #{n} is disabled")
+    args: dict[str, Any] = {"el": n, "element": el, "table": getattr(elements, "table", None)}
+    if text is None:
+        line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
+    else:
+        args["text"] = text
+        line = f"type #{n} {quote(text)}"
+    return Command(kind, args, line, index, source=raw if raw != line else None)
+
+
+def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0,
+               elements=None) -> Parsed | None:
+    """Parse one line. Returns None for blank lines and prose.
+
+    `elements`: the element table the model was shown this turn (anything
+    with `.get(n) -> dict`, optionally `.table` for its id). Without it,
+    element lines are rejected so the model falls back to coordinates.
+    """
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
@@ -140,6 +242,9 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         if width is None or height is None:
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
+
+    if verb == "focus" or (verb in {"press", "click", "type"} and rest.startswith("#")):
+        return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
@@ -335,6 +440,7 @@ class LineParser:
     in_fence: bool = False
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
+    elements: Any = None  # the element table shown to the model this turn
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -367,11 +473,11 @@ class LineParser:
             line = rest
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count)
+            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count)
+            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
         if p is None:
             if stripped:
                 self.prose.append(stripped)
@@ -380,8 +486,9 @@ class LineParser:
         return [p]
 
 
-def parse_all(text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS) -> list[Parsed]:
-    p = LineParser(width=width, height=height, space=space)
+def parse_all(text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS,
+              elements=None) -> list[Parsed]:
+    p = LineParser(width=width, height=height, space=space, elements=elements)
     return p.feed(text) + p.flush()
 
 

@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 
 from ..clock import SessionClock
-from ..commands import Command
+from ..commands import ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
@@ -34,6 +34,10 @@ class Executor:
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
+        if cmd.verb in ELEMENT_VERBS:
+            # Only a client that sent the element table can act on its ids.
+            res.error = "element commands need a client with an element table"
+            return res
         if cmd.verb not in INPUT_VERBS:
             res.posted_t = self.clock.now()
             return res

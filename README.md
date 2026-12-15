@@ -299,9 +299,10 @@ hold mouse [left|right|middle] | release mouse
 inspect X Y W H     say "short spoken reply"                done "summary"
 task add "..." | task activate ID | task done ID | note "..."
 point "Click the \"Apply\" button"   (pointer lane, when configured)
+press #N            type #N "text"      focus #N             (accessibility element N)
 ```
 
-Coordinates are screenshot pixels; the executor maps them to screen points.
+Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
 
 ## Safety
 

@@ -25,6 +25,68 @@ import Testing
         #expect(backend("dry-run") == nil)
     }
 
+    @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
+        let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
+        let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
+        // No target app: no element command runs, in any mode.
+        for mode in InputMode.allCases {
+            let out = Executor(mode: mode).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            #expect(!out.ok && out.error == "no_target_app" && out.planned.isEmpty)
+        }
+        // The element belongs to another process than the target: refused before any AX read or action.
+        let finder = Executor(mode: .background, targetApp: "com.apple.finder")
+        if Apps.find("com.apple.finder") != nil {
+            let out = finder.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            #expect(!out.ok && out.error == "off_target_element" && finder.postedCount == 0)
+        }
+        // Element lines never run through the pixel path.
+        let out = Executor(mode: .dryRun).execute(.pressElement(n: 1), mapping: nil)
+        #expect(!out.ok && out.error?.hasPrefix("bad_command") == true)
+    }
+
+    @Test func driveTypeIntoElementNeverSendsKeysToAnotherApp() {
+        // A field that takes AX focus but rejects AX text (web views, Electron),
+        // while another app (pid 999) stays frontmost: no key event may be posted.
+        let poster = RecordingPoster()
+        let e = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        e.frontmostPID = { 999 }
+        e.frontmostWait = 0.05
+        var clicks = 0
+        let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
+                                    clickCenter: { clicks += 1; return ExecOutcome(ok: true, via: "stub-click") })
+        #expect(!out.ok && out.error == "off_target_element")
+        #expect(clicks == 1)  // it tried to bring the target forward first
+        #expect(poster.log.isEmpty && e.postedCount == 0)
+        // A refused click (e.g. another window covers the field) also posts no keys.
+        let blocked = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
+                                        clickCenter: { ExecOutcome(ok: false, error: "off_target_window: blocked", via: "none") })
+        #expect(blocked.error == "off_target_window: blocked" && poster.log.isEmpty)
+        // Once the target is frontmost the key fallback runs (recorded here, not posted).
+        e.frontmostPID = { 42 }
+        let typed = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
+                                      clickCenter: { Issue.record("no click needed"); return ExecOutcome(ok: true, via: "x") })
+        #expect(typed.ok && poster.log.contains { $0.0.kind == .unicode && $0.0.text == "Jev" })
+    }
+
+    @Test func backgroundTypeIntoElementKeepsItsKeyFallback() {
+        // Background mode posts keys to the target's pid, so frontmost does not matter.
+        let poster = RecordingPoster()
+        let e = Executor(mode: .background, targetApp: "FixtureApp", poster: poster)
+        e.frontmostPID = { 999 }
+        let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
+                                    clickCenter: { Issue.record("no click in background"); return ExecOutcome(ok: true, via: "x") })
+        // Not refused for frontmost; whatever it posts goes to one process, never the system stream.
+        #expect(out.error != "off_target_element")
+        #expect(poster.log.allSatisfy { $0.1 != .system })
+    }
+
+    @Test func dryRunSessionChecksElementsAgainstItsTarget() {
+        var config = SessionConfig()
+        config.targetApp = "FixtureApp"
+        let s = ClientSession(config: config)
+        #expect(s.backend(for: WireCommand(cmdID: "c", line: "press #1", mode: "dry-run"))?.targetApp == "FixtureApp")
+    }
+
     @Test func failedChordReleasesPostedModifier() {
         final class FailingPoster: EventPoster {
             var sent = [OSEvent]()

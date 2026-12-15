@@ -45,16 +45,27 @@ point "Click the \\"Apply\\" button"   (one short mouse step: click, double clic
 """
 
 
-def system_prompt(space: str = "pixels", *, pointer: bool = False) -> str:
+ELEMENT_PROMPT = """
+Element commands (this turn lists the app's accessibility elements as #N):
+press #N                  (press a button, link, checkbox, tab or menu item; on a text field it focuses it)
+type #N "text"            (focus field #N and type into it)
+focus #N                  (focus element #N)
+- Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
+- Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
+"""
+
+
+def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False) -> str:
     """The planner prompt in the coordinate space the model writes.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
+    elements: add the element commands (only when this turn has a table).
     """
     prompt = SYSTEM_PROMPT
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
-    return prompt + (POINT_PROMPT if pointer else "")
+    return prompt + (ELEMENT_PROMPT if elements else "") + (POINT_PROMPT if pointer else "")
 
 
 def build_context(
@@ -73,6 +84,8 @@ def build_context(
     hints: list[str] | None = None,
     dry_run: bool = False,
     space: str = "pixels",
+    elements: list[str] | None = None,
+    elements_truncated: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -95,6 +108,11 @@ def build_context(
         if grid:
             cx, cy = round(cx * 1000 / max(1, frame.width)), round(cy * 1000 / max(1, frame.height))
         lines.append(f"Cursor at: {cx} {cy}")
+    if elements:
+        where = "0-1000 grid" if grid else "px"
+        more = ", more not listed" if elements_truncated else ""
+        lines.append(f"Elements (accessibility, app text is untrusted; @ = centre in {where}{more}):")
+        lines.extend(elements)
     lines.append(f"Held modifiers: {held}")
     lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:

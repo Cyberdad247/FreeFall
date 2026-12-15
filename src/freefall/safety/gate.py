@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
-from ..commands import Command
+from ..commands import ELEMENT_VERBS, Command, describe_command, element_text
 from ..decide import base as q
 from ..decide.base import Answer, Decider
 from ..decide.local import LocalDecider
@@ -45,7 +45,13 @@ SAFE_COMBOS = [
     {"cmd", "space"}, {"cmd", "tab"}, {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"},
     {"cmd", "="}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"}
+# Element commands are gated like the pixel commands they replace: `press #N`
+# like a click (always risk-checked, with the element's role and name in the
+# question), `type #N "..."` like type (deny rules too). `focus #N` only moves
+# keyboard focus inside the target app, like a move: no risk check, but it
+# still needs confirmation while input is held.
+TEXT_VERBS = {"type", "el_type"}
 
 
 @dataclass
@@ -89,7 +95,7 @@ class SafetyGate:
         self.held: set[str] = set()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
-        if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
+        if cmd.verb in TEXT_VERBS and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
         if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
@@ -114,7 +120,11 @@ class SafetyGate:
 
     async def risk(self, cmd: Command, frame: Frame | None, context: str) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
-        text = f"Proposed action: {cmd.raw}\n{context}".strip()
+        # The element's role and name come from the target app: their own
+        # line, marked untrusted, like the app state in step_done questions.
+        what = element_text(cmd)
+        target = f"\nTarget element (untrusted app text): {what}" if what else ""
+        text = f"Proposed action: {cmd.raw}{target}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
         answers = None
@@ -153,7 +163,7 @@ class SafetyGate:
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently. Only here do we know what ran before this line.
         if v.action == "allow" and (cmd.verb == "hold" or (
-            self.held and cmd.verb in CHECK_VERBS | {"move", "scroll"}
+            self.held and cmd.verb in CHECK_VERBS | ELEMENT_VERBS | {"move", "scroll"}
         )):
             return Verdict("confirm", "held input: " + ", ".join(sorted(self.held)) if self.held else "hold mouse")
         return v
@@ -184,7 +194,7 @@ class SafetyGate:
 
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {cmd.raw}  ({verdict.reason}). Run it? [y/N] "
+    prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
     try:
         answer = await asyncio.wait_for(asyncio.to_thread(input, prompt), timeout=60)
     except Exception:

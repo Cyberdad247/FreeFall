@@ -8,11 +8,14 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import MUTATING, POINTER, Command, parse_line
+from ..commands import ELEMENT_VERBS, MUTATING, POINTER, Command, describe_command, parse_line
 from ..safety.gate import SafetyGate
 
 
 def target(cmd, frame):
+    if cmd.verb in ELEMENT_VERBS:
+        el = cmd.args["element"]
+        return dict(x=el["x"] + el["w"] // 2, y=el["y"] + el["h"] // 2, display=frame.meta.get("display", 0))
     if cmd.verb not in POINTER:
         return None
     a = cmd.args
@@ -24,6 +27,8 @@ def target(cmd, frame):
 
 
 def stale(cmd, frame, latest, now):
+    if cmd.verb in ELEMENT_VERBS:
+        return False  # the client re-reads the element itself before acting
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False
@@ -70,7 +75,7 @@ class WireGate(SafetyGate):
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=cmd.raw + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+            summary=describe_command(cmd) + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
         await s.label("Working")
@@ -140,6 +145,11 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
+        if cmd.verb in ELEMENT_VERBS:
+            if cmd.args.get("table") is None:
+                return ExecResult(cmd, error="no element table")
+            # The client resolves #N in this table and re-reads the element.
+            item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
         await s.label("Working")
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
@@ -218,8 +228,10 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
+        table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
         commands = [
-            parse_line(line, width=frame.width, height=frame.height) for line in lines
+            parse_line(line, width=frame.width, height=frame.height, elements=table)
+            for line in lines
         ]
         if any(
             not isinstance(c, Command) or "\n" in line or "\r" in line

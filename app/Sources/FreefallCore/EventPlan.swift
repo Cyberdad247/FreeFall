@@ -179,6 +179,8 @@ public enum EventPlanner {
             return [OSEvent(.sleep, ms: ms)]
         case .inspect, .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
             return []
+        case .pressElement, .typeElement, .focusElement:
+            return []  // acted on through accessibility, not planned as OS events
         }
     }
 

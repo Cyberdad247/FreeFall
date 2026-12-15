@@ -17,6 +17,7 @@ from ..clock import SessionClock
 from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
+from ..elements import ElementStore
 from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
@@ -62,6 +63,7 @@ class Session:
         self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self.elements = ElementStore()  # accessibility element tables (ax.elements)
         self.guard_refresh = None
         self.guard_stopped = False
         self.telemetry = None  # also set by the bench for planner runs
@@ -285,6 +287,12 @@ class Session:
                 await self.live_stop()
             case "ax.result":
                 self.resolve(d["query_id"], d)
+            case "ax.elements":
+                # Only from a client bound to one target app: its tables hold
+                # that app's elements and nothing else (PROTOCOL.md).
+                if not self.target_app or self.local:
+                    raise ValueError("element tables need a client with a target app")
+                self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -348,6 +356,7 @@ class Session:
             gate=WireGate(self, decision),
             printer=lambda _: None,
             pointer=self.pointer(),
+            elements=self.elements if self.target_app and not self.local else None,
             telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",

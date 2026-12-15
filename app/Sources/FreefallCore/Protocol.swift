@@ -17,6 +17,7 @@ public enum EventType {
     public static let liveStart = "live.start"
     public static let liveStop = "live.stop"
     public static let axResult = "ax.result"
+    public static let axElements = "ax.elements"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -172,8 +173,14 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
     public var y: Int
     public var w: Int
     public var h: Int
+    /// Element-table id (`ax.elements` only).
+    public var n: Int?
+    /// false when the element is disabled (`ax.elements` only; omitted when enabled).
+    public var enabled: Bool?
     public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
-                x: Int, y: Int, w: Int, h: Int) {
+                x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil) {
+        self.n = n
+        self.enabled = enabled
         self.role = role
         self.title = title
         self.label = label
@@ -201,6 +208,26 @@ public struct AXResult: Codable, Equatable, Sendable {
         self.elements = elements
         self.windows = windows
         self.frame = frame
+    }
+}
+
+/// `ax.elements`: the target app's numbered element table, pushed after the
+/// frame it was read for. `unchanged: true` (no `elements`) says table
+/// `table` still holds for frame `frame_seq`.
+public struct AXElements: Codable, Equatable, Sendable {
+    public var table: String
+    public var frame_seq: UInt32
+    public var frame: [Int]  // [w, h] of the frame the rects are in
+    public var elements: [AXElementInfo]?
+    public var truncated: Bool?
+    public var unchanged: Bool?
+    public init(table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil, unchanged: Bool? = nil) {
+        self.table = table
+        frame_seq = frameSeq
+        self.frame = frame
+        self.elements = elements
+        self.truncated = truncated
+        self.unchanged = unchanged
     }
 }
 
@@ -330,17 +357,28 @@ public struct WireCommand: Codable, Equatable, Sendable {
         public var y: Double
         public var display: UInt32?
     }
+    /// Element commands: the table the id was taken from.
+    public struct ElementRef: Codable, Equatable, Sendable {
+        public var table: String
+        public var n: Int
+        public init(table: String, n: Int) {
+            self.table = table
+            self.n = n
+        }
+    }
     public var cmd_id: String
     public var line: String
     public var target: Target?
     public var mode: String?
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
-    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil) {
+    public var element: ElementRef?
+    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
         self.mode = mode
+        self.element = element
     }
 }
 
@@ -445,5 +483,5 @@ public enum Freefall {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    public static let capabilities = ["ax.query", "live", "voice.out"]
+    public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out"]
 }

@@ -85,6 +85,7 @@ public final class ClientSession {
         self.config = config
         self.overlay = overlay
         executor = Executor(mode: config.mode, targetApp: config.targetApp, clock: clock)
+        simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         connection = BrainConnection(url: config.brainURL)
         history = FrameHistory(staleMs: config.staleMs)
     }
@@ -279,6 +280,60 @@ public final class ClientSession {
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
         events.frame(f)
+        refreshElements(seq: f.seq, mapping: f.mapping)
+    }
+
+    // MARK: element tables (ax.elements)
+
+    var tables = ElementTableStore<AXNode>()
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var readingElements = false
+    var pendingElements: (seq: UInt32, mapping: Mapping)?
+    public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
+
+    /// After each frame, read the target app's element table for it and send
+    /// it when it changed (else a short `unchanged` note, so the brain knows
+    /// the table it has still holds for this frame). Only with a target app
+    /// the capture is bound to: then the table holds that app's elements and
+    /// nothing else. One read at a time; the newest frame waiting goes next.
+    func refreshElements(seq: UInt32, mapping: Mapping) {
+        guard config.targetApp != nil, let bound = capturer?.bound, !stopped else { return }
+        if readingElements {
+            pendingElements = (seq, mapping)
+            return
+        }
+        readingElements = true
+        let target = config.targetApp
+        axWork.async { [weak self] in
+            let t0 = Date()
+            let app = AXSearch.app(target: target, bound: bound)
+            let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let ms = Date().timeIntervalSince(t0) * 1000
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.readingElements = false
+                self.elementReads.append(ms)
+                if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
+                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                if let next = self.pendingElements {
+                    self.pendingElements = nil
+                    self.refreshElements(seq: next.seq, mapping: next.mapping)
+                }
+            }
+        }
+    }
+
+    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
+        guard connection.isOpen else { return }
+        let size = [mapping.shotW, mapping.shotH]
+        if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
+            send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
+            return
+        }
+        let id = tables.add(entries)
+        lastTable = (id, entries, size)
+        send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
+                                              truncated: truncated ? true : nil))
     }
 
     /// The frontmost app name the brain may see (it goes into the planner's
@@ -425,6 +480,10 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if command.element != nil {
+            runElement(cmd, command, backend: backend, ticket: ticket)
+            return
+        }
         if let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
@@ -461,6 +520,31 @@ public final class ClientSession {
 
     /// What the brain gets for one command: `error` and `observed` only,
     /// never `localNote`.
+    /// `press #N` and friends: resolve N in the table the brain named, then
+    /// re-read and act on the executor's queue (never on the main thread).
+    func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
+        guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
+            // An unknown or dropped table: the brain replans on a newer one.
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
+        let mapping = latest
+        let run = { [weak self] in
+            guard let self, self.generation == ticket else { return }
+            self.work.async {
+                let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
+                DispatchQueue.main.async {
+                    if self.generation == ticket { self.finish(cmd, out) }
+                }
+            }
+        }
+        if let o = overlay, let c = entry.snapshot.center, config.flyBeforeActing {
+            o.model.fly(to: CGPoint(x: c.x, y: c.y)) { run() }
+        } else {
+            run()
+        }
+    }
+
     func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
         var obs = out.observedJSON
         if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {

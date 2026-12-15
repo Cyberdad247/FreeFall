@@ -8,6 +8,8 @@ import Foundation
 ///     hold mouse [left|right|middle] | release mouse
 ///     inspect X Y W H     say "short spoken reply"                done "summary"
 ///     task add "..." | task activate ID | task done ID | note "..."
+///     press #N | click #N    type #N "text"    focus #N   (element N of the
+///                                                         ax.elements table)
 ///
 /// Lenient like the Python parser: bullets, numbering, backticks, commas,
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
@@ -33,6 +35,18 @@ public enum Command: Equatable, Sendable {
     case taskAdd(text: String)
     case taskActivate(id: Int)
     case taskDone(id: Int)
+    /// Act on element `n` of the table named in the wire command (no coordinates).
+    case pressElement(n: Int)
+    case typeElement(n: Int, text: String)
+    case focusElement(n: Int)
+
+    /// The element id for element commands.
+    public var element: Int? {
+        switch self {
+        case .pressElement(let n), .typeElement(let n, _), .focusElement(let n): return n
+        default: return nil
+        }
+    }
 
     public var verb: String {
         switch self {
@@ -51,11 +65,14 @@ public enum Command: Equatable, Sendable {
         case .done: return "done"
         case .note: return "note"
         case .taskAdd, .taskActivate, .taskDone: return "task"
+        case .pressElement: return "press"
+        case .typeElement: return "type"
+        case .focusElement: return "focus"
         }
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -85,8 +102,9 @@ public enum CommandParser {
     public static let maxTypeChars = 2_000
     static let verbs: Set<String> = [
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note",
+        "wait", "inspect", "say", "done", "task", "note", "focus",
     ]
+    public static let maxElementID = 100_000
     static let verbAliases: [String: String] = [
         "doubleclick": "double", "double_click": "double", "dblclick": "double",
         "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
@@ -174,6 +192,10 @@ public enum CommandParser {
         func inBounds(_ x: Int, _ y: Int) -> Bool {
             guard let w = width, let h = height else { return x >= 0 && y >= 0 }
             return x >= 0 && x < w && y >= 0 && y < h
+        }
+
+        if verb == "focus" || (["press", "click", "type"].contains(verb) && rest.hasPrefix("#")) {
+            return element(verb: verb, verbRaw: verbRaw, verbWord: verbWord, rest: rest, ok: ok, bad: bad)
         }
 
         if stringVerbs.contains(verb) {
@@ -268,6 +290,37 @@ public enum CommandParser {
             }
         default:
             return nil
+        }
+    }
+}
+
+extension CommandParser {
+    /// `press #N`, `click #N`, `type #N "text"`, `focus #N` (mirror of `_element_line`).
+    static func element(verb: String, verbRaw: String, verbWord: String, rest: String,
+                        ok: (Command) -> ParsedLine, bad: (String) -> ParsedLine) -> ParsedLine? {
+        guard let m = rest.range(of: #"^#(\d{1,6})\b"#, options: .regularExpression),
+              let n = Int(rest[rest.index(after: m.lowerBound)..<m.upperBound])
+        else {
+            return verbWord.first?.isUppercase == true ? nil : bad("\(verb) needs #N (an element id from the table)")
+        }
+        guard (1...maxElementID).contains(n) else { return bad("no element #\(n) in the table") }
+        var tail = String(rest[m.upperBound...]).trimmingCharacters(in: .whitespaces)
+        switch verb {
+        case "press", "click":
+            if verbRaw == "rightclick" || verbRaw == "right_click" || !tail.isEmpty {
+                return bad("press #N takes no options; use coordinates for right or multiple clicks")
+            }
+            return ok(.pressElement(n: n))
+        case "focus":
+            return tail.isEmpty ? ok(.focusElement(n: n)) : bad("focus #N takes no options")
+        default:
+            if tail.hasPrefix(":") { tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces) }
+            let quoted = tail.count >= 2 && (tail.first == "\"" || tail.first == "'") && tail.last == tail.first
+            guard quoted else { return bad("type #N needs quoted text: type #N \"text\"") }
+            let text = unquote(tail)
+            if text.isEmpty { return bad("type needs text") }
+            if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
+            return ok(.typeElement(n: n, text: text))
         }
     }
 }

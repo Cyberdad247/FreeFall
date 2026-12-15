@@ -117,10 +117,15 @@ class Brain:
         ax_chain: Callable[[float, float], list] | None = None,
         user_idle: Callable[[], float] | None = None,
         pointer=None,
+        elements=None,
     ):
         self.provider = provider
         # Pointer lane for `point "..."` lines; None = not available here.
         self.pointer = pointer
+        # Accessibility element tables from the client (elements.ElementStore);
+        # None = no tables here, coordinates only.
+        self.elements = elements
+        self.table = None  # the table shown to the model this turn
         self.decider = decider
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
@@ -409,6 +414,11 @@ class Brain:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
+        # The element table read for this frame (the client sends it just
+        # after the frame); none when the client sends no tables or its newest
+        # one is for another frame size.
+        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        table = self.table
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         # feedback clock: this request includes the frames that showed earlier effects
@@ -432,19 +442,22 @@ class Brain:
             hints=self.hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
+            elements=table.lines(self.space) if table else None,
+            elements_truncated=bool(table and table.truncated),
         )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        messages = [Message("system", system_prompt(self.space, pointer=self.pointer is not None)),
-                    Message("user", context)]
+        prompt = system_prompt(self.space, pointer=self.pointer is not None, elements=bool(table))
+        messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
         )
-        self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context)
+        self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context,
+                  elements=len(table) if table else 0)
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space)
+        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -610,6 +623,17 @@ class Brain:
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
             await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
 
+    async def _app_state(self, frame: Frame) -> str:
+        """Element names and values for a step_done question, so a decider
+        can read the result label instead of only squinting at pixels."""
+        if self.elements is None:
+            return ""
+        # Never wait here (a decision is on the critical path) and never use a
+        # table read before this frame: its values could contradict the image.
+        table = self.elements.for_frame(frame.width, frame.height)
+        state = table.state_text() if table and table.frame_seq >= frame.seq else ""
+        return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         frame = self.ring.newest()
@@ -617,7 +641,8 @@ class Brain:
             return None
         answers = await self._decide(
             [dq.step_done()],
-            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete.",
+            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
+            + await self._app_state(frame),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -631,7 +656,8 @@ class Brain:
         if frame is None:
             return None
         answers = await self._decide(
-            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}", images=[frame]
+            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            images=[frame],
         )
         if not answers:
             return None

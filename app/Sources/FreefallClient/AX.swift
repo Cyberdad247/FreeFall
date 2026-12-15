@@ -30,6 +30,7 @@ public struct AXNode: CustomStringConvertible {
     public var identifier: String { string(kAXIdentifierAttribute) ?? "" }
     public var label: String { string(kAXDescriptionAttribute) ?? "" }
     public var value: String? { string(kAXValueAttribute) }
+    public var enabled: Bool { (attr(kAXEnabledAttribute) as? Bool) ?? true }
     public var pid: pid_t {
         var p: pid_t = 0
         AXUIElementGetPid(element, &p)

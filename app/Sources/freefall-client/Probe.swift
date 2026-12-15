@@ -105,6 +105,47 @@ enum Probe {
             + "events_posted=\(exec.postedCount)\(warped ? " (pointer changed while events were posted; check for user motion)" : "")")
     }
 
+    /// The element table the client sends for the app (cropped app frame,
+    /// like `freefall-client connect --target-app`), then element lines run against it
+    /// (`press #2`, `type #1 "Jev"`) with the same re-check as a session.
+    static func elements(app name: String, lines: [String], mode: InputMode) {
+        let a = app(name)
+        var d = Displays.main
+        if let w = AXNode.application(pid: a.processIdentifier).allWindows.first?.frame {
+            d = Displays.containing(CGPoint(x: w.midX, y: w.midY)) ?? d
+        }
+        if let r = ScreenCapturer.appRegion(pid: a.processIdentifier, in: d) { d = r }
+        let m = Displays.mapping(for: d)
+        let t0 = Date()
+        var (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        let first = Date().timeIntervalSince(t0) * 1000
+        let t1 = Date()
+        (entries, truncated) = ElementReader.table(of: a, mapping: m)
+        let warm = Date().timeIntervalSince(t1) * 1000
+        print(String(format: "frame %dx%d, %d elements%@, read %.0f ms (warm %.0f ms)", m.shotW, m.shotH, entries.count,
+                     truncated ? " (truncated)" : "", first, warm))
+        for e in entries {
+            let i = e.info
+            let name = [i.title, i.label, i.placeholder, i.id].compactMap { $0 }.first ?? ""
+            let value = i.value.map { " = \"\($0.prefix(40))\"" } ?? ""
+            print("#\(i.n ?? 0) \(i.role) \"\(name)\"\(value)\(i.enabled == false ? " (disabled)" : "") @\(i.x + i.w / 2),\(i.y + i.h / 2)")
+        }
+        guard !lines.isEmpty else { return }
+        let exec = Executor(mode: mode, targetApp: name)
+        let byN = Dictionary(entries.map { ($0.info.n ?? 0, $0) }, uniquingKeysWith: { a, _ in a })
+        for l in lines {
+            guard let cmd = CommandParser.parse(l)?.command, let n = cmd.element else { print("  REJECT \(l): not an element line"); continue }
+            guard let e = byN[n] else { print("  FAIL \(l): no element #\(n)"); continue }
+            let t = Date()
+            let out = exec.executeElement(cmd, node: e.ref, expected: e.snapshot, mapping: m)
+            let obs = out.observed.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+            print(String(format: "  %@ %@  via=%@%@  %.0f ms  %@", out.ok ? "ok  " : "FAIL", l, out.via,
+                         out.error.map { " error=\($0)" } ?? "", Date().timeIntervalSince(t) * 1000, obs))
+            usleep(150_000)
+        }
+        exec.releaseAll()
+    }
+
     static func fmt(_ p: CGPoint) -> String { String(format: "%.1f,%.1f", p.x, p.y) }
 }
 

@@ -122,6 +122,11 @@ public final class Executor {
         return (Double(p.x), Double(p.y))
     }
 
+    /// The frontmost app's pid: where drive-mode key events land.
+    public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// How long drive mode waits for the target to come forward after a click.
+    public var frontmostWait: Double = 0.5
+
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
         self.targetApp = targetApp
@@ -152,6 +157,9 @@ public final class Executor {
     // MARK: - Execute
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        if cmd.element != nil {  // only executeElement acts on table ids
+            return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
+        }
         var planHeld = held
         let planned: [OSEvent]
         do {
@@ -336,6 +344,113 @@ public final class Executor {
 
     /// Release every held key and button. Returns the names released
     /// (for `computer.input.nack.released`).
+    // MARK: element commands (press #N, type #N "...", focus #N)
+
+    /// Act on an element of an `ax.elements` table. Refuses an element that
+    /// is not in the target app (`off_target_element`) and one whose role,
+    /// name or frame changed since the table was sent (`stale_target`).
+    /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
+    /// element has none, the command falls back to a click or typed keys at
+    /// the element (the same path, and checks, as pixel commands).
+    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
+        func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
+            ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
+        }
+        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
+        let now = ElementReader.snapshot(node)
+        if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
+        guard let now else { return fail("stale_target", "element gone") }
+        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
+        let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
+        if mode == .dryRun {
+            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
+        }
+        if !held.isEmpty && lastPID != pid {
+            releaseAll()
+            return fail("target_changed")
+        }
+        lastPID = pid
+        let app = AXNode.application(pid: pid)
+        let t = clock.now()
+
+        func focus() -> Bool {
+            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
+            lastFocused = node
+            return true
+        }
+        // The pixel path at the element's centre, for elements without the AX action.
+        func atCenter(_ c: Command) -> ExecOutcome {
+            guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
+                return fail("no_frame_mapping")
+            }
+            switch c {
+            case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
+            default: return execute(c, mapping: m)
+            }
+        }
+
+        switch cmd {
+        case .pressElement:
+            if node.isText {
+                if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
+            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+                return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
+            }
+            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+        case .focusElement:
+            if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
+            return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
+        case .typeElement(_, let text):
+            var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus,
+                                      axInsert: { self.axType(text, app: app, planned: []) },
+                                      clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
+            if out.ok { out.cursor = center }
+            return out
+        default:
+            return fail("bad_command: not an element command")
+        }
+    }
+
+    /// `type #N`: focus the field (or click it), insert the text through AX,
+    /// else fall back to key events. In drive mode key events go to the
+    /// system, that is to the frontmost app, and AX focus does not bring the
+    /// target forward, so the fallback runs only while the target is
+    /// frontmost: if it is not, the element's centre is clicked (the pixel
+    /// path, with its window checks) and the target must then be frontmost,
+    /// otherwise nothing is typed (`off_target_element`). Background mode
+    /// posts keys to the target's pid, so it needs no such check.
+    func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool,
+                         axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+        var clicked = false
+        if !focus() {
+            let c = clickCenter()
+            guard c.ok else { return c }
+            clicked = true
+        }
+        if let out = axInsert() { return out }
+        if mode == .drive && frontmostPID() != pid {
+            if !clicked {
+                let c = clickCenter()
+                guard c.ok else { return c }
+            }
+            guard waitFrontmost(pid) else {
+                return ExecOutcome(ok: false, error: "off_target_element", via: "none",
+                                   observed: ["detail": "target app is not frontmost; keys would reach another app"])
+            }
+        }
+        return execute(.type(text: text), mapping: mapping)  // keys to the focused field
+    }
+
+    func waitFrontmost(_ pid: pid_t) -> Bool {
+        let deadline = Date().addingTimeInterval(frontmostWait)
+        while true {
+            if frontmostPID() == pid { return true }
+            if Date() >= deadline { return false }
+            usleep(20_000)
+        }
+    }
+
     @discardableResult
     public func releaseAll() -> [String] {
         let names = held.names

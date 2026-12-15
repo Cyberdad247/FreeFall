@@ -36,9 +36,16 @@ public enum AXSearch {
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
+        let (name, found) = collect(of: a, mapping: mapping, limit: limit, maxNodes: maxNodes)
+        return (name, found.map(\.1))
+    }
+
+    /// The walk behind `elements` and the element table (`ElementReader`):
+    /// each listed element with its AX handle.
+    static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int) -> (String?, [(AXNode, AXElementInfo)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
-        var out: [AXElementInfo] = []
+        var out: [(AXNode, AXElementInfo)] = []
         var stack = root.allWindows
         var seen = 0
         while let n = stack.popLast(), seen < maxNodes, out.count < limit {
@@ -53,9 +60,9 @@ public enum AXSearch {
                 let placeholder = n.string("AXPlaceholderValue") ?? ""
                 let value = String((n.value ?? "").prefix(120))
                 if !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty) {
-                    out.append(AXElementInfo(role: role, title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
-                                             id: id.nilIfEmpty, value: value.nilIfEmpty,
-                                             x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y)))
+                    out.append((n, AXElementInfo(role: role, title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
+                                                 id: id.nilIfEmpty, value: value.nilIfEmpty,
+                                                 x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y))))
                 }
             }
             // Text fields and buttons rarely hold more actionable children.
