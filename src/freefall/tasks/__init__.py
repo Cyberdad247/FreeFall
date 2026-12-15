@@ -108,6 +108,10 @@ class TaskStore:
         if task_id is None:
             a = self.active()
             task_id = a.id if a else None
+        self.note_for(task_id, text)
+
+    def note_for(self, task_id: int | None, text: str) -> None:
+        """Save to the chosen task. An unassigned note stays unassigned."""
         self.db.execute("INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, text, time.time()))
         self.db.commit()
 

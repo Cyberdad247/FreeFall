@@ -115,6 +115,12 @@ public final class ClientSession {
     public private(set) var sessionID: String?
     public private(set) var busy = false
     public private(set) var stopped = false
+    private var planning = false
+    private var takeoverPending = false
+    var acceptsTakeover: Bool {
+        config.interruptsOnInput && !takeoverPending && !stopped &&
+            (planning || busy || !executor.held.isEmpty)
+    }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
     var history: FrameHistory
@@ -226,11 +232,7 @@ public final class ClientSession {
         if config.inputTap || config.mode == .drive {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
-            let interrupts = config.interruptsOnInput
-            t.agentBusy = { [weak self] in
-                guard let self, interrupts else { return false }
-                return self.busy || !self.executor.held.isEmpty
-            }
+            t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, _ in
                 DispatchQueue.main.async { self?.userInput(d) }
             }
@@ -646,11 +648,18 @@ public final class ClientSession {
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
-                if l.label == "Paused" || l.label == "Listening" { halt(nack: nil) }
+                // The first response can take seconds. A confirmation
+                // is waiting for the user to click or type.
+                planning = l.label == "Thinking" || l.label == "Working"
+                if l.label == "Paused" || l.label == "Listening" {
+                    takeoverPending = false
+                    halt(nack: nil)
+                }
                 overlay?.model.setLabel(l.label, detail: l.detail)
                 events.label(l)
             }
         case EventType.commands:
+            guard !takeoverPending else { return }  // old commands may still be in flight
             if let c = try? env.payload(CommandsEvent.self) {
                 queue += c.cmds.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
@@ -661,6 +670,7 @@ public final class ClientSession {
                 if s.outcome == "block" { overlay?.model.showError(s.reason.map { String($0.prefix(40)) } ?? "Blocked for safety") }
             }
         case EventType.confirmRequest:
+            guard !takeoverPending else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
         case EventType.inkDraw:
             if let i = try? env.payload(InkDraw.self) { ink(i) }
@@ -1056,6 +1066,8 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
+        planning = false
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false
@@ -1071,7 +1083,8 @@ public final class ClientSession {
             return executor.releaseAll()
         }
         guard let scope else { return }
-        if !ids.isEmpty || scope == .escape || !released.isEmpty {
+        if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
+            if scope == .userInput { takeoverPending = true }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
             events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
         }

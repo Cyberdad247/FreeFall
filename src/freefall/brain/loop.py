@@ -733,9 +733,10 @@ class Brain:
                 assessment.cancel()  # each line the pointer returns is gated on its own
             await self._point(cmd, timing, frame)
             return
-        if cmd.verb == "note":
-            self.tasks.note(cmd.args["text"])
-        elif cmd.verb == "task":
+        # A note belongs to the task at dispatch, even if the active task
+        # changes while we wait for the client to accept the command.
+        note_task = self.tasks.active() if cmd.verb == "note" else None
+        if cmd.verb == "task":
             self._task_cmd(cmd)
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
@@ -823,6 +824,8 @@ class Brain:
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
+        if cmd.verb == "note" and res.error is None:
+            self.tasks.note_for(note_task.id if note_task else None, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
             self._opened = cmd.args["text"]
         if res.error:

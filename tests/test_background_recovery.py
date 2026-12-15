@@ -22,6 +22,7 @@ from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
+from brain_host import as_brain_host
 from test_server import ack, client, send, until
 
 import base64
@@ -49,6 +50,7 @@ async def refuse(ws, c, error):
 
 
 def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [["press cmd+l"], ['open "Safari"', 'done "opened Safari"']], seen)
 
@@ -87,6 +89,7 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     ],
 )
 def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, first, sent):
+    as_brain_host(monkeypatch, "macos")
     # The verifier sees only the screen. Even a confident guess cannot undo a
     # known refusal, including one after a successful click in the same turn.
     seen, lines = [], []
@@ -111,6 +114,7 @@ def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, fi
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     # A different line each turn: the same line three times in a row is the
     # repeat guard's to stop (#107), not the refusal cap's.
@@ -139,6 +143,7 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     ],
 )
 def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [["press cmd+l"], ['done "x"']], seen)
 
@@ -187,6 +192,7 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
     """Demo parity: "Write me a haiku about that game" after a game task, or
     "make the title bigger" after writing it, needs the earlier requests.
     Only while Memory is on; fenced, labelled untrusted, never in the run log."""
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(
         monkeypatch,
@@ -220,6 +226,7 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
 
 
 def test_earlier_tasks_are_kept_only_while_memory_is_on(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [['done "ok"']], seen)
 
@@ -242,6 +249,7 @@ def test_earlier_tasks_are_kept_only_while_memory_is_on(monkeypatch):
 
 
 def test_earlier_tasks_expire_and_do_not_cross_a_mode_change(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [['done "ok"']], seen)
 
@@ -264,6 +272,7 @@ def test_earlier_tasks_expire_and_do_not_cross_a_mode_change(monkeypatch):
 
 
 def test_only_tasks_the_user_started_are_called_the_users(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [['done "ok"']], seen)
 
@@ -291,6 +300,7 @@ def test_only_tasks_the_user_started_are_called_the_users(monkeypatch):
 def test_copy_sends_the_region_of_the_frame_as_a_picture(monkeypatch):
     """Demo parity: "take a screenshot of just the board": `copy X Y W H`
     carries the region of the frame the model saw, as a PNG, to the client."""
+    as_brain_host(monkeypatch, "macos")
     seen = []
     planner(monkeypatch, [["copy 10 20 50 40", 'done "copied the board"']], seen)
 

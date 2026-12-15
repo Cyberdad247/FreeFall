@@ -17,8 +17,6 @@ ISSUE = "issue #63"
 POSIX_UID = "the ChatGPT plan provider calls os.getuid, so it cannot run on Windows"
 POSIX_MODES = "checks POSIX file modes (0700 folders, 0600 files); Windows uses ACLs"
 TMP_PATH = "hard-codes /tmp, which Windows does not have"
-MAC_KEYS = "confirms a macOS shortcut (cmd+delete); a Windows brain gates Windows key names"
-MAC_ZOOM = "expects the macOS zoom shortcuts (cmd+= and cmd+-); a Windows brain sends Windows key names"
 LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
@@ -72,18 +70,10 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_instant.py::test_again_repeats_the_last_scroll_and_click_uses_the_pointer": LOOPBACK,
     "tests/test_instant.py::test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network": LOOPBACK,
     "tests/test_instant.py::test_instant_runs_through_gate_and_mode": LOOPBACK,
-    "tests/test_instant.py::test_open_is_a_gated_command": MAC_ZOOM,
     "tests/test_instant.py::test_spoken_click_lands_at_the_pointer_from_push_to_talk": LOOPBACK,
     "tests/test_instant.py::test_unmatched_text_still_goes_to_the_model": TMP_PATH,
     # tests/test_safety_tasks_capture.py
-    "tests/test_safety_tasks_capture.py::test_confirmation_cannot_be_split_or_padded": MAC_KEYS,
-    "tests/test_safety_tasks_capture.py::test_deny_sees_through_shell_obfuscation_and_multiline_asks": "shell-command rules are written for a POSIX shell; Windows asks instead of denying",
-    "tests/test_safety_tasks_capture.py::test_rule_confirm_beats_low_risk": MAC_KEYS,
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
-    # tests/test_server.py
-    "tests/test_server.py::test_confirmation_approval_and_task_events": MAC_KEYS,
-    "tests/test_server.py::test_consent_confirmation_and_revocation": MAC_KEYS,
-    "tests/test_server.py::test_held_modifier_runs_without_confirmation_but_delete_asks": MAC_KEYS,
     # tests/test_windows_control.py
     "tests/test_windows_control.py::test_windows_serve_and_bridge_end_to_end": "known gap: times out on the hosted Windows runner; needs a real Windows machine",
 }
@@ -98,33 +88,42 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             item.add_marker(pytest.mark.skip(reason=f"Windows: {reason} ({ISSUE})"))
 
 
-# Gate and hold tests may not depend on the OS that runs them. Every SafetyGate
-# they build (directly, as a WireGate, or through session.create) names its
-# platform, and the brain reads key names like that platform's brain
-# (brain_host.as_brain_host). Otherwise a macOS shortcut test passes on a Mac
-# and fails on Windows, or the other way round, without anyone noticing.
-# They run as a Mac brain on every runner unless a test names another host.
+# Tests may not depend on the OS that runs them through the brain's key names.
+# A client only talks to a brain on its own machine, so a gate for a named
+# platform always runs in a brain that reads key names like that platform
+# ("delete" is forward delete on Windows). Every test that builds a SafetyGate
+# (directly, as a WireGate, or through session.create) with a platform sets the
+# brain host to match first (brain_host.as_brain_host). Otherwise a macOS
+# shortcut test passes on a Mac and fails on Windows, or the other way round,
+# without anyone noticing. A gate without a platform takes the brain's own OS,
+# which always matches. Gate and hold tests also run as a Mac brain on every
+# runner unless they name another host, and must name the gate's platform.
 GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_capture.py")
 
 
 @pytest.fixture(autouse=True)
-def _gate_tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    if not request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS):
-        yield
-        return
-    from brain_host import as_brain_host, reads_windows_keys
+def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    import brain_host
 
     from freefall.safety.gate import SafetyGate
 
-    as_brain_host(monkeypatch, "macos")
+    gate_test = request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS)
+    if gate_test:
+        brain_host.as_brain_host(monkeypatch, "macos")
     problems: list[str] = []
     original = SafetyGate.__init__
 
     def checked(self, *args, platform=None, **kw):
         if platform is None:
-            problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
-        elif (platform == "windows") != reads_windows_keys():
-            host = "a Windows brain" if reads_windows_keys() else "a Mac or Linux brain"
+            if gate_test:
+                problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
+        elif brain_host.HOST is None:
+            problems.append(
+                f"a {platform} gate in a brain that reads key names like the OS running the test: "
+                f"call brain_host.as_brain_host(monkeypatch, {platform!r}) before building it"
+            )
+        elif (platform == "windows") != brain_host.reads_windows_keys():
+            host = "a Windows brain" if brain_host.reads_windows_keys() else "a Mac or Linux brain"
             problems.append(
                 f"a {platform} gate while the brain reads key names like {host}: "
                 f"call brain_host.as_brain_host(monkeypatch, {platform!r})"
@@ -134,4 +133,4 @@ def _gate_tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkey
     monkeypatch.setattr(SafetyGate, "__init__", checked)
     yield
     if problems:
-        pytest.fail("this gate test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))
+        pytest.fail("this test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))

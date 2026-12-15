@@ -14,6 +14,7 @@ import json
 import pytest
 
 from freefall.decide.fake import FakeDecider
+from brain_host import as_brain_host
 from test_background_recovery import planner, refuse
 from test_server import DELETE, ack, client, send, until
 
@@ -63,6 +64,8 @@ async def approve_then_refuse(ws):
 
 @pytest.mark.parametrize("step_done", [0.95, 0.1])
 def test_a_no_on_the_retry_stops_the_task(monkeypatch, step_done):
+    as_brain_host(monkeypatch, "macos")
+
     # 0.95: an early step_done would pass (#391 must still give the retry); 0.1: it would not.
     async def script(ws):
         await approve_then_refuse(ws)
@@ -76,6 +79,8 @@ def test_a_no_on_the_retry_stops_the_task(monkeypatch, step_done):
 
 
 def test_a_yes_on_the_retry_runs_it(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def script(ws):
         await approve_then_refuse(ws)
         await answer(ws, True)
@@ -86,6 +91,8 @@ def test_a_yes_on_the_retry_runs_it(monkeypatch):
 
 
 def test_a_third_identical_attempt_is_neither_asked_nor_posted(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
     async def script(ws):
         await approve_then_refuse(ws)
         await approve_then_refuse(ws)  # the retry asked again
