@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import AsyncIterator, Sequence
 
 from ..commands import model_space
+from ..redact import redact
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -76,7 +77,7 @@ class OpenAICompatibleProvider:
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {msg[:200]}")
+                raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
                 if text:

@@ -6,6 +6,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from ..redact import redact
 from .base import ProviderError, StreamTiming
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
@@ -30,20 +31,25 @@ async def aclose_all() -> None:
 
 
 def _safe_error_text(body: bytes, limit: int = 400) -> str:
-    """Error message only. Drops account ids and other echoed fields."""
+    """Error message only, with credentials scrubbed. Drops account ids and
+    other echoed fields; keeps the error code when the body has one."""
     text = body.decode("utf-8", "replace")
     try:
         data = json.loads(text)
         err = data.get("error", data) if isinstance(data, dict) else data
+        if isinstance(err, list) and err and isinstance(err[0], dict):
+            err = err[0].get("error", err[0])
         if isinstance(err, dict):
             text = str(err.get("message") or err.get("type") or err.get("status") or err)
-        elif isinstance(err, list) and err and isinstance(err[0], dict):
-            text = str(err[0].get("error", {}).get("message", err[0]))
+            code = err.get("code") or err.get("status")
+            if isinstance(code, (str, int)) and str(code) not in text:
+                text = f"{code}: {text}"
         else:
             text = str(err)
     except (ValueError, AttributeError):
         pass
-    return text[:limit]
+    # Scrub before cutting, so a key is never left half-visible at the limit.
+    return redact(text)[:limit]
 
 
 async def sse_json(

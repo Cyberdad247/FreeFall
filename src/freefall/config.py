@@ -134,6 +134,9 @@ class Config:
         return (env or self.base_urls.get(vendor) or "").rstrip("/")
 
     def set_key_env(self, vendor: str, env_name: str) -> None:
+        from .redact import remember_env
+
+        remember_env(env_name)  # its value is scrubbed from provider errors
         envs = self.key_envs.setdefault(vendor, [])
         if env_name in envs:
             envs.remove(env_name)

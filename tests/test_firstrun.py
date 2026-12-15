@@ -12,7 +12,8 @@ from websockets.asyncio.server import unix_serve
 
 import pytest
 
-from freefall.cli import build_parser, doctor_fixes, doctor_notes, main, serve_notes
+from freefall.cli import (app_selection, build_parser, doctor_fixes, doctor_notes, exit_with_app, main,
+                              selected_key_report, serve_notes)
 from freefall.commands import Command, parse_all, parse_line
 from freefall.config import Config
 from freefall.providers import get_provider
@@ -21,6 +22,7 @@ from freefall.server import Hub
 from freefall.server.dispatch import DryRunOnly, WireSink
 from freefall.server.session import HEADER, Session
 
+FAKE_OR_KEY = "sk-or-v1-" + "x" * 24  # synthetic, built at runtime
 ALL_OK = [("Screen Recording", "ok", ""), ("Input Monitoring", "ok", ""), ("Post events", "ok", ""),
           ("Accessibility", "ok", ""), ("Microphone", "ok", "")]
 
@@ -73,6 +75,78 @@ def test_serve_falls_back_to_local_decider(monkeypatch):
     assert cfg.decider == "local" and len(notes) == 1 and "offline" in notes[0]
     cfg = Config(provider="openrouter:google/gemini-3.1-flash-lite", decider="local")
     assert "OPENROUTER_API_KEY" in serve_notes(cfg)[0]
+
+
+def test_serve_says_where_the_key_came_from(monkeypatch):
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
+    monkeypatch.setenv("FREEFALL_APP_KEYS", "OPENROUTER_API_KEY")
+    notes = serve_notes(Config(provider="openrouter:x/y", decider="local"))
+    assert notes == ["model openrouter:x/y uses OPENROUTER_API_KEY, from Freefall.app (Keychain)"]
+    assert not any("sk-or" in n for n in notes)
+    monkeypatch.delenv("FREEFALL_APP_KEYS")
+    assert serve_notes(Config(provider="openrouter:x/y", decider="local"))[0].endswith("from this environment")
+
+
+def test_serve_without_key_says_who_should_supply_it(monkeypatch):
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("FREEFALL_APP_KEYS", "")  # started by the app, nothing saved
+    assert "not saved in Freefall.app" in serve_notes(Config(provider="openrouter:x/y", decider="local"))[0]
+    monkeypatch.delenv("FREEFALL_APP_KEYS")  # started by hand
+    note = serve_notes(Config(provider="openrouter:x/y", decider="local"))[0]
+    assert "export OPENROUTER_API_KEY=" in note and "reach only the brain the app starts" in note
+
+
+class _Run:
+    def __init__(self, provider, has_key):
+        self.provider, self.has_key, self.calls = provider, has_key, []
+
+    def __call__(self, argv):
+        from types import SimpleNamespace
+
+        self.calls.append(argv)
+        if argv[0].endswith("defaults"):
+            return SimpleNamespace(returncode=0 if self.provider else 1, stdout=(self.provider or "") + "\n")
+        return SimpleNamespace(returncode=0 if self.has_key else 44, stdout="")
+
+
+def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("FREEFALL_KEYCHAIN_SERVICE", "ai.freefall.test")
+    run = _Run("OpenRouter", True)
+    app = app_selection(run)
+    assert app == ("OpenRouter", True)
+    keychain_call = run.calls[1]
+    assert keychain_call[:2] == ["/usr/bin/security", "find-generic-password"]
+    assert "-w" not in keychain_call and "-g" not in keychain_call  # never reads the secret
+    assert keychain_call[keychain_call.index("-s") + 1] == "ai.freefall.test"
+    lines = selected_key_report(Config(provider="openrouter:x/y"), *app)
+    assert lines[0] == "Selected model: openrouter:x/y. Its key OPENROUTER_API_KEY is NOT set in this terminal."
+    assert "saved in the Keychain" in lines[1] and "only to the brain the app starts" in lines[1]
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
+    lines = selected_key_report(Config(provider="openrouter:x/y"), *app_selection(_Run("OpenRouter", False)))
+    assert "available here (from $OPENROUTER_API_KEY)" in lines[0]
+    assert "no OPENROUTER_API_KEY is saved in the app" in lines[1]
+    assert not any("sk-or" in line for line in lines)
+
+    assert selected_key_report(Config(provider="fake:demo"), *app_selection(_Run("Demo", True))) == [
+        "Selected model: fake:demo (needs no key)", "Freefall.app uses Demo, which needs no key."]
+    assert app_selection(_Run(None, True)) == (None, None)  # app never opened
+
+
+def test_brain_exits_when_the_app_closes_its_stdin(monkeypatch):
+    import os
+    import signal
+    import threading
+
+    fired = threading.Event()
+    monkeypatch.setattr(os, "kill", lambda pid, sig: fired.set() if sig == signal.SIGTERM else None)
+    r, w = os.pipe()
+    exit_with_app(os.fdopen(r, "rb"))
+    assert not fired.wait(0.2)  # the app is still there
+    os.close(w)  # the app went away
+    assert fired.wait(2)
 
 
 def test_serve_parser_accepts_provider_flags():

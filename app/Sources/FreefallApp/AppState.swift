@@ -114,13 +114,18 @@ final class AppState: ObservableObject {
         BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
     }
 
-    /// Keychain keys handed to the brain we start, as environment variables of that process only.
-    func keychainKeys() -> [String: String] {
-        var out: [String: String] = [:]
-        for account in BrainLaunch.keyAccounts {
-            if let v = KeychainStore.read(account: account) { out[account] = v }
-        }
-        return out
+    /// Keychain accounts handed to the brain we start, as environment variables
+    /// of that process only: the selected provider's, the Live model's, and
+    /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
+    var keyAccountsForBrain: [String] {
+        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+    }
+
+    /// What to say when the app uses a brain it did not start.
+    var externalBrainNote: String {
+        let account = BrainLaunch.provider(named: provider).keyAccount
+        return BrainLaunch.externalBrainNote(brainURL: brainURL, provider: provider,
+                                             keySaved: account.map { KeychainStore.has(account: $0) } ?? false)
     }
 
     /// Plain-words check before a real run: does the picked provider have a key?
@@ -141,18 +146,20 @@ final class AppState: ObservableObject {
         session = nil
         status = .connecting
         guard autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil else {
+            brainNote = brain.running ? nil : externalBrainNote  // keys are never pushed to a brain we did not start
             openSession()
             return
         }
         brainNote = brain.running ? nil : "Starting the brain"
-        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: keychainKeys()) { [weak self] outcome in
+        let accounts = keyAccountsForBrain
+        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
             case .started:
                 self.brainNote = nil
                 self.openSession()
             case .alreadyRunning:
-                self.brainNote = self.brain.running ? nil : "Using the brain already running at \(self.brainURL)"
+                self.brainNote = self.brain.running ? nil : self.externalBrainNote
                 self.openSession()
             case .failed(let why):
                 self.brainNote = why
@@ -406,46 +413,6 @@ enum HistoryStore {
     }
     static func save(_ t: [TaskRecord]) {
         if let d = try? JSONEncoder().encode(Array(t.prefix(200))) { try? d.write(to: url, options: .atomic) }
-    }
-}
-
-/// API keys live in the login Keychain as generic passwords. They are never
-/// read back into the UI, only "Saved in Keychain".
-enum KeychainStore {
-    static let service = "ai.freefall.app"
-
-    static func save(_ value: String, account: String) -> Bool {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
-        let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
-                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
-        return KeychainWrite.save(
-            update: { SecItemUpdate(query as CFDictionary, attributes as CFDictionary) },
-            insert: { SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
-        )
-    }
-
-    /// Only for handing the key to the brain process; never shown in the UI.
-    static func read(account: String) -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
-    }
-
-    static func has(account: String) -> Bool {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecReturnAttributes as String: true]
-        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
-    }
-
-    @discardableResult
-    static func delete(account: String) -> Bool {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account]
-        return SecItemDelete(q as CFDictionary) == errSecSuccess
     }
 }
 

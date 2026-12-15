@@ -2,6 +2,7 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct BrainLaunchTests {
+    static let fake = "sk-or-v1-" + String(repeating: "x", count: 16)  // synthetic, built at runtime
     @Test func providerSpecUsesModelOrDefault() {
         #expect(BrainLaunch.spec(provider: "OpenRouter", model: "google/gemini-3.1-flash-lite") == "openrouter:google/gemini-3.1-flash-lite")
         #expect(BrainLaunch.spec(provider: "Anthropic", model: "  ") == "anthropic:claude-haiku-5-5")
@@ -10,6 +11,46 @@ import Testing
         #expect(BrainLaunch.spec(provider: "openai", model: "gpt-6-luna") == "openai:gpt-6-luna")
         #expect(BrainLaunch.keyAccounts == ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"])
         #expect(BrainLaunch.provider(named: "Demo").keyAccount == nil)
+    }
+
+    @Test func brainGetsTheSelectedProvidersKeyNotEveryKey() {
+        #expect(BrainLaunch.brainKeyAccounts(provider: "OpenRouter", liveProvider: "gemini-live:gemini-4-live")
+            == ["OPENROUTER_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Anthropic", liveProvider: "openai-realtime:gpt-realtime")
+            == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+        #expect(BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: "gemini-live:x") == ["GEMINI_API_KEY", "OPENAI_API_KEY"])
+        #expect(!BrainLaunch.brainKeyAccounts(provider: "OpenAI", liveProvider: "openai:x").contains("OPENROUTER_API_KEY"))
+    }
+
+    @Test func childEnvironmentCarriesKeysAndOnlyTheirNames() {
+        let env = BrainLaunch.childEnvironment(base: ["PATH": "/usr/bin", "OPENAI_API_KEY": "inherited"],
+                                               keys: ["OPENROUTER_API_KEY": Self.fake, "OPENAI_API_KEY": ""])
+        #expect(env["OPENROUTER_API_KEY"] == Self.fake)
+        #expect(env["OPENAI_API_KEY"] == "inherited")  // an empty Keychain value never blanks the environment
+        #expect(env["FREEFALL_APP_KEYS"] == "OPENROUTER_API_KEY")
+        #expect(env["FREEFALL_EXIT_WITH_APP"] == "1" && env["PYTHONUNBUFFERED"] == "1" && env["PATH"] == "/usr/bin")
+        #expect(BrainLaunch.childEnvironment(base: [:], keys: [:])["FREEFALL_APP_KEYS"] == "")
+    }
+
+    @Test func keyFingerprintChangesWithTheKey() {
+        let a = BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one"])
+        #expect(a == BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "one", "OPENAI_API_KEY": ""]))
+        #expect(a != BrainLaunch.fingerprint(["OPENROUTER_API_KEY": "two"]))
+        #expect(a != BrainLaunch.fingerprint([:]))
+    }
+
+    @Test func externalBrainNoteSaysKeysStayInTheApp() {
+        let n = BrainLaunch.externalBrainNote(brainURL: "ws://127.0.0.1:8765/v1/session", provider: "OpenRouter", keySaved: true)
+        #expect(n.contains("already running") && n.contains("started outside the app") && n.contains("OPENROUTER_API_KEY"))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "OpenRouter", keySaved: false).contains("outside the app"))
+        #expect(!BrainLaunch.externalBrainNote(brainURL: "u", provider: "Demo", keySaved: true).contains("key"))
+    }
+
+    @Test func redactScrubsKeysAndTokenShapes() {
+        let key = "plain-synthetic-value-42"
+        let t = BrainLaunch.redact("bad \(key) Bearer abcdef123456 sk-or-v1-abcdef123 ?key=AIzaXYZ&alt=sse", secrets: [key, "short"])
+        #expect(!t.contains(key) && !t.contains("abcdef123456") && !t.contains("sk-or") && !t.contains("AIzaXYZ"))
+        #expect(t.contains("Bearer [redacted]") && t.contains("alt=sse") && t.hasPrefix("bad "))
     }
 
     @Test func demoModelAlwaysGetsADryRun() {

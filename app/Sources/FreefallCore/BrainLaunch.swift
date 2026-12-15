@@ -38,8 +38,77 @@ public enum BrainLaunch {
                  defaultModel: "demo", keyHint: "A scripted model for a first look: no key, no network"),
     ]
 
-    /// Every Keychain account the brain may read (passed to it as env vars).
+    /// Every Keychain account the app can store (Settings > Models > API keys).
     public static var keyAccounts: [String] { providers.compactMap(\.keyAccount) }
+
+    /// The accounts handed to the brain the app starts: the selected
+    /// provider's key, the Live model's key, and the OpenAI key, which the
+    /// brain uses for push-to-talk speech-to-text and the safety checker (it
+    /// falls back to an offline checker without one). Other saved keys stay
+    /// in the Keychain.
+    public static func brainKeyAccounts(provider name: String, liveProvider: String) -> [String] {
+        let liveVendor = liveProvider.split(separator: ":").first.map { $0.lowercased() } ?? ""
+        let liveKey = ["gemini-live": "GEMINI_API_KEY", "gemini": "GEMINI_API_KEY",
+                       "openai-realtime": "OPENAI_API_KEY", "realtime": "OPENAI_API_KEY",
+                       "openai": "OPENAI_API_KEY"][liveVendor]
+        var out: [String] = []
+        for a in [provider(named: name).keyAccount, liveKey, "OPENAI_API_KEY"].compactMap({ $0 }) where !out.contains(a) {
+            out.append(a)
+        }
+        return out
+    }
+
+    /// Environment for the brain the app starts: the app's own environment,
+    /// plus the Keychain keys (child process only; never arguments, files or
+    /// the WebSocket), plus the key names (never values) so the brain can say
+    /// where its key came from, plus the exit-with-app switch: the brain quits
+    /// when the app closes its stdin, so a crashed app never leaves a brain
+    /// with stale keys behind.
+    public static func childEnvironment(base: [String: String], keys: [String: String]) -> [String: String] {
+        var env = base
+        let given = keys.filter { !$0.value.isEmpty }
+        for (k, v) in given { env[k] = v }
+        env["FREEFALL_APP_KEYS"] = given.keys.sorted().joined(separator: ",")
+        env["FREEFALL_EXIT_WITH_APP"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+    }
+
+    /// In-memory fingerprint of the keys a brain was started with, so a
+    /// changed key restarts it. Hasher is seeded per process; never persisted.
+    public static func fingerprint(_ keys: [String: String]) -> Int {
+        var h = Hasher()
+        for (k, v) in keys.filter({ !$0.value.isEmpty }).sorted(by: { $0.key < $1.key }) {
+            h.combine(k)
+            h.combine(v)
+        }
+        return h.finalize()
+    }
+
+    /// Plain words when the app talks to a brain it did not start: keys saved
+    /// in the app are not pushed to it.
+    public static func externalBrainNote(brainURL: String, provider name: String, keySaved: Bool) -> String {
+        let p = provider(named: name)
+        var note = "Using the brain already running at \(brainURL)."
+        if let account = p.keyAccount, keySaved {
+            note += " Your \(p.name) key is saved in Freefall, but this brain was started outside the app and uses its own environment (\(account))."
+        }
+        return note
+    }
+
+    /// Scrub key values and common token shapes from text shown in the UI.
+    public static func redact(_ text: String, secrets: [String]) -> String {
+        var t = text
+        for s in secrets where s.count >= 8 { t = t.replacingOccurrences(of: s, with: "[redacted]") }
+        let patterns = [(#"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}"#, "$1 [redacted]"),
+                        (#"\bsk-[A-Za-z0-9_\-]{8,}"#, "[redacted]"),
+                        (#"\bAIza[0-9A-Za-z_\-]{30,}"#, "[redacted]"),
+                        (#"([?&](?:key|api[_-]?key|access[_-]?token|token)=)[^&\s"']+"#, "$1[redacted]")]
+        for (p, r) in patterns {
+            t = t.replacingOccurrences(of: p, with: r, options: [.regularExpression, .caseInsensitive])
+        }
+        return t
+    }
 
     public static func provider(named name: String) -> Provider {
         providers.first { $0.name.lowercased() == name.lowercased() } ?? providers[0]

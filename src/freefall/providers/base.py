@@ -34,7 +34,14 @@ __all__ = [
 
 
 class ProviderError(RuntimeError):
-    """Raised for HTTP or protocol errors. Message must not contain secrets."""
+    """Raised for HTTP or protocol errors. The message is scrubbed of
+    configured keys and token shapes (`freefall.redact`) as a backstop;
+    adapters should still never put a key in it."""
+
+    def __init__(self, *args: object) -> None:
+        from ..redact import redact
+
+        super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
 
 
 @dataclass

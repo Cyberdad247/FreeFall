@@ -83,7 +83,7 @@ struct OnboardingView: View {
             return Copy(title: "Let Freefall use your apps", body: "Accessibility lets Freefall press buttons and type for you, and stop the moment you touch the mouse or keyboard.",
                         pane: "Privacy_Accessibility", waiting: "Waiting for Accessibility")
         case .model:
-            return Copy(title: "Pick a model", body: "Any provider works. Your key goes to the login Keychain and is handed only to the brain on this Mac.",
+            return Copy(title: "Pick a model", body: "Any provider works. Your key goes to the login Keychain and is handed only to the brain Freefall starts on this Mac.",
                         pane: "", waiting: "")
         case .tryIt:
             return Copy(title: "Try a dry run", body: "Freefall looks at your screen and plans its steps. Dry run: it draws where it would act and clicks nothing.",
@@ -162,7 +162,7 @@ struct OnboardingView: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
                     Text("\(account) saved in Keychain").font(T.callout).foregroundStyle(P.ink2)
                     Spacer()
-                    Button("Replace") { KeychainStore.delete(account: account); keySaved.toggle() }.buttonStyle(LinkButton())
+                    Button("Replace") { KeychainStore.delete(account: account); keySaved.toggle(); state.brainSettingsChanged() }.buttonStyle(LinkButton())
                 } else {
                     SecureField("Paste your \(chosen.name) key", text: $keyDraft).textFieldStyle(.roundedBorder)
                         .onSubmit(saveKey)

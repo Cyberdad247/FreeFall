@@ -46,25 +46,23 @@ def _config_from_args(args) -> Config:
     return cfg
 
 
-def _vendor_has_key(cfg: Config, spec: str) -> bool:
+def _key_vendor(spec: str) -> str | None:
+    """The vendor whose key a spec needs (None = no key needed)."""
     vendor, rest = split_spec(spec)
-    if vendor in {"local", "heuristic", "none", "fake"}:
-        return True
-    if vendor in {"openai", "openai-decisions", "decisions"}:
-        return cfg.api_key("openai") is not None
-    if vendor in {"jev", "typesafe"}:
-        return cfg.api_key("typesafe") is not None
+    if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible"}:
+        return None
     if vendor == "structured":
-        return _vendor_has_key(cfg, rest)
-    if vendor in {"ollama", "lmstudio", "vllm", "openai-compatible"}:
-        return True
-    key_vendor = {
+        return _key_vendor(rest)
+    return {
+        "openai-decisions": "openai", "decisions": "openai", "jev": "typesafe",
         "claude": "anthropic", "google": "gemini", "gemini-live": "gemini", "gemini-computer-use": "gemini",
         "openai-realtime": "openai", "realtime": "openai",
-    }.get(
-        vendor, vendor
-    )
-    return cfg.api_key(key_vendor) is not None
+    }.get(vendor, vendor)
+
+
+def _vendor_has_key(cfg: Config, spec: str) -> bool:
+    key_vendor = _key_vendor(spec)
+    return key_vendor is None or cfg.api_key(key_vendor) is not None
 
 
 # ---------------------------------------------------------------------- doctor
@@ -129,6 +127,72 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
 
 KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
                "openrouter": "OPENROUTER_API_KEY"}
+
+# Freefall.app: provider names in Settings -> brain vendor. Keys live in the
+# login Keychain (service ai.freefall.app, account = env var name) and reach
+# only the brain the app starts, as that process's environment.
+APP_ID = "ai.freefall.app"
+APP_PROVIDERS = {"openrouter": "openrouter", "openai": "openai", "anthropic": "anthropic", "gemini": "gemini",
+                 "local": "ollama", "demo": "fake"}
+# Set by Freefall.app on the brain it starts: the key env var names it supplied
+# from the Keychain (names only, never values). Present = the app started us.
+APP_KEYS_ENV = "FREEFALL_APP_KEYS"
+
+
+def app_keychain_service() -> str:
+    return os.environ.get("FREEFALL_KEYCHAIN_SERVICE") or APP_ID
+
+
+def _run_quiet(argv: list[str]):
+    import subprocess
+
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def app_selection(run=_run_quiet) -> tuple[str | None, bool | None]:
+    """(provider picked in Freefall.app, is its key saved in the Keychain).
+
+    Reads the app's settings and asks the Keychain whether an item exists
+    (`security find-generic-password` without -g/-w: attributes only, the key
+    is never read or printed, and there is no prompt)."""
+    r = run(["/usr/bin/defaults", "read", APP_ID, "provider"])
+    if r is None or r.returncode != 0 or not r.stdout.strip():
+        return None, None
+    name = r.stdout.strip()
+    account = KEY_ENV_FOR.get(APP_PROVIDERS.get(name.lower(), ""))
+    if account is None:
+        return name, None
+    k = run(["/usr/bin/security", "find-generic-password", "-s", app_keychain_service(), "-a", account])
+    return name, (None if k is None else k.returncode == 0)
+
+
+def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bool | None) -> list[str]:
+    """Plain words: the selected model, and whether its key is available. Never a key value."""
+    lines = []
+    key_vendor = _key_vendor(cfg.provider)
+    if key_vendor is None:
+        lines.append(f"Selected model: {cfg.provider} (needs no key)")
+    else:
+        env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
+        src = cfg.api_key_source(key_vendor)
+        lines.append(f"Selected model: {cfg.provider}. Its key {env} is "
+                     + (f"available here (from ${src})." if src else "NOT set in this terminal."))
+    if app_provider:
+        account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
+        if account is None:
+            lines.append(f"Freefall.app uses {app_provider}, which needs no key.")
+        elif app_key_saved:
+            lines.append(f"Freefall.app uses {app_provider}. Its key {account} is saved in the Keychain and goes "
+                         "only to the brain the app starts. A brain you start here reads this terminal instead.")
+        elif app_key_saved is False:
+            lines.append(f"Freefall.app uses {app_provider}, but no {account} is saved in the app yet. "
+                         "Paste it in Freefall > Settings > Models.")
+        else:
+            lines.append(f"Freefall.app uses {app_provider}; could not check the Keychain for {account}.")
+    return lines
 PERM_PANES = {
     "Screen Recording": ("Privacy_ScreenCapture", "Screen & System Audio Recording",
                          "Freefall cannot see the screen, so the model gets no frames."),
@@ -168,8 +232,9 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
     usable = bool(key_vendors) or bool(local_up)
     if not usable:
         fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
-                     "export OPENROUTER_API_KEY=... (one key, many models), or paste a key in Freefall.app > "
-                     "Settings > Models, or start Ollama (ollama serve). To try it with no model at all: "
+                     "export OPENROUTER_API_KEY=... (one key, many models), or start Ollama (ollama serve). "
+                     "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
+                     "only to the brain it starts, not to this terminal. To try it with no model at all: "
                      "freefall run --provider fake:demo --text hi")
     elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
@@ -250,6 +315,8 @@ def cmd_doctor(args) -> int:
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
+    for line in selected_key_report(cfg, *app_selection()):
+        print(line)
     brain_up = _port_open("127.0.0.1", 8765)
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
           "not running (Freefall.app starts one by itself; by hand: freefall serve)"))
@@ -617,12 +684,43 @@ def serve_notes(cfg: Config) -> list[str]:
     if not _vendor_has_key(cfg, cfg.decider):
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
+    from_app = os.environ.get(APP_KEYS_ENV)
+    key_vendor = _key_vendor(cfg.provider)
     if not _vendor_has_key(cfg, cfg.provider):
-        vendor, _ = split_spec(cfg.provider)
-        env = KEY_ENV_FOR.get(vendor, f"a {vendor} key")
-        notes.append(f"model {cfg.provider} needs {env}, which is not set: tasks will fail until you add it "
-                     "(Freefall.app > Settings > Models) or pick another model")
+        env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
+        if from_app is not None:
+            notes.append(f"model {cfg.provider} needs {env}, which is not saved in Freefall.app: tasks will fail "
+                         "until you paste it in Settings > Models or pick another model")
+        else:
+            notes.append(f"model {cfg.provider} needs {env}, which is not set: tasks will fail until you export "
+                         f"{env}=... before starting this brain, or pick another model. Keys saved in "
+                         "Freefall.app reach only the brain the app starts")
+    elif key_vendor is not None:
+        src = cfg.api_key_source(key_vendor)
+        supplied = set(filter(None, (from_app or "").split(",")))
+        where = "from Freefall.app (Keychain)" if src in supplied else "from this environment"
+        notes.append(f"model {cfg.provider} uses {src}, {where}")
     return notes
+
+
+def exit_with_app(stdin=None) -> None:
+    """Freefall.app keeps our stdin open; when the app goes away (even a crash
+    or force quit) stdin closes and the brain it started exits with it, so a
+    stale brain with old keys never outlives the app."""
+    import signal
+    import threading
+
+    stream = stdin or sys.stdin.buffer
+
+    def watch():
+        try:
+            while stream.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=watch, name="exit-with-app", daemon=True).start()
 
 
 def cmd_serve(args):
@@ -633,6 +731,8 @@ def cmd_serve(args):
         cfg.log_sessions = True
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
+    if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        exit_with_app()
     if cfg.pointer:
         from .point import PointerError, pointer_url
 
