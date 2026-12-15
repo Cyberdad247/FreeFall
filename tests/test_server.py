@@ -494,3 +494,68 @@ def test_inspect_overlay_and_say():
             assert len(await result) == 2
 
     asyncio.run(run())
+
+
+def test_port_probes_do_not_log_handshake_tracebacks(monkeypatch):
+    """The app checks the port with a bare connect-and-close; plain HTTP
+    clients send Connection: close. Neither is worth a traceback in
+    brain.log. A malformed request still is."""
+    import logging
+    from pathlib import Path
+    from websockets.asyncio.server import serve as listen
+    from freefall import server
+
+    records: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = Keep()
+    log = server.ws_logger()
+    log.addHandler(handler)
+
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        try:
+            port = await asyncio.wait_for(ready, 5)
+
+            async def send(data: bytes) -> None:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                if data:
+                    writer.write(data)
+                    await writer.drain()
+                    await reader.read(100)
+                writer.close()
+                await writer.wait_closed()
+
+            await send(b"")  # BrainProcess.listening: connect, close
+            await send(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            await asyncio.sleep(0.2)
+            assert [r.getMessage() for r in records] == []
+            await send(b"NOT HTTP\r\n\r\n")  # a broken client, not a probe
+            for _ in range(50):
+                if records:
+                    break
+                await asyncio.sleep(0.02)
+            assert [r.getMessage() for r in records] == ["opening handshake failed"]
+            assert records[0].exc_info is not None
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        with socket_dir() as directory:
+            asyncio.run(run())
+    finally:
+        log.removeHandler(handler)
