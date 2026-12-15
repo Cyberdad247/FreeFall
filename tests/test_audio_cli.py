@@ -204,3 +204,52 @@ def test_gemini_stt_mocked(monkeypatch):
     assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
     assert seen["key"] == "test-key"
     assert seen["mime"] == "audio/wav"
+
+
+def _stt_capture(monkeypatch, spec, env=None):
+    """Transcribe through a mocked endpoint and return (text, headers seen)."""
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    for name in ("OPENAI_API_KEY", "OPENAI_COMPATIBLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["auth"] = req.headers.get("authorization")
+        return httpx.Response(200, json={"text": "open notes"})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt(spec, Config())
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+    return text, seen
+
+
+def test_openai_compatible_stt_works_without_a_key(monkeypatch):
+    text, seen = _stt_capture(monkeypatch, "openai-compatible:local-stt")
+    assert text == "open notes"
+    assert seen["url"] == "http://localhost:8000/v1/audio/transcriptions"
+    assert seen["auth"] is None  # no "Bearer None" sent to a keyless server
+
+
+def test_openai_compatible_stt_sends_a_key_when_set(monkeypatch):
+    _, seen = _stt_capture(monkeypatch, "openai-compatible:local-stt", {"OPENAI_COMPATIBLE_API_KEY": "test-key"})
+    assert seen["auth"] == "Bearer test-key"
+
+
+def test_hosted_openai_stt_still_needs_a_key(monkeypatch):
+    import pytest
+
+    with pytest.raises(RuntimeError, match="no API key for STT openai:gpt-4o-mini-transcribe"):
+        _stt_capture(monkeypatch, "openai:gpt-4o-mini-transcribe")
