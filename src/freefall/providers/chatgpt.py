@@ -121,8 +121,18 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def ownership_issue() -> str | None:
+    """Windows needs a native ownership check before we can trust a CLI."""
+    if not hasattr(os, "getuid"):
+        return ("Freefall could not find a trusted Codex CLI because file ownership checks "
+                "are unavailable on this platform. Choose another provider.")
+    return None
+
+
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    if ownership_issue():
+        return False
     try:
         st = path.stat()
     except OSError:
@@ -173,6 +183,8 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     current-folder entries are skipped). Every candidate must pass
     `trusted_executable`. Callers keep the returned path and use it for every
     Codex command they run."""
+    if ownership_issue():
+        return None
     env = os.environ if env is None else env
     explicit = (getattr(config, "codex_bin", "") or env.get("FREEFALL_CODEX_BIN") or "").strip()
     if explicit:
@@ -623,7 +635,7 @@ class ChatGPTProvider:
     def _launch(self) -> list[str]:
         if self._argv is None:
             if not self.codex_bin:
-                raise ProviderError(INSTALL_HINT)
+                raise ProviderError(ownership_issue() or INSTALL_HINT)
             self._argv = launch_argv(self.codex_bin)
         return self._argv
 

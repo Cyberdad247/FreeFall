@@ -96,6 +96,29 @@ def test_find_codex_uses_trusted_folders_and_never_installs(tmp_path):
     assert chatgpt.find_codex(None, env={"FREEFALL_CODEX_BIN": str(exe)}, home=tmp_path / "x") == str(exe)
 
 
+def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
+    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("PATH", str(exe.parent))
+    monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
+
+    def unexpected_status(_):
+        pytest.fail("doctor must not run the CLI")
+
+    assert chatgpt.find_codex() is None
+    assert chatgpt.trusted_executable(exe) is None
+    line, fix = chatgpt_plan_check(Config(provider="fake:demo"), status=unexpected_status)
+    assert "ownership" in line and fix is None
+    cfg = Config(provider="codex:", codex_bin=str(exe))
+    assert chatgpt.find_codex(cfg) is None
+    line, fix = chatgpt_plan_check(cfg, status=unexpected_status)
+    assert "ownership" in line and fix and "provider" in fix
+    with pytest.raises(ProviderError, match="ownership"):
+        collect(get_provider("codex:", cfg))
+
+
 def test_relative_empty_and_current_folder_path_entries_never_run(tmp_path, monkeypatch):
     """PATH=. or an empty PATH entry must not pick ./codex from wherever the brain runs."""
     work = tmp_path / "work"
