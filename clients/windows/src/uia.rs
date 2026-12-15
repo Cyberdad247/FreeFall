@@ -4,6 +4,70 @@
 //! here, so the mapping and the privacy rules are tested on any OS.
 
 use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::protocol::AxElement;
+
+/// The longest element value sent to the brain, as on macOS.
+pub const MAX_VALUE_CHARS: usize = 200;
+
+pub fn clip_value(v: &str) -> String {
+    v.chars().take(MAX_VALUE_CHARS).collect()
+}
+
+/// Roles whose ValuePattern value is read (never for a password field).
+pub fn reads_value(role: &str) -> bool {
+    matches!(role, "field" | "combobox" | "slider")
+}
+
+/// A screen rect `[x, y, w, h]` in physical pixels, in pixels of the frame
+/// that shows `region` (same space) scaled to `frame`.
+pub fn to_frame(r: [f64; 4], region: [f64; 4], frame: [u32; 2]) -> [i64; 4] {
+    if region[2] <= 0.0 || region[3] <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let (sx, sy) = (f64::from(frame[0]) / region[2], f64::from(frame[1]) / region[3]);
+    [
+        ((r[0] - region[0]) * sx).round() as i64,
+        ((r[1] - region[1]) * sy).round() as i64,
+        (r[2] * sx).round() as i64,
+        (r[3] * sy).round() as i64,
+    ]
+}
+
+/// Whether a freshly read node is the table element the brain named: the
+/// same role and names, and the same frame within a pixel (the check the
+/// session makes before it acts).
+pub fn same_element(e: &AxElement, n: &AxNode) -> bool {
+    e.role == n.role
+        && (e.title.as_ref(), e.label.as_ref(), e.placeholder.as_ref(), e.id.as_ref())
+            == (n.title.as_ref(), n.label.as_ref(), n.placeholder.as_ref(), n.id.as_ref())
+        && (e.x - n.rect[0]).abs() <= 1
+        && (e.y - n.rect[1]).abs() <= 1
+        && (e.w - n.rect[2]).abs() <= 1
+        && (e.h - n.rect[3]).abs() <= 1
+}
+
+/// The UI Automation patterns `press #N` tries, in order. A text field is
+/// focused, as on macOS; nothing here moves the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressWay {
+    Focus,
+    Invoke,
+    Toggle,
+    Select,
+    ExpandCollapse,
+    DefaultAction,
+}
+
+pub fn press_ways(role: &str) -> &'static [PressWay] {
+    use PressWay::*;
+    match role {
+        "field" => &[Focus],
+        "checkbox" => &[Toggle, Invoke, DefaultAction],
+        "tab" | "radio" | "row" | "cell" => &[Select, Invoke, DefaultAction],
+        "combobox" => &[ExpandCollapse, Invoke, DefaultAction],
+        _ => &[Invoke, Toggle, Select, ExpandCollapse, DefaultAction],
+    }
+}
 
 /// UIA_*ControlTypeId values.
 pub mod control {
@@ -118,5 +182,61 @@ mod tests {
         assert_eq!(names, vec![("field", "User".to_string()), ("button", "OK".to_string())]);
         assert_eq!(role(control::SPLIT_BUTTON), "button");
         assert_eq!(role(12345), "group");
+    }
+
+    #[test]
+    fn maps_screen_rects_into_frame_pixels() {
+        // A 1000x500 region at (200, 100) shown in a 500x250 frame.
+        let region = [200.0, 100.0, 1000.0, 500.0];
+        assert_eq!(to_frame([300.0, 200.0, 100.0, 40.0], region, [500, 250]), [50, 50, 50, 20]);
+        assert_eq!(to_frame([200.0, 100.0, 1000.0, 500.0], region, [1000, 500]), [0, 0, 1000, 500]);
+        // Left of the region: negative, so the element table drops it.
+        assert_eq!(to_frame([0.0, 0.0, 10.0, 10.0], region, [1000, 500]), [-200, -100, 10, 10]);
+        assert_eq!(to_frame([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 0.0, 0.0], [10, 10]), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn matches_the_named_element_within_a_pixel() {
+        let node = AxNode {
+            role: "button".into(),
+            title: Some("OK".into()),
+            enabled: true,
+            rect: [10, 20, 60, 24],
+            ..Default::default()
+        };
+        let mut e = AxElement {
+            n: Some(1),
+            role: "button".into(),
+            title: Some("OK".into()),
+            label: None,
+            placeholder: None,
+            id: None,
+            value: None,
+            enabled: None,
+            x: 11,
+            y: 19,
+            w: 60,
+            h: 25,
+        };
+        assert!(same_element(&e, &node));
+        e.x = 12;
+        assert!(!same_element(&e, &node), "moved by two pixels");
+        e.x = 10;
+        e.title = Some("Cancel".into());
+        assert!(!same_element(&e, &node), "renamed");
+        e.title = Some("OK".into());
+        e.role = "link".into();
+        assert!(!same_element(&e, &node), "another role");
+    }
+
+    #[test]
+    fn values_are_clipped_and_press_focuses_text_fields() {
+        assert_eq!(clip_value(&"é".repeat(300)).chars().count(), MAX_VALUE_CHARS);
+        assert_eq!(clip_value("short"), "short");
+        assert!(reads_value("field") && reads_value("combobox") && !reads_value("button"));
+        assert_eq!(press_ways("field"), &[PressWay::Focus]);
+        assert_eq!(press_ways("checkbox")[0], PressWay::Toggle);
+        assert_eq!(press_ways("tab")[0], PressWay::Select);
+        assert_eq!(press_ways("button")[0], PressWay::Invoke);
     }
 }

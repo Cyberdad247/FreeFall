@@ -24,5 +24,13 @@ Try a client against a local brain, with the fakes:
 cargo run --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
 ```
 
+On Windows, see what the built backends (process identity, window list, UI
+Automation) read on your machine. They print here only and act on nothing:
+
+```
+cargo run --manifest-path clients/Cargo.toml -p freefall-windows -- windows
+cargo run --manifest-path clients/Cargo.toml -p freefall-windows -- elements notepad   # add --raw for the unfiltered tree
+```
+
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
