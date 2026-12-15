@@ -148,13 +148,15 @@ class ElementStore:
 
     def __init__(self) -> None:
         self.latest: ElementTable | None = None
-        self._changed = asyncio.Event()
+        self._changed = asyncio.Event()  # frame updates, including unchanged tables
+        self._replaced = asyncio.Event()  # Live lookups wait for new contents only
         self.received = 0
 
     def put(self, table: ElementTable) -> None:
         self.latest = table
         self.received += 1
         self._changed.set()
+        self._replaced.set()
 
     def receive(self, data: dict) -> None:
         """An `ax.elements` payload: a full table, or `unchanged: true` saying
@@ -174,6 +176,13 @@ class ElementStore:
     def for_frame(self, width: int, height: int) -> ElementTable | None:
         t = self.latest
         return t if t is not None and t.fits(width, height) else None
+
+    async def next_table(self, previous: ElementTable | None) -> ElementTable:
+        """Wait for new contents. An `unchanged` update only advances frame_seq."""
+        while self.latest is None or self.latest is previous:
+            self._replaced.clear()
+            await self._replaced.wait()
+        return self.latest
 
     async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one

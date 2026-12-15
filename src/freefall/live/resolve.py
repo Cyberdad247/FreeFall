@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..commands import POINTER, Command, parse_line
+from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
 
@@ -179,6 +180,7 @@ class ProviderGrounder:
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
+AX_POLL_S = 0.25
 
 
 class Resolver:
@@ -192,8 +194,11 @@ class Resolver:
         frame: Callable[[], Frame | None],
         chooser=None,
         max_choices: int = 40,
+        *,
+        elements: ElementStore | None = None,
     ):
         self.ax_query = ax_query
+        self.elements = elements
         self.grounder = grounder
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
@@ -234,6 +239,20 @@ class Resolver:
             return None
         return usable[options.index(a.choice)] if a.choice in options else None
 
+    async def _wait_for_retry(self, target: str, previous: ElementTable | None, delay: float) -> None:
+        """A matching push wakes a fresh AX query; never act on the pushed coordinates."""
+        if self.elements is None:
+            await asyncio.sleep(delay)
+            return
+        try:
+            async with asyncio.timeout(delay):
+                while True:
+                    previous = await self.elements.next_table(previous)
+                    if match_ax(target, list(previous.elements.values())):
+                        return
+        except TimeoutError:
+            pass  # The table can be truncated or the client may not push one.
+
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
         then the grounder."""
@@ -241,6 +260,8 @@ class Resolver:
         deadline = t0 + wait_s
         cands: list[dict] | None = None
         while self.ax_query is not None:
+            # A table can arrive while the client is answering ax.query.
+            previous = self.elements.latest if self.elements is not None else None
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
@@ -249,9 +270,10 @@ class Resolver:
                 c, s = m
                 self.stats["ax"] += 1
                 return self._found(c, "ax", t0, s)
-            if time.perf_counter() >= deadline:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
                 break
-            await asyncio.sleep(0.25)
+            await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining))
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:

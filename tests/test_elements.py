@@ -40,6 +40,24 @@ def table(*els, **kw):
     return parse_table(payload(*els, **kw))
 
 
+def test_live_and_planner_wait_on_the_same_store():
+    async def run():
+        store = ElementStore()
+        initial = table(FIELD, seq=1)
+        store.put(initial)
+        live = [asyncio.create_task(store.next_table(initial)) for _ in range(2)]
+        planner = asyncio.create_task(store.wait_for(2, W, H, timeout=5))
+        await asyncio.sleep(0)
+        store.receive(dict(table="t1", frame_seq=2, frame=[W, H], unchanged=True))
+        assert await asyncio.wait_for(planner, 2) is initial
+        assert not any(t.done() for t in live)
+        updated = table(FIELD, SEARCH, table="t2", seq=3)
+        store.put(updated)
+        assert await asyncio.wait_for(asyncio.gather(*live), 2) == [updated, updated]
+
+    asyncio.run(run())
+
+
 # ----------------------------------------------------------------- grammar
 def test_element_lines_parse_against_the_table():
     t = table(FIELD, SEARCH, SEND)
