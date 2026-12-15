@@ -276,6 +276,7 @@ class Bench:
                 tele = s.telemetry = Telemetry(self.out_dir / "runs", s.clock)
             else:
                 await s.live_start(live_provider)
+                agent = s.live  # Keep this run's metrics even if the provider disconnects.
                 await asyncio.sleep(1.5)  # let the first frames reach the model
             stop = asyncio.Event()
             t0 = s.clock.now()
@@ -307,10 +308,10 @@ class Bench:
             r.active_s = round(end - r.speech_start, 2)
             mins = max(r.active_s, 1e-3) / 60
             if mode == "live":
-                summ = s.live.summary()
-                r.frames_to_model = s.live.metrics.frames_sent
-                r.model_calls = len(s.live.metrics.tool_calls)
-                g = s.live.resolver.grounder
+                summ = agent.summary()
+                r.frames_to_model = agent.metrics.frames_sent
+                r.model_calls = len(agent.metrics.tool_calls)
+                g = agent.resolver.grounder
                 r.grounder_calls = g.calls if g else 0
                 r.cost_usd = summ["cost_usd"]
                 if g and g.calls:
@@ -319,7 +320,7 @@ class Bench:
                     gm = PRICES.get(g.spec.split(":", 1)[-1], PRICES["gemini-3.5-flash-lite"])
                     r.cost_usd += (g.input_tokens * gm["in_image"] + g.output_tokens * gm["out_text"]) / 1e6
                 r.notes += [f"usage {summ['usage']}", f"resolver {summ['resolver']}"] + [f"error {e}" for e in summ["errors"]]
-                (self.out_dir / f"trace-live-{i}.json").write_text(json.dumps(s.live.trace, indent=1, default=str), encoding="utf-8")
+                (self.out_dir / f"trace-live-{i}.json").write_text(json.dumps(agent.trace, indent=1, default=str), encoding="utf-8")
                 audio.cancel()
                 await asyncio.gather(audio, return_exceptions=True)
             else:
