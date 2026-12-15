@@ -72,8 +72,9 @@ class AnthropicProvider:
             elif kind == "error":
                 raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
             elif kind == "message_stop":
-                break
-        self.timing.mark_done()
+                self.timing.mark_done()
+                return
+        raise ProviderError("Anthropic stream ended before message_stop")
 
 
 def create(model: str, config) -> AnthropicProvider:

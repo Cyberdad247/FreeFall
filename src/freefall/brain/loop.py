@@ -659,7 +659,7 @@ class Brain:
             [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
             images=[frame],
         )
-        if not answers:
+        if not answers or answers[0].probability is None:
             return None
         p = answers[0].probability
         self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
@@ -742,6 +742,11 @@ class Brain:
                 summary = self._done_summary
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
+                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                    # The action may have succeeded. A missing verdict is no reason to repeat it.
+                    result.status, result.summary = "unverified", summary
+                    result.error = "model said done but step_done returned no verdict"
+                    break
                 if p is not None and p < self.cfg.done_threshold:
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")

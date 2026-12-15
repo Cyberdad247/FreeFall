@@ -121,6 +121,18 @@ public enum BrainLaunch {
         return "\(p.vendor):\(m.isEmpty ? p.defaultModel : m)"
     }
 
+    /// An absolute WebSocket endpoint from the app's Brain settings.
+    public static func sessionURL(_ value: String) -> URL? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(), ["ws", "wss"].contains(scheme),
+              let host = components.host, !host.isEmpty,
+              components.fragment == nil,
+              components.port.map({ (1...65535).contains($0) }) ?? true
+        else { return nil }
+        return components.url
+    }
+
     /// Host and port when the brain URL points at this Mac (the only case the app starts a brain).
     public static func localEndpoint(_ urlString: String) -> (host: String, port: Int)? {
         guard let u = URL(string: urlString), let host = u.host?.lowercased(),

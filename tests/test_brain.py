@@ -202,3 +202,40 @@ def test_done_with_low_step_done_keeps_going_in_live_mode():
     assert len(provider.calls) == 2
     assert "not done yet" in provider.calls[1]["messages"][1].content
     assert result.status == "unverified" and "no turns left" in result.error
+
+
+def test_step_done_timeout_does_not_report_success_or_repeat_an_action():
+    class TimeoutDecider(FakeDecider):
+        async def decide(self, questions, **kwargs):
+            if questions[0].name == "step_done":
+                raise TimeoutError("offline test")
+            return await super().decide(questions, **kwargs)
+
+    brain, provider, backend, _ = make(
+        'click 10 10\ndone "selected"\n', decider=TimeoutDecider({"risk": 0}),
+        dry_run=False, app_response_timeout_s=0.01,
+    )
+    result = asyncio.run(brain.run("select the row"))
+    assert result.status == "unverified" and result.verified_p is None
+    assert result.summary == "selected" and "step_done" in result.error
+    assert len(provider.calls) == 1 and len(clicks(backend)) == 1
+
+
+def test_missing_step_done_probability_is_unverified():
+    from freefall.decide.base import Answer
+
+    class NoProbability(FakeDecider):
+        async def decide(self, questions, **kwargs):
+            return [Answer("step_done", "predicate")]
+
+    brain, *_ = make('done "ready"\n', decider=NoProbability(), dry_run=False)
+    result = asyncio.run(brain.run("check the label"))
+    assert result.status == "unverified" and result.verified_p is None
+
+
+def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
+    for options in ({"dry_run": True}, {"dry_run": False, "verify_done": False}):
+        brain, *_ = make('done "ready"\n', **options)
+        brain.decider = None
+        result = asyncio.run(brain.run("check the label"))
+        assert result.status == "done" and result.verified_p is None

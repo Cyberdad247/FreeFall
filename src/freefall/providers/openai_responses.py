@@ -51,7 +51,9 @@ class OpenAIResponses:
         }
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
-        key = self.api_key or os.environ["OPENAI_API_KEY"]
+        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         async with httpx.AsyncClient(timeout=60) as client:
             async with client.stream(
                 "POST",
@@ -60,7 +62,8 @@ class OpenAIResponses:
                 json=body,
             ) as response:
                 self.timing.mark_headers()
-                response.raise_for_status()
+                if not response.is_success:
+                    raise ProviderError(f"OpenAI Responses: HTTP {response.status_code}")
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue

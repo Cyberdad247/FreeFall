@@ -11,7 +11,7 @@ public enum Keys {
         // digits
         "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
         // punctuation
-        "=": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
+        "=": 24, "+": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
         ".": 47, "`": 50,
         // named keys
         "return": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53,
@@ -37,7 +37,7 @@ public enum Keys {
         "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
         "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",
         "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";", "quote": "'",
-        "backtick": "`", "grave": "`", "plus": "=",
+        "backtick": "`", "grave": "`", "plus": "+",
     ]
 
     /// CGEventFlags raw values.
@@ -67,7 +67,7 @@ public enum Keys {
         if text == "+" { return nil }
         var parts = text.replacingOccurrences(of: " ", with: "").components(separatedBy: "+")
         if parts.count >= 2, parts.last == "", text.hasSuffix("++") {
-            parts = Array(parts.dropLast(2)) + ["="]
+            parts = Array(parts.dropLast(2)) + ["+"]
         }
         var keys: [String] = []
         for p in parts {

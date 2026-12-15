@@ -511,11 +511,13 @@ import Testing
     }
 
     @Test func bubbleTypesOnThenFades() {
-        let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 0)
-        #expect(b.visible(at: 0.1) < b.text.count)
-        #expect(b.visible(at: 1.0) == b.text.count)
-        #expect(b.opacity(at: 1.0) == 1)
-        #expect(b.expired(at: 10))
+        let b = BuddyModel.Bubble(text: "Found Jev. One result.", style: .say, start: 10)
+        #expect(b.visible(at: 0) == 0)
+        #expect(b.visible(at: 9.98) == 0)
+        #expect(b.visible(at: 10.1) < b.text.count)
+        #expect(b.visible(at: 11.0) == b.text.count)
+        #expect(b.opacity(at: 11.0) == 1)
+        #expect(b.expired(at: 20))
     }
 
     @Test func keyboardLayoutResolvesNamedKeysToFixedCodes() {
@@ -523,5 +525,55 @@ import Testing
         #expect(KeyboardLayout.shared.resolve("escape") == 53)
         // character keys resolve through the live layout to some code that types them
         if let a = KeyboardLayout.shared.resolve("a") { #expect(a < 128) }
+    }
+
+    @Test func keyboardLayoutResolvesShiftedAndOptionPunctuationOverKeypad() async {
+        let shiftMod = UInt32((0x0200 >> 8) & 0xff)
+        let optionMod = UInt32((0x0800 >> 8) & 0xff)
+        let shiftFlag = Keys.modifierFlags["shift"]!
+        let optionFlag = Keys.modifierFlags["option"]!
+        let table = KeyboardLayout.buildTable { code, ucMod in
+            switch (code, ucMod) {
+            case (0, 0): return "a"
+            case (10, 0): return "\\"
+            case (29, 0): return "0"
+            case (30, 0): return "+"
+            case (26, shiftMod): return "/"
+            case (29, shiftMod): return "="
+            case (43, shiftMod): return ";"
+            case (10, optionMod): return "`"
+            case (30, optionMod): return "]"
+            case (33, optionMod): return "["
+            case (75, 0): return "/"
+            case (81, 0): return "="
+            default: return nil
+            }
+        }
+        #expect(table["\\"] == KeyStroke(code: 10, flags: 0))
+        #expect(table["+"] == KeyStroke(code: 30, flags: 0))
+        #expect(table["="] == KeyStroke(code: 29, flags: shiftFlag))
+        #expect(table["/"] == KeyStroke(code: 26, flags: shiftFlag))
+        #expect(table[";"] == KeyStroke(code: 43, flags: shiftFlag))
+        #expect(table["["] == KeyStroke(code: 33, flags: optionFlag))
+        #expect(table["]"] == KeyStroke(code: 30, flags: optionFlag))
+        #expect(table["`"] == KeyStroke(code: 10, flags: optionFlag))
+
+        // The live table is built on the main thread (TIS asserts that).
+        await MainActor.run { KeyboardLayout.shared.warmUp() }
+        for ch in ["=", "+", "-", "[", "]", ";", "\\", "/", "`", "'", ",", "."] {
+            let stroke = KeyboardLayout.shared.resolveStroke(ch)
+            #expect(stroke != nil)
+            if let stroke { #expect(stroke.code <= 50) }
+        }
+    }
+
+    @Test func keyboardLayoutResolvesFromBackgroundQueueWithoutCrash() async {
+        await MainActor.run { KeyboardLayout.shared.warmUp() }
+        let code: UInt16? = await withCheckedContinuation { c in
+            DispatchQueue(label: "test.freefall.exec").async {
+                c.resume(returning: KeyboardLayout.shared.resolve("a"))
+            }
+        }
+        #expect(code != nil && code! < 128)
     }
 }

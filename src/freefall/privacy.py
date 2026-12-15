@@ -27,7 +27,8 @@ def lit_outside(jpeg: bytes, box: tuple[int, int, int, int]) -> float:
     ImageDraw.Draw(mask).rectangle((x0, y0, x1, y1), fill=0)
     lit = g.point(lambda v: 255 if v > LIT else 0)
     hist = ImageChops.multiply(lit, mask).histogram()
-    inside = max(0, min(x1, g.width) - max(x0, 0)) * max(0, min(y1, g.height) - max(y0, 0))
+    # The mask rectangle is inclusive (x0..x1, y0..y1), clipped to the image.
+    inside = max(0, min(x1, g.width - 1) - max(x0, 0) + 1) * max(0, min(y1, g.height - 1) - max(y0, 0) + 1)
     return hist[255] / max(1, g.width * g.height - inside)
 
 

@@ -147,6 +147,39 @@ class Config:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 
 
+def _checked(key: str, current: Any, value: Any) -> Any:
+    """Validate one TOML value against the field it sets.
+
+    tomllib keeps strings, numbers and booleans apart, so without this a
+    quoted number is stored as a str and only crashes where it is used
+    (range(max_turns + 1), deque(maxlen=...), asyncio.timeout(...),
+    risk >= threshold). Ints are allowed for float fields: TOML users write
+    fps = 4, not 4.0.
+    """
+    if isinstance(current, bool):
+        expected, ok = "a boolean", isinstance(value, bool)
+    elif isinstance(current, int):
+        expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
+    elif isinstance(current, float):
+        expected, ok = "a number", isinstance(value, (int, float)) and not isinstance(value, bool)
+        if ok:
+            value = float(value)
+    elif isinstance(current, str):
+        expected, ok = "a string", isinstance(value, str)
+    elif isinstance(current, list):
+        expected, ok = (
+            "a list of strings",
+            isinstance(value, list) and all(isinstance(item, str) for item in value),
+        )
+    elif isinstance(current, dict):
+        expected, ok = "a table", isinstance(value, dict)
+    else:
+        return value
+    if not ok:
+        raise ValueError(f"config {key!r} must be {expected}, got {value!r}")
+    return value
+
+
 def _apply(cfg: Config, data: dict[str, Any]) -> None:
     names = {f.name for f in fields(cfg)}
     for key, value in data.items():
@@ -157,7 +190,7 @@ def _apply(cfg: Config, data: dict[str, Any]) -> None:
         elif key == "base_urls" and isinstance(value, dict):
             cfg.base_urls.update({k: str(v) for k, v in value.items()})
         elif key in names:
-            setattr(cfg, key, value)
+            setattr(cfg, key, _checked(key, getattr(cfg, key), value))
 
 
 def _coerce(current: Any, raw: str) -> Any:
@@ -172,13 +205,22 @@ def _coerce(current: Any, raw: str) -> Any:
     return raw
 
 
+class ConfigError(ValueError):
+    """A config file could not be opened or parsed."""
+
+
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
-    paths = [Path(path)] if path else CONFIG_PATHS
+    paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
     for p in paths:
-        if p.is_file():
+        if path is None and not p.is_file():
+            continue
+        try:
             with p.open("rb") as fh:
                 _apply(cfg, tomllib.load(fh))
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+            raise ConfigError(f"cannot read config {p}: {detail}") from exc
     for f in fields(cfg):
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):

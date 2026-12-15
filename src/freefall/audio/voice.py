@@ -81,9 +81,10 @@ class VoicePipeline:
         last_partial = 0.0
         self._fired = False
         pending: asyncio.Task | None = None
+        pending_fired = False
 
         async def partial(pcm: bytes, rate: int) -> None:
-
+            nonlocal pending_fired
             t0 = time.perf_counter()
             try:
                 text = await self.stt.transcribe(pcm, rate)
@@ -97,29 +98,49 @@ class VoicePipeline:
             p, dms = await self._addressed(text, partial=True)
             if p is not None and p >= self.act_threshold and not self._fired:
                 self._fired = True
+                pending_fired = True
                 self.events.append(VoiceEvent("intent", text, time.monotonic() - start, p, stt_ms, dms))
                 await self._emit(self.on_intent, text)
 
-        async for pcm, rate in chunks:
-            if vad is None:
-                vad = EnergyVAD(rate=rate)
-            for ev in vad.feed(pcm):
-                if ev.kind == "start":
-                    last_partial = time.monotonic()
-                    self._fired = False
-                elif ev.kind == "speech":
-                    if time.monotonic() - last_partial >= self.partial_every_s and (pending is None or pending.done()):
+        async def finish_utterance(pcm: bytes, rate: int) -> None:
+            nonlocal pending
+            # Stop unpublished partials. An intent callback that already
+            # started may need the final transcript before it can return.
+            if pending is not None and not pending_fired:
+                if pending.done():
+                    await pending
+                else:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                pending = None
+            await self._final(pcm, rate, start)
+            self._fired = False
+
+        try:
+            async for pcm, rate in chunks:
+                if vad is None:
+                    vad = EnergyVAD(rate=rate)
+                for ev in vad.feed(pcm):
+                    if ev.kind == "start":
                         last_partial = time.monotonic()
-                        pending = asyncio.create_task(partial(ev.pcm, rate))
-                elif ev.kind == "end":
-                    await self._final(ev.pcm, rate, start)
-                    self._fired = False
-        if vad is not None:
-            for ev in vad.flush():
-                await self._final(ev.pcm, rate, start)
-        if pending is not None:
-            await pending
-        return self.events
+                        self._fired = False
+                    elif ev.kind == "speech":
+                        if time.monotonic() - last_partial >= self.partial_every_s and (pending is None or pending.done()):
+                            last_partial = time.monotonic()
+                            pending_fired = False
+                            pending = asyncio.create_task(partial(ev.pcm, rate))
+                    elif ev.kind == "end":
+                        await finish_utterance(ev.pcm, rate)
+            if vad is not None:
+                for ev in vad.flush():
+                    await finish_utterance(ev.pcm, rate)
+            if pending is not None:
+                await pending
+            return self.events
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def _final(self, pcm: bytes, rate: int, start: float) -> None:
         t0 = time.perf_counter()
@@ -136,7 +157,7 @@ class VoicePipeline:
         kind = "final" if (p is None or p >= 0.5) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
         if kind == "final":
-            if not self._fired:  # re-check: a partial may have fired meanwhile
+            if not self._fired:
                 self._fired = True
                 await self._emit(self.on_intent, text)
             await self._emit(self.on_final, text)

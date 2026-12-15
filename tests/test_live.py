@@ -4,7 +4,9 @@ import asyncio
 import json
 import math
 from io import BytesIO
+from unittest.mock import AsyncMock, Mock
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -113,6 +115,81 @@ def test_openai_session_update_has_tools_and_vad():
     assert {t["name"] for t in s["tools"]} == {"act", "find", "check", "say", "task"}
     assert s["audio"]["input"]["turn_detection"]["interrupt_response"] is True
     assert b.prefers_crops and b.max_fps <= 1
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(1, "FFFFF"), (2, "FCFFC"), (3, "FCCFC")])
+def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
+    from freefall.live.agent import LiveAgent
+
+    # F = full screen, C = crop. Two small changes, a new screen, then a small change.
+    screen = Image.new("RGB", (320, 160))
+    frames = []
+    boxes = [None, (16, 16, 48, 48), (256, 96, 288, 128), (0, 0, 320, 160), (80, 64, 112, 96)]
+    for seq, box in enumerate(boxes, 1):
+        if box:
+            screen.paste("black" if seq == 5 else "white", box)
+        buf = BytesIO()
+        screen.save(buf, "JPEG")
+        frames.append(Frame(buf.getvalue(), *screen.size, t=float(seq), seq=seq))
+
+    async def run():
+        session = Mock()
+        session.ring.wait_for = AsyncMock(side_effect=frames)
+        session.ring.newest.side_effect = frames
+        backend = OpenAIRealtimeBackend(api_key="k")
+        backend.keep_images = limit
+        backend._ws = AsyncMock()
+        agent = LiveAgent(session, backend, None, None)
+        agent.frame_gap = lambda: 0
+        with pytest.raises(StopAsyncIteration):
+            await agent._frames()
+        return [json.loads(call.args[0]) for call in backend._ws.send.await_args_list]
+
+    # Replay the wire messages. Even between deletes a crop needs its full screen.
+    retained = {}
+    sent = ""
+    for message in asyncio.run(run()):
+        if message["type"] == "conversation.item.delete":
+            del retained[message["item_id"]]
+        else:
+            assert len(retained) <= limit
+            item = message["item"]
+            content = item["content"]
+            kind = "C" if content[0]["type"] == "input_text" else "F"
+            if kind == "F":
+                assert content[-1]["image_url"] == frames[len(sent)].data_url()
+            retained[item["id"]] = kind
+            sent += kind
+        assert next(iter(retained.values())) == "F"
+    assert sent == expected
+    assert len(retained) <= limit
+
+
+def test_openai_crops_cannot_outlive_their_screen(monkeypatch):
+    cm = AsyncMock()
+    first, second = AsyncMock(), AsyncMock()
+    cm.__aenter__.side_effect = [first, second]
+    monkeypatch.setattr("freefall.live.openai.connect", Mock(return_value=cm))
+
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="k")
+        full = Frame(jpeg(320, 160), 320, 160, 0)
+        crop = Frame(jpeg(16, 16), 16, 16, 1, meta={"crop": [8, 8, 16, 16]})
+        await backend.connect("sys", [])
+        assert await backend.send_frame(full)
+        assert await backend.send_frame(crop, "update")
+        assert not await backend.send_frame(crop, "update")
+        await backend.close()
+        await backend.connect("sys", [])
+        assert not await backend.send_frame(crop, "update")
+        assert await backend.send_frame(full)
+        await backend.close()
+
+    asyncio.run(run())
+    # No deletes referencing image IDs from the old connection.
+    assert [json.loads(c.args[0])["type"] for c in second.send.await_args_list] == [
+        "session.update", "conversation.item.create"
+    ]
 
 
 def local_session():

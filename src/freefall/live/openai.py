@@ -71,6 +71,7 @@ class OpenAIRealtimeBackend:
         self._cm = None
         self._lock = asyncio.Lock()
         self._images: list[str] = []
+        self._crops_since_full = 0
         self._seq = 0
         self.frames_sent = 0
         self.reconnects = 0
@@ -113,6 +114,9 @@ class OpenAIRealtimeBackend:
         )
         self._ws = await self._cm.__aenter__()
         await self._send(self.session_update(system, tools))
+        self._images.clear()
+        self._crops_since_full = 0
+        self.prefers_crops = False  # no full screen in the new conversation yet
 
     async def _send(self, payload: dict) -> None:
         if self._ws is None:
@@ -131,6 +135,9 @@ class OpenAIRealtimeBackend:
         return {"type": "input_image", "image_url": f"data:{frame.mime};base64,{frame.b64()}"}
 
     async def send_frame(self, frame: Frame, note: str = "") -> bool:
+        crop = "crop" in frame.meta
+        if crop and (not self._images or not self.prefers_crops):
+            return False
         self._seq += 1
         item_id = f"img_{self._seq:06d}"
         content = [self.image_content(frame)]
@@ -139,10 +146,16 @@ class OpenAIRealtimeBackend:
         await self._send(
             {"type": "conversation.item.create", "item": {"id": item_id, "type": "message", "role": "user", "content": content}}
         )
+        # Crops are relative to the previous update. Keep the whole chain
+        # from its full screen, then replace it with a fresh full screen.
+        rebase = self._crops_since_full > 0 and not crop
+        while self._images and (rebase or len(self._images) >= self.keep_images):
+            index = -1 if rebase else 0  # retire dependent crops before their base
+            await self._send({"type": "conversation.item.delete", "item_id": self._images[index]})
+            self._images.pop(index)
         self._images.append(item_id)
-        while len(self._images) > self.keep_images:
-            old = self._images.pop(0)
-            await self._send({"type": "conversation.item.delete", "item_id": old})
+        self._crops_since_full = self._crops_since_full + 1 if crop else 0
+        self.prefers_crops = self._crops_since_full + 1 < self.keep_images
         self.frames_sent += 1
         return True
 

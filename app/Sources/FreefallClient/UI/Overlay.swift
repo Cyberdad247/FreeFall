@@ -68,7 +68,7 @@ struct OverlayRootView: View {
                 .allowsHitTesting(false)
             }
             if let r = model.ripple {
-                let k = (pose.time - r.time) / 0.6
+                let k = max(0, (pose.time - r.time) / 0.6)
                 Circle().stroke(Theme.Palette.canopy, lineWidth: 2)
                     .frame(width: 26, height: 26)
                     .scaleEffect(0.4 + 1.2 * k)

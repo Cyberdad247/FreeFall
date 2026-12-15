@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -41,11 +42,36 @@ class Telemetry:
             self._fh = None
 
 
+class RunRecordError(ValueError):
+    def __init__(self, line: int, message: str, *, unterminated: bool = False) -> None:
+        super().__init__(f"line {line}: {message}")
+        self.unterminated = unterminated
+
+
+def iter_run(path: str | Path) -> Iterator[dict[str, Any]]:
+    """Read events in order, identifying a possibly interrupted final write."""
+    with Path(path).open("rb") as fh:
+        for lineno, row in enumerate(fh, 1):
+            if not row.strip():
+                continue
+            unterminated = not row.endswith(b"\n")
+            # Decode each record separately so a partial UTF-8 sequence at EOF
+            # does not prevent earlier records from being read.
+            try:
+                line = row.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise RunRecordError(
+                    lineno, "invalid UTF-8",
+                    unterminated=unterminated and exc.reason == "unexpected end of data",
+                ) from None
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                raise RunRecordError(lineno, "invalid JSON record", unterminated=unterminated) from None
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                raise RunRecordError(lineno, "expected an event object with a string type")
+            yield record
+
+
 def read_run(path: str | Path) -> list[dict[str, Any]]:
-    out = []
-    with Path(path).open(encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if line:
-                out.append(json.loads(line))
-    return out
+    return list(iter_run(path))

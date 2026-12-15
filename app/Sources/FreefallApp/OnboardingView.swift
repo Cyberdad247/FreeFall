@@ -11,9 +11,17 @@ struct OnboardingView: View {
     @StateObject var perms = PermissionsModel()
     @State var page: Page = .microphone
     @State var replied = false
-    @State var keyDraft = ""
-    @State var keySaved = false
+    @State var keyDraft = KeychainDraft()
     var finish: () -> Void = {}
+
+    /// `page` and `replied` set the initial values of the matching @State, so the
+    /// screenshot mode (`--shot onboarding*`) can open a specific onboarding page.
+    init(state: AppState, page: Page = .microphone, replied: Bool = false, finish: @escaping () -> Void = {}) {
+        self.state = state
+        _page = State(initialValue: page)
+        _replied = State(initialValue: replied)
+        self.finish = finish
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,10 +41,13 @@ struct OnboardingView: View {
         .ignoresSafeArea()
         .animation(Theme.Motion.soft, value: page)
         .onAppear { perms.poll() }
-        .onChange(of: granted) { _, g in
-            if g, isPermissionPage {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { next() }
-            }
+        .onDisappear { perms.stopPolling() }
+        .task(id: grantedPage) {
+            guard let page = grantedPage else { return }
+            let shouldAdvance = await PermissionAdvance.afterDelay(from: page, delay: {
+                try await Task.sleep(for: .milliseconds(600))
+            }, current: { grantedPage })
+            if shouldAdvance { next() }
         }
     }
 
@@ -49,7 +60,7 @@ struct OnboardingView: View {
         }
     }
 
-    var isPermissionPage: Bool { page.rawValue <= Page.accessibility.rawValue }
+    var grantedPage: Page? { granted ? page : nil }
 
     func next() {
         if let n = Page(rawValue: page.rawValue + 1) { page = n }
@@ -141,12 +152,11 @@ struct OnboardingView: View {
     var hasKey: Bool { chosen.keyAccount.map { KeychainStore.has(account: $0) } ?? true }
 
     @ViewBuilder var modelPicker: some View {
-        let _ = keySaved  // re-read the Keychain after Save
         HStack(spacing: 8) {
             Picker("", selection: Binding(get: { chosen.name }, set: { name in
                 state.provider = name
                 state.model = BrainLaunch.provider(named: name).defaultModel
-                keyDraft = ""
+                keyDraft = KeychainDraft()
             })) {
                 ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
             }
@@ -158,18 +168,21 @@ struct OnboardingView: View {
         .padding(.bottom, 8)
         if let account = chosen.keyAccount {
             HStack(spacing: 8) {
-                if hasKey && keyDraft.isEmpty {
+                if hasKey && !keyDraft.replacing {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
                     Text("\(account) saved in Keychain").font(T.callout).foregroundStyle(P.ink2)
                     Spacer()
-                    Button("Replace") { KeychainStore.delete(account: account); keySaved.toggle(); state.brainSettingsChanged() }.buttonStyle(LinkButton())
+                    Button("Replace") { keyDraft.beginReplacement() }.buttonStyle(LinkButton())
                 } else {
-                    SecureField("Paste your \(chosen.name) key", text: $keyDraft).textFieldStyle(.roundedBorder)
+                    SecureField("Paste your \(chosen.name) key", text: $keyDraft.value).textFieldStyle(.roundedBorder)
                         .onSubmit(saveKey)
-                    Button("Save", action: saveKey).buttonStyle(SecondaryButton()).disabled(keyDraft.isEmpty)
+                    Button("Save", action: saveKey).buttonStyle(SecondaryButton()).disabled(!keyDraft.canSave)
                 }
             }
             .padding(.bottom, 6)
+        }
+        if keyDraft.saveFailed {
+            Text("Could not save to Keychain. Try again.").font(T.caption).foregroundStyle(P.cutaway)
         }
         Text(chosen.keyHint).font(T.caption).foregroundStyle(P.ink3).padding(.bottom, 12)
         HStack(spacing: 10) {
@@ -185,12 +198,9 @@ struct OnboardingView: View {
 
     func saveKey() {
         guard let account = chosen.keyAccount else { return }
-        let k = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { return }
-        _ = KeychainStore.save(k, account: account)
-        keyDraft = ""
-        keySaved.toggle()
-        state.brainSettingsChanged()
+        if keyDraft.save(using: { KeychainStore.save($0, account: account) }) {
+            state.brainSettingsChanged()
+        }
     }
 
     // MARK: - Dry run

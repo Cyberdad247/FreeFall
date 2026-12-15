@@ -6,6 +6,8 @@ Specs:
   structured:<provider spec>     JSON answers from any provider, e.g.
                                  structured:openrouter:google/gemini-2.5-flash
   jev[:<model>]                  TypeSafe Jev (optional)
+  jev:openrouter:<model>         Jev through OpenRouter's Decisions API,
+                                 e.g. jev:openrouter:typesafe/jev-1.14
 """
 from __future__ import annotations
 

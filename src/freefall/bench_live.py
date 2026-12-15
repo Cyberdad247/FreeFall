@@ -154,23 +154,35 @@ class Bench:
         cannot see, so its two turns use FixtureApp's real AX positions,
         measured once by searching locally (freefall act, background mode)."""
 
-        async def locate(ident):
+        async def locate(ident: str, *, in_app_frame: bool = False) -> str:
+            args = [str(self.freefall), "locate", "--app", "FixtureApp", "--id", ident]
+            if in_app_frame:
+                args.append("--in-app-frame")
             p = await asyncio.create_subprocess_exec(
-                str(self.freefall), "locate", "--app", "FixtureApp", "--id", ident,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
             out, _ = await p.communicate()
-            return out.decode().strip()
+            xy = out.decode(errors="replace").split()
+            if p.returncode != 0 or len(xy) != 2 or not all(v.isascii() and v.isdecimal() for v in xy):
+                raise RuntimeError(f"calibration failed: no FixtureApp coordinates for {ident}")
+            return " ".join(xy)
 
         await self.fixture_up()
-        field = await locate("search-field")
+        # Local act uses display pixels. The brain receives a crop of FixtureApp.
+        display_field = await locate("search-field")
         p = await asyncio.create_subprocess_exec(
-            str(self.freefall), "act", "--mode", "background", "--app", "FixtureApp", f"click {field}", 'type "Jev"', "press enter",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await p.wait()
+            str(self.freefall), "act", "--mode", "background", "--app", "FixtureApp",
+            f"click {display_field}", 'type "Jev"', "press enter",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await p.wait() != 0:
+            raise RuntimeError("calibration failed: the native client could not prepare FixtureApp")
         await asyncio.sleep(0.5)
-        second = await locate("result-2")
-        if not field or not second:
-            raise RuntimeError("calibration failed: FixtureApp elements not found over AX")
+        # Probe.act can print command failures without exiting nonzero.
+        if await self.read_label("result-label") != EXPECT_SEARCH:
+            raise RuntimeError("calibration failed: FixtureApp did not show the expected search result")
+        field = await locate("search-field", in_app_frame=True)
+        second = await locate("result-2", in_app_frame=True)
         return [f'click {field}\ntype "Jev"\npress enter\n', f'click {second}\ndone "opened the second result"\n']
 
     async def start_brain(self) -> None:
@@ -208,7 +220,12 @@ class Bench:
                 if await s.ring.wait_first(8):
                     return proc, s, fh
                 break
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass  # the client already exited
+        await proc.wait()
+        fh.close()
         if "no capturable window" in log_path.read_text(errors="replace"):
             raise RuntimeError("FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run")
         raise RuntimeError(f"freefall did not connect or send frames (see {log_path})")
@@ -431,7 +448,7 @@ def _fmt(v, nd=0):
 
 async def bench_live(args, cfg: Config) -> int:
     root = Path(__file__).resolve().parents[2]
-    freefall = Path(args.freefall or root / "app/build/freefall")
+    freefall = Path(args.freefall or root / "app/build/freefall-client")
     fixture = Path(args.fixture or root / "app/build/FixtureApp.app")
     for p in (freefall, fixture):
         if not p.exists():

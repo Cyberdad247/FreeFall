@@ -55,12 +55,17 @@ class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
         cfg = session.cfg
+        live = session.mode != "dry-run"
         super().__init__(
             decider,
-            live=session.mode != "dry-run",
+            live=live,
             confirm=self.ask,
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
+            # risk_check = "off" only applies to dry runs. In background and
+            # drive mode, sends, deletes, purchases and payments are always
+            # risk-checked and confirmed, whatever the config file says.
+            mode=cfg.risk_check if not live else "mutating",
         )
 
         self.held = session.held

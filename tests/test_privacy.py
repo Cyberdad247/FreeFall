@@ -106,3 +106,10 @@ def test_other_apps_in_frame_fail():
     assert lit_outside(jpeg(whole_screen), box) > 0.1
     with pytest.raises(RuntimeError):
         check(jpeg(whole_screen), box)
+
+
+def test_lit_outside_share_uses_only_pixels_outside_the_box():
+    b = BytesIO()
+    Image.new("RGB", (2, 2), "white").save(b, "JPEG", quality=100)
+    # One pixel is inside the (inclusive) box; the other three are all lit.
+    assert lit_outside(b.getvalue(), (0, 0, 0, 0)) == pytest.approx(1.0, abs=0.05)

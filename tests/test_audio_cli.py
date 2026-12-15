@@ -33,6 +33,44 @@ def test_vad_finds_one_utterance():
     assert 0.9 < len(end.pcm) / 2 / RATE < 2.0
 
 
+def test_vad_wav_hangover_uses_actual_samples(tmp_path):
+    rate = 22050
+    chunk = rate * 30 // 1000  # 661 samples, slightly less than 30 ms
+    path = tmp_path / "speech.wav"
+    write_wav(path, b"\x00\x20" * (4 * chunk) + bytes(2 * 17 * chunk), rate)
+    vad = EnergyVAD(rate=rate)
+
+    async def boundaries():
+        events = []
+        async for pcm, _ in wav_chunks(path, realtime=False):
+            events.extend((e.kind, e.t) for e in vad.feed(pcm) if e.kind != "speech")
+        return events
+
+    # Three chunks fall short of 90 ms, but 17 silent chunks exceed 500 ms.
+    assert asyncio.run(boundaries()) == [("start", 4 * chunk / rate), ("end", 21 * chunk / rate)]
+
+
+def test_vad_counts_partial_milliseconds_at_thresholds():
+    rate = 44100
+    vad = EnergyVAD(rate=rate)
+    voiced = b"\x00\x20"
+    assert not vad.feed(voiced * 3968)  # One sample short of 90 ms.
+    start, = vad.feed(voiced)
+    assert (start.kind, start.t) == ("start", 0.09)
+    speech, = vad.feed(bytes(2 * 22049))  # One sample short of 500 ms.
+    assert speech.kind == "speech"
+    assert [(e.kind, e.t) for e in vad.feed(bytes(2))] == [("speech", 0.59), ("end", 0.59)]
+
+
+def test_vad_flush_timestamp_includes_idle_samples():
+    vad = EnergyVAD(rate=RATE)
+    for _ in range(1000):
+        vad.feed(bytes(2 * 17))
+    vad.feed(tone(0.09))
+    end, = vad.flush()
+    assert end.t == (17000 + 1440) / RATE
+
+
 def test_wav_roundtrip_and_resample(tmp_path):
     path = tmp_path / "a.wav"
     write_wav(path, tone(0.2), RATE)
@@ -87,3 +125,63 @@ def test_cli_parser_and_replay(tmp_path, capsys):
     assert main(["replay", str(run)]) == 0
     out = capsys.readouterr().out
     assert "click 1 1" in out and "done: ok" in out and "400" in out
+
+
+def test_voice_source_failure_is_reported_not_hung(monkeypatch):
+    """A mic source that fails (e.g. sounddevice missing) must end the wait
+    with its error instead of hanging the run silently. No real microphone:
+    the source is a stub that raises."""
+    import types
+
+    import pytest
+
+    from freefall import audio, cli
+    from freefall.config import Config
+
+    async def broken_mic(*_a, **_k):
+        raise RuntimeError("live mic needs the voice extra")
+        yield  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(audio, "mic_chunks", broken_mic)
+    cfg = Config()
+    cfg.stt = "fake:hi"
+    args = types.SimpleNamespace(voice_file=None)
+    brain = types.SimpleNamespace()
+
+    async def go():
+        return await asyncio.wait_for(cli._voice_start(args, cfg, FakeDecider(), brain, lambda _line: None), 2)
+
+    with pytest.raises(RuntimeError, match="live mic needs the voice extra"):
+        asyncio.run(go())
+
+
+def test_gemini_stt_mocked(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["key"] = req.headers.get("x-goog-api-key")
+        body = json.loads(req.content)
+        seen["mime"] = body["contents"][0]["parts"][0]["inline_data"]["mime_type"]
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "open settings"}]}}]})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("gemini:gemini-3.5-flash-lite", Config())
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "open settings"
+    assert seen["url"].endswith("/models/gemini-3.5-flash-lite:generateContent")
+    assert seen["key"] == "test-key"
+    assert seen["mime"] == "audio/wav"

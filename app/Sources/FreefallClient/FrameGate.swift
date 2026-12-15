@@ -36,14 +36,19 @@ public struct FrameGate {
     /// Feed a grid; returns nil when unchanged, else the changed rect
     /// `[x, y, w, h]` in a `width` x `height` frame.
     public mutating func feed(_ grid: [UInt8], width: Int, height: Int) -> [Int]? {
-        defer { last = grid }
-        guard let prev = last, prev.count == grid.count else { return [0, 0, width, height] }
+        guard let prev = last, prev.count == grid.count else {
+            last = grid
+            return [0, 0, width, height]
+        }
         var minC = Int.max, minR = Int.max, maxC = -1, maxR = -1
         for i in 0..<grid.count where abs(Int(grid[i]) - Int(prev[i])) > threshold {
             let r = i / Self.cols, c = i % Self.cols
             minC = min(minC, c); maxC = max(maxC, c); minR = min(minR, r); maxR = max(maxR, r)
         }
         guard maxC >= 0 else { return nil }
+        // Keep the baseline until a change is reported so successive small
+        // updates can accumulate instead of disappearing into heartbeats.
+        last = grid
         let cw = Double(width) / Double(Self.cols), rh = Double(height) / Double(Self.rows)
         let x = Int(Double(minC) * cw), y = Int(Double(minR) * rh)
         return [x, y, Int(Double(maxC + 1) * cw) - x, Int(Double(maxR + 1) * rh) - y]

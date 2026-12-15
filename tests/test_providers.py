@@ -151,3 +151,14 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
     p = get_provider("gemini:gemini-3.5-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["wait 1\n"]
     assert len(seen) == 2 and p.thinking is None
+
+
+def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
+    mock(lambda r: sse([
+        {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial response"}},
+    ]))
+    provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
+    with pytest.raises(ProviderError, match="ended before message_stop"):
+        collect(provider, images=())
+    assert provider.timing.done_at is None

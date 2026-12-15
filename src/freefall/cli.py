@@ -6,10 +6,11 @@ import asyncio
 import os
 import sys
 import time
+from contextlib import aclosing
 from pathlib import Path
 
 from . import __version__
-from .config import Config, load_config, split_spec
+from .config import Config, ConfigError, load_config, split_spec
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -53,6 +54,8 @@ def _key_vendor(spec: str) -> str | None:
         return None
     if vendor == "structured":
         return _key_vendor(rest)
+    if vendor in {"jev", "typesafe"} and rest.startswith("openrouter:"):
+        return "openrouter"
     return {
         "openai-decisions": "openai", "decisions": "openai", "jev": "typesafe",
         "claude": "anthropic", "google": "gemini", "gemini-live": "gemini", "gemini-computer-use": "gemini",
@@ -109,17 +112,51 @@ async def _ping(spec: str, cfg: Config) -> str:
         return f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
 
 
-async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
+def _is_loopback(url: str) -> bool:
+    import ipaddress
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").strip().lower()
+    if host in {"localhost", "::1"} or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_server_status(r, url: str) -> str:
+    if r.status_code != 200:
+        return f"HTTP {r.status_code} ({url})"
+    try:
+        payload = r.json()
+    except Exception:
+        return f"unexpected response ({url})"
+    if not isinstance(payload, dict) or "data" not in payload:
+        return f"unexpected response ({url})"
+    data = payload["data"]
+    if data is None:
+        return f"reachable at {url} (0 models)"
+    if not isinstance(data, list):
+        return f"unexpected response ({url})"
+    return f"reachable at {url} ({len(data)} models)"
+
+
+async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
     out = []
-    async with httpx.AsyncClient(timeout=0.5) as c:
+    # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
+    async with (
+        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
+        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
+    ):
         for vendor in ("ollama", "lmstudio", "vllm"):
             url = cfg.base_url(vendor)
+            c = local_c if _is_loopback(url) else remote_c
             try:
                 r = await c.get(f"{url}/models")
-                n = len(r.json().get("data", [])) if r.status_code == 200 else 0
-                out.append((vendor, f"reachable at {url} ({n} models)"))
+                out.append((vendor, _local_server_status(r, url)))
             except Exception:
                 out.append((vendor, f"not running ({url})"))
     return out
@@ -434,7 +471,11 @@ async def _run_async(args, cfg: Config) -> int:
     voice_task = None
     try:
         if args.voice or args.voice_file:
-            task_text = await _voice_start(args, cfg, decider, brain, out)
+            try:
+                task_text = await _voice_start(args, cfg, decider, brain, out)
+            except Exception as exc:
+                out(f"voice input unavailable: {exc}")
+                return 2
             if task_text is None:
                 out("no utterance addressed to the agent; nothing to do")
                 return 1
@@ -498,13 +539,30 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 
-    async def run_pipe():
-        await pipe.run(source)
-        if not first.done():
-            first.set_result(None)
+    async def run_pipe() -> None:
+        try:
+            async with aclosing(source):
+                await pipe.run(source)
+        except asyncio.CancelledError:
+            first.cancel()
+            raise
+        except Exception as exc:
+            if not first.done():
+                first.set_exception(exc)
+            elif not first.cancelled():
+                out(f"voice input stopped: {exc}")
+        else:
+            if not first.done():
+                first.set_result(None)
 
-    brain._voice_task = asyncio.create_task(run_pipe())  # type: ignore[attr-defined]
-    return await first
+    worker = asyncio.create_task(run_pipe())
+    brain._voice_task = worker  # type: ignore[attr-defined]
+    try:
+        return await first
+    except asyncio.CancelledError:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
 
 
 def cmd_run(args) -> int:
@@ -517,7 +575,12 @@ def cmd_run(args) -> int:
         cfg.dry_run = False
         if not args.yes_live:
             print("LIVE mode moves your mouse and types on this Mac. Esc twice stops it.")
-            if input("Type 'live' to continue: ").strip() != "live":
+            try:
+                answer = input("Type 'live' to continue: ")
+            except EOFError:
+                print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+                return 2
+            if answer.strip() != "live":
                 print("aborted")
                 return 2
     try:
@@ -531,16 +594,36 @@ def cmd_run(args) -> int:
 def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
-    from .telemetry import read_run
+    from .telemetry import RunRecordError, iter_run
 
     path = Path(args.run)
     if path.is_dir():
-        files = sorted(path.glob("*.jsonl"))
-        if not files:
+        latest = max(
+            (entry for entry in path.glob("*.jsonl") if entry.is_file()),
+            key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
+            default=None,
+        )
+        if latest is None:
             print(f"no runs in {path}")
             return 1
-        path = files[-1]
-    events = read_run(path)
+        path = latest
+    events = []
+    incomplete = False
+    try:
+        for event in iter_run(path):
+            events.append(event)
+    except RunRecordError as exc:
+        if not exc.unterminated or not events:
+            print(f"cannot replay {path}: {exc}", file=sys.stderr)
+            return 1
+        incomplete = True
+        print(
+            f"warning: {path}: {exc} at the end of the log; showing complete records only",
+            file=sys.stderr,
+        )
+    except OSError as exc:
+        print(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
+        return 1
     timings = []
     print(f"replay {path}")
     for ev in events:
@@ -561,7 +644,7 @@ def cmd_replay(args) -> int:
     if timings:
         print()
         print(timing_table(timings))
-    return 0
+    return 1 if incomplete else 0
 
 
 # ----------------------------------------------------------------------- bench
@@ -656,7 +739,7 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument("--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop")
     lb.add_argument("--decider", help="decider for the safety gate and check (default from config)")
     lb.add_argument("--stt", help="speech-to-text for the planner path")
-    lb.add_argument("--freefall", help="path to the freefall binary (default app/build/freefall)")
+    lb.add_argument("--freefall", help="path to the native client (default app/build/freefall-client)")
     lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
     lb.add_argument("--wav", help="request WAV (16-bit mono); default: generated with `say`")
     lb.add_argument("--timeout", type=float, default=40.0, help="seconds per run")
@@ -733,7 +816,7 @@ def cmd_serve(args):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
         exit_with_app()
-    if cfg.pointer:
+    if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
         try:
@@ -763,7 +846,11 @@ def cmd_mcp(args):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

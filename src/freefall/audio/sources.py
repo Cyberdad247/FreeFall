@@ -18,7 +18,10 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
             raise ValueError("only 16-bit PCM WAV is supported")
         rate = w.getframerate()
         ch = w.getnchannels()
-        data = w.readframes(w.getnframes())
+        frames = w.getnframes()
+        data = w.readframes(frames)
+        if len(data) != frames * ch * 2:
+            raise ValueError("truncated PCM WAV: audio ends before the declared frame count")
     if ch == 1:
         return data, rate
     samples = array.array("h")

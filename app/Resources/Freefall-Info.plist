@@ -8,6 +8,8 @@
 	<string>Freefall</string>
 	<key>CFBundleExecutable</key>
 	<string>Freefall</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>ai.freefall.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

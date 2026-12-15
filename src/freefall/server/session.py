@@ -5,6 +5,7 @@ import json
 import math
 import struct
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import asdict
 from io import BytesIO
 
@@ -421,6 +422,11 @@ class Session:
                     code=result.status,
                     message="Task ended without verification",
                 )
+        except TimeoutError:
+            message = "Task exceeded its time limit"
+            self.stopped.add(t.id)
+            self.tasks.note(message, t.id)
+            await self.emit("error", code="timeout", message=message)
         except Exception:
             self.stopped.add(t.id)
             await self.emit("error", code="task", message="Task failed")
@@ -458,11 +464,12 @@ class Session:
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         await self.label("Listening")
 
-    async def live_stop(self):
+    async def live_stop(self, notify=True):
         agent, self.live = self.live, None
         if agent is not None:
             await agent.close()
-            await self.emit("live.state", on=False, provider=agent.backend.name)
+            if notify:
+                await self.emit("live.state", on=False, provider=agent.backend.name)
 
     async def ax_query(self):
         """Actionable elements of the session's target app (only that app when
@@ -526,13 +533,14 @@ class Session:
             await self.publish_tasks()
 
     async def close(self):
-        await self.stop(False)
-        await self.live_stop()
-        if self.capture:
-            self.capture.stop()
-        self.tasks.close()
-        if self.telemetry:
-            self.telemetry.close()
+        async with AsyncExitStack() as cleanup:
+            if self.telemetry:
+                cleanup.callback(self.telemetry.close)
+            cleanup.callback(self.tasks.close)
+            if self.capture:
+                cleanup.callback(self.capture.stop)
+            cleanup.push_async_callback(self.live_stop, notify=False)
+            await self.stop(False)
 
     async def call(self, op, **args):
         if self.local and op == "run_task":
@@ -545,12 +553,17 @@ class Session:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
             from ..capture.displays import pick_display
+            from ..capture.gate import ChangeGate
 
             self.capture = Capturer(
                 make_backend("auto", self.cfg.exclude_bundle_ids),
                 pick_display(self.cfg.display),
                 self.clock,
                 self.ring,
+                fps=self.cfg.fps,
+                max_edge=self.cfg.max_edge,
+                jpeg_quality=self.cfg.jpeg_quality,
+                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")

@@ -140,27 +140,39 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
+    private var connectionAttempt = UUID()
+
     /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        let attempt = UUID()
+        connectionAttempt = attempt
         session?.close()
         session = nil
+        guard let url = BrainLaunch.sessionURL(brainURL) else {
+            let why = "Enter a valid ws:// or wss:// address in Settings > Brain."
+            status = .unreachable(why)
+            brainNote = why
+            failPending(why)
+            return
+        }
         status = .connecting
-        guard autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil else {
+        guard autoStartBrain, BrainLaunch.localEndpoint(url.absoluteString) != nil else {
             brainNote = brain.running ? nil : externalBrainNote  // keys are never pushed to a brain we did not start
-            openSession()
+            openSession(at: url)
             return
         }
         brainNote = brain.running ? nil : "Starting the brain"
         let accounts = keyAccountsForBrain
-        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
-            guard let self else { return }
+        brain.ensure(brainURL: url.absoluteString, providerSpec: providerSpec, keys: { KeychainStore.keys(for: accounts) }) { [weak self] outcome in
+            // A newer connect() owns the session now; this completion is stale.
+            guard let self, self.connectionAttempt == attempt else { return }
             switch outcome {
             case .started:
                 self.brainNote = nil
-                self.openSession()
+                self.openSession(at: url)
             case .alreadyRunning:
                 self.brainNote = self.brain.running ? nil : self.externalBrainNote
-                self.openSession()
+                self.openSession(at: url)
             case .failed(let why):
                 self.brainNote = why
                 self.status = .unreachable(why)
@@ -189,10 +201,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    func openSession() {
+    func openSession(at url: URL) {
         session?.close()
         var cfg = SessionConfig()
-        if let u = URL(string: brainURL) { cfg.brainURL = u }
+        cfg.brainURL = url
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.capture.includeOwnWindows = letModelSeeFreefall
@@ -424,11 +436,16 @@ final class PermissionsModel: ObservableObject {
     @Published var screen = CGPreflightScreenCaptureAccess()
     @Published var accessibility = AXIsProcessTrusted()
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    var timer: Timer?
+    private var timer: Timer?
 
     func poll() {
-        timer?.invalidate()
+        stopPolling()
+        refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+    func stopPolling() {
+        timer?.invalidate()
+        timer = nil
     }
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
@@ -436,6 +453,21 @@ final class PermissionsModel: ObservableObject {
         microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
     static func open(_ pane: String) {
+        // macOS lists an app under a privacy setting only after the app has asked for it.
+        switch pane {
+        case "Privacy_Microphone":
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                return
+            }
+        case "Privacy_ScreenCapture":
+            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+        case "Privacy_Accessibility":
+            if !AXIsProcessTrusted() {
+                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+            }
+        default: break
+        }
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
     }
 }

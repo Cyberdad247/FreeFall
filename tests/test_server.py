@@ -14,10 +14,11 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from freefall.config import Config
 from freefall.mcp import build
+from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server import Hub
 from freefall.server.session import HEADER, Session
-from freefall.server.dispatch import stale
+from freefall.server.dispatch import WireGate, stale
 from freefall.commands import parse_line
 
 
@@ -185,6 +186,44 @@ def test_stale_replans(monkeypatch):
     asyncio.run(run())
 
 
+def test_wire_gate_honors_risk_check_off_in_dry_run_only():
+    decider = FakeDecider({"risk": 4})
+    s = Session(Config(decider="fake", risk_check="off"))
+    try:
+        s.cmd_id = "c_test"
+        assert s.mode == "dry-run"
+        gate = WireGate(s, decider)
+        assert gate.mode == "off"
+        verdict = asyncio.run(gate.check(parse_line('type "hello"')))
+        assert verdict.action == "allow" and decider.calls == []
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("mode", ["background", "drive"])
+def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
+    # A config file must not turn off the send/delete/pay confirmation when input is real.
+    decider = FakeDecider({"risk": 4})
+    s = Session(Config(decider="fake", risk_check="off"))
+    try:
+        s.cmd_id = "c_test"
+        s.mode = mode
+        gate = WireGate(s, decider)
+        assert gate.mode == "mutating" and gate.live
+        asked = []
+
+        async def confirm(cmd, verdict):
+            asked.append(cmd.raw)
+            return False
+
+        gate.confirm = confirm
+        verdict = asyncio.run(gate.check(parse_line('click 10 10')))
+        assert decider.calls and asked == ["click 10 10"]
+        assert verdict.action == "deny" and "not confirmed" in verdict.reason
+    finally:
+        s.tasks.close()
+
+
 def test_region_freshness():
     s = Session(Config())
     s.media(frame())
@@ -296,6 +335,48 @@ def test_sdk_tools():
                 in (await c.call_tool("freefall_task_status", {"id": key})).content[0].text
             )
             assert "hello" in (await c.call_tool("freefall_tasks", {})).content[0].text
+
+    asyncio.run(run())
+
+
+def test_local_observe_uses_capture_settings(monkeypatch):
+    from base64 import b64decode
+
+    from freefall.capture.capturer import Capturer
+    from freefall.capture.gate import downscale
+    from freefall.types import DisplayGeometry
+
+    screen = Image.new("RGB", (128, 96), "white")
+    display = DisplayGeometry(1, 0, 0, 128, 96, 1)
+
+    class Backend:
+        name = "synthetic"
+
+        def grab(self, display, max_edge):
+            return downscale(screen, max_edge)
+
+    def capture_one(self):
+        self.capture_once()
+        return self
+
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda *_: Backend())
+    monkeypatch.setattr(Capturer, "start", capture_one)
+
+    async def run():
+        cfg = Config(
+            fps=1.0, max_edge=64, jpeg_quality=50, change_threshold=4.0, heartbeat_s=5.0,
+        )
+        session = Session(cfg)
+        async with create_connected_server_and_client_session(build(session)) as client:
+            result = await client.call_tool("freefall_observe", {})
+        assert not result.isError
+        with Image.open(BytesIO(b64decode(result.content[1].data))) as image:
+            assert image.size == (64, 48)
+        assert session.capture.fps == cfg.fps
+        assert session.capture.jpeg_quality == cfg.jpeg_quality
+        assert session.capture.gate.threshold == cfg.change_threshold
+        assert session.capture.gate.heartbeat_s == cfg.heartbeat_s
 
     asyncio.run(run())
 

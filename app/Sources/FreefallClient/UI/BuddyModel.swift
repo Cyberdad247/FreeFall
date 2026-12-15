@@ -33,7 +33,7 @@ public final class BuddyModel: ObservableObject {
         public func visible(at time: Double) -> Int {
             guard style == .say else { return text.count }
             let per = min(0.022, 0.9 / Double(max(1, text.count)))
-            return min(text.count, Int((time - start) / per))
+            return min(text.count, max(0, Int((time - start) / per)))
         }
         public func expired(at time: Double) -> Bool {
             guard style == .say else { return false }

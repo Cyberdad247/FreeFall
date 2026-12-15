@@ -38,15 +38,81 @@ def test_layout_key_up_uses_original_code():
     backend = QuartzBackend.__new__(QuartzBackend)
     backend.source = None
     backend.down_codes = {}
+    backend.down_flags = {}
     backend.Q = SimpleNamespace(CGEventCreateKeyboardEvent=lambda source, code, down: (code, down))
     sent = []
-    backend._post = lambda event, flags: sent.append(event)
-    backend.character_code = lambda key: 12
+    backend._post = lambda event, flags: sent.append((event, flags))
+    backend.character_stroke = lambda key: (12, 0x20000)
     down, up = plan("press a")
     backend.post(down)
-    backend.character_code = lambda key: 0
+    backend.character_stroke = lambda key: (0, 0)
     backend.post(up)
-    assert sent == [(12, True), (12, False)]
+    assert sent == [((12, True), 0x20000), ((12, False), 0x20000)]
+
+
+def test_parse_combo_plus_and_safety():
+    from freefall.safety.gate import SafetyGate
+
+    assert parse_combo("+") is None
+    assert parse_combo("plus") == ["+"]
+    assert parse_combo("cmd++") == ["cmd", "+"]
+    assert parse_combo("cmd+plus") == ["cmd", "+"]
+    gate = SafetyGate(decider=None)
+    assert asyncio.run(gate.check(parse_line("press cmd++"))).action == "allow"
+    assert asyncio.run(gate.check(parse_line("press cmd+plus"))).action == "allow"
+
+
+def test_layout_shifted_and_option_punctuation():
+    """Italian ISO layout stub: no real keyboard, nothing is posted."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from freefall.act.quartz import QuartzBackend
+
+    shift = MODIFIER_FLAGS["shift"]
+    option = MODIFIER_FLAGS["option"]
+    iso_map = {
+        (0, 0): "a", (6, 0): "z", (10, 0): "\\", (12, 0): "q", (24, 0): "ì",
+        (29, 0): "0", (30, 0): "+", (33, 0): "è", (43, 0): ",", (50, 0): "<",
+        (29, shift): "=", (43, shift): ";",
+        (10, option): "`", (30, option): "]", (33, option): "[",
+    }
+
+    backend = QuartzBackend.__new__(QuartzBackend)
+    backend.source = None
+    backend.down_codes = {}
+    backend.down_flags = {}
+    backend._layout_fp = None
+    backend._char_table = {}
+    backend.Q = SimpleNamespace(
+        kCGEventFlagMaskShift=shift,
+        kCGEventFlagMaskAlternate=option,
+        CGEventCreateKeyboardEvent=lambda source, code, down: (code, down),
+    )
+    sent = []
+    backend._post = lambda event, flags: sent.append((event, flags))
+    backend._probe_char = lambda code, flags: iso_map.get((code, flags), "")
+
+    assert backend.character_stroke("+") == (30, 0)
+    assert backend.character_stroke("=") == (29, shift)
+    assert backend.character_stroke("[") == (33, option)
+    assert backend.character_stroke("`") == (10, option)
+    with pytest.raises(ValueError, match="unavailable key"):
+        backend.character_stroke("~")
+
+    for ev in plan("press cmd+="):
+        backend.post(ev)
+    assert sent == [
+        ((KEY_CODES["cmd"], True), MODIFIER_FLAGS["cmd"]),
+        ((29, True), MODIFIER_FLAGS["cmd"] | shift),
+        ((29, False), MODIFIER_FLAGS["cmd"] | shift),
+        ((KEY_CODES["cmd"], False), 0),
+    ]
+
+    # The table is rebuilt when the active layout changes.
+    iso_map[(30, 0)] = "]"
+    assert backend.character_stroke("]") == (30, 0)
 
 
 def test_retina_mapping_to_points():

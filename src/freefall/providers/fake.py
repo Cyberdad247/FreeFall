@@ -75,7 +75,14 @@ def create(model: str, config) -> FakeProvider:
     from pathlib import Path
 
     path = os.environ.get("FREEFALL_FAKE_SCRIPT_FILE")
-    raw = Path(path).read_text() if path else ""
+    raw = ""
+    if path:
+        try:
+            raw = Path(path).read_text()
+        except OSError as exc:
+            raise ValueError(f"FREEFALL_FAKE_SCRIPT_FILE: cannot read {path} ({exc.strerror or exc})") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"FREEFALL_FAKE_SCRIPT_FILE: {path} is not UTF-8 text") from exc
     script = [part.strip("\n") + "\n" for part in raw.split("\n---\n")] if raw.strip() else None
     return FakeProvider(
         model,

@@ -9,7 +9,7 @@ from freefall.decide.base import Question
 from freefall.decide.jev import JevDecider
 from freefall.decide.openai_decisions import OpenAIDecisions
 from freefall.decide.structured import StructuredDecider
-from freefall.providers.base import Frame, Message, ToolSpec
+from freefall.providers.base import Frame, Message, ProviderError, ToolSpec
 from freefall.providers.openai_realtime import OpenAIRealtime
 from freefall.providers.openai_responses import OpenAIResponses
 
@@ -89,6 +89,42 @@ class AdapterTests(IsolatedAsyncioTestCase):
                 QUESTIONS[:1], images=[FRAME]
             )
         self.assertEqual(result[0].probability, 0.9)
+
+    async def test_jev_openrouter(self):
+        def handle(request):
+            self.assertEqual(str(request.url), "https://openrouter.ai/api/v1/decisions")
+            self.assertEqual(request.headers["authorization"], "Bearer or-test")
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], "typesafe/jev-1.14")
+            self.assertNotIn("assets", body)
+            self.assertEqual(json.loads(body["state"][0])["text"], "hi")
+            self.assertEqual(
+                body["state"][1]["image_url"]["url"], "data:image/jpeg;base64,YWJj"
+            )
+            return httpx.Response(
+                200, json={"answers": {"done": {"type": "noul", "noul": 0.7}}}
+            )
+
+        with mock_http(handle):
+            result = await JevDecider(
+                "typesafe/jev-1.14",
+                api_key="or-test",
+                base_url="https://openrouter.ai/api/v1",
+                openrouter=True,
+            ).decide(QUESTIONS[:1], text="hi", images=[FRAME])
+        self.assertEqual(result[0].probability, 0.7)
+
+    def test_jev_openrouter_spec_is_opt_in(self):
+        from freefall.cli import _key_vendor
+        from freefall.config import Config
+        from freefall.decide import get_decider
+
+        d = get_decider("jev:openrouter:typesafe/jev-1.14", Config())
+        self.assertTrue(d.openrouter)
+        self.assertEqual((d.model, d.base_url), ("typesafe/jev-1.14", "https://openrouter.ai/api/v1"))
+        self.assertFalse(get_decider("jev", Config()).openrouter)
+        self.assertEqual(_key_vendor("jev:openrouter:typesafe/jev-1.14"), "openrouter")
+        self.assertEqual(_key_vendor("jev"), "typesafe")
 
     async def test_invalid_and_empty(self):
         d = OpenAIDecisions()
@@ -173,3 +209,16 @@ class AdapterTests(IsolatedAsyncioTestCase):
             ["input_audio_buffer.append"] * 2
             + ["input_audio_buffer.commit", "response.create"],
         )
+
+    async def test_responses_missing_key_is_a_provider_error_before_connection(self):
+        with patch.dict("os.environ", {}, clear=True), patch("httpx.AsyncClient") as client:
+            stream = OpenAIResponses().stream([Message("user", "Hello")])
+            with self.assertRaisesRegex(ProviderError, "OPENAI_API_KEY"):
+                await anext(stream)
+            client.assert_not_called()
+
+    async def test_responses_http_error_matches_provider_contract(self):
+        with mock_http(lambda _: httpx.Response(503, json={"error": "service unavailable"})):
+            stream = OpenAIResponses(api_key="fake-test-key").stream([Message("user", "Hello")])
+            with self.assertRaisesRegex(ProviderError, "HTTP 503"):
+                await anext(stream)

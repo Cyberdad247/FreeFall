@@ -12,7 +12,7 @@ KEY_CODES: dict[str, int] = {
     # digits
     "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
     # punctuation
-    "=": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
+    "=": 24, "+": 24, "-": 27, "]": 30, "[": 33, "'": 39, ";": 41, "\\": 42, ",": 43, "/": 44,
     ".": 47, "`": 50,
     # named keys
     "return": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53,
@@ -38,7 +38,7 @@ ALIASES: dict[str, str] = {
     "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
     "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",
     "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";", "quote": "'",
-    "backtick": "`", "grave": "`", "plus": "=",
+    "backtick": "`", "grave": "`", "plus": "+",
 }
 
 MODIFIER_FLAGS: dict[str, int] = {
@@ -73,9 +73,9 @@ def parse_combo(combo: str) -> list[str] | None:
     if text == "+":
         return None
     parts = [p for p in text.replace(" ", "").split("+")]
-    # "cmd++" means cmd and "=" (plus is shift+=); treat empty trailing part as "="
+    # "cmd++" means cmd and "+"; treat empty trailing part as "+"
     if parts and parts[-1] == "" and text.endswith("++"):
-        parts = parts[:-2] + ["="]
+        parts = parts[:-2] + ["+"]
     keys: list[str] = []
     for p in parts:
         if not p:

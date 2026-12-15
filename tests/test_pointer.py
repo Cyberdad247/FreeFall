@@ -433,10 +433,17 @@ def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
             asyncio.run(create(bad))
 
 
-def test_pointer_config_and_url_rules(monkeypatch):
+@pytest.fixture
+def empty_config(tmp_path):
+    path = tmp_path / "empty.toml"
+    path.touch()
+    return path
+
+
+def test_pointer_config_and_url_rules(monkeypatch, empty_config):
     monkeypatch.setenv("FREEFALL_POINTER", "dexter")
     monkeypatch.setenv("FREEFALL_DEXTER_URL", "ws://127.0.0.1:8770/ws")
-    cfg = load_config("/nonexistent.toml")
+    cfg = load_config(empty_config)
     assert pointer_url(cfg.pointer, cfg) == "ws://127.0.0.1:8770/ws"
     assert pointer_url("dexter:wss://gpu.example:443/ws", cfg) == "wss://gpu.example:443/ws"
     for bad in ("dexter:http://x/ws", "dexter:ws://x/other", "dexter:ws://x/ws?a=1", "other"):
@@ -478,14 +485,14 @@ def test_url_errors_never_print_a_secret():
         assert "hunter2" not in line and "hunter2" not in (fix or "")
 
 
-def test_remote_cleartext_needs_an_explicit_opt_in(monkeypatch):
-    cfg = load_config("/nonexistent.toml")
+def test_remote_cleartext_needs_an_explicit_opt_in(monkeypatch, empty_config):
+    cfg = load_config(empty_config)
     with pytest.raises(PointerError, match="unencrypted"):
         pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg)
     with pytest.raises(PointerError, match="unencrypted"):
         pointer_url("dexter:ws://gpu.example:8765/ws", cfg)
     monkeypatch.setenv("FREEFALL_DEXTER_ALLOW_CLEARTEXT", "1")
-    cfg = load_config("/nonexistent.toml")
+    cfg = load_config(empty_config)
     assert cfg.dexter_allow_cleartext is True
     assert pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg) == "ws://10.0.0.5:8765/ws"
 

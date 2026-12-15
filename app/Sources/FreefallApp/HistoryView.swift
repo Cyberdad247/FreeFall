@@ -9,7 +9,11 @@ struct HistoryView: View {
     @State var query = ""
 
     var filtered: [TaskRecord] {
-        query.isEmpty ? state.tasks : state.tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        Self.filter(state.tasks, matching: query)
+    }
+
+    static func filter(_ tasks: [TaskRecord], matching query: String) -> [TaskRecord] {
+        query.isEmpty ? tasks : tasks.filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
 
     var groups: [(String, [TaskRecord])] {
@@ -19,6 +23,11 @@ struct HistoryView: View {
             if cal.isDateInToday(t.started) { today.append(t) } else if cal.isDateInYesterday(t.started) { yesterday.append(t) } else { earlier.append(t) }
         }
         return [("Today", today), ("Yesterday", yesterday), ("Earlier", earlier)].filter { !$0.1.isEmpty }
+    }
+
+    static func detailTask(from tasks: [TaskRecord], matching query: String, selection: String?) -> TaskRecord? {
+        let visible = filter(tasks, matching: query)
+        return visible.first { $0.id == selection } ?? visible.first { $0.state != "active" } ?? visible.first
     }
 
     var body: some View {
@@ -33,16 +42,16 @@ struct HistoryView: View {
             .searchable(text: $query, placement: .sidebar, prompt: "Search tasks")
             .navigationSplitViewColumnWidth(230)
         } detail: {
-            if let t = state.tasks.first(where: { $0.id == selection }) ?? state.tasks.first(where: { $0.state != "active" }) ?? state.tasks.first {
+            if let t = Self.detailTask(from: state.tasks, matching: query, selection: selection) {
                 detail(t)
             } else {
-                Text("No tasks yet").font(T.body).foregroundStyle(P.ink2)
+                Text(query.isEmpty ? "No tasks yet" : "No tasks match your search").font(T.body).foregroundStyle(P.ink2)
             }
         }
         .tint(P.canopy)
         .frame(width: 780, height: 520)
         .onAppear {
-            if selection == nil { selection = (state.tasks.first { $0.state != "active" } ?? state.tasks.first)?.id }
+            if selection == nil { selection = Self.detailTask(from: state.tasks, matching: query, selection: nil)?.id }
         }
     }
 

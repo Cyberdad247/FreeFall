@@ -96,7 +96,7 @@ public final class CGEventPoster: EventPoster {
         return CGEvent(source: nil)?.location ?? .zero
     }
 
-    private var downCodes: [String: UInt16] = [:]
+    private var downStrokes: [String: KeyStroke] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
         let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
@@ -129,12 +129,12 @@ public final class CGEventPoster: EventPoster {
             lastPoint[target] = point
         case .keyDown, .keyUp:
             // Character keys follow the user's layout (AZERTY code 0 is "q").
-            guard let key = e.key, let code = downCodes[key] ?? KeyboardLayout.shared.resolve(key),
-                let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: e.kind == .keyDown)
+            guard let key = e.key, let stroke = downStrokes[key] ?? KeyboardLayout.shared.resolveStroke(key),
+                let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(stroke.code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
-            tag(ev, flags: e.flags)
+            tag(ev, flags: e.flags | stroke.flags)
             deliver(ev, target)
-            downCodes[key] = e.kind == .keyDown ? code : nil
+            downStrokes[key] = e.kind == .keyDown ? stroke : nil
         case .unicode:
             let units = Array((e.text ?? "").utf16)
             for down in [true, false] {

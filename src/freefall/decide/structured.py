@@ -38,7 +38,32 @@ def number(value, maximum=1):
     return float(value)
 
 
+def _field(row, key):
+    """One required field of an answer row, as a ValueError when missing."""
+    if not isinstance(row, dict):
+        raise ValueError("Invalid decision answer")
+    try:
+        return row[key]
+    except KeyError:
+        raise ValueError(f"Missing {key} in decision answer") from None
+
+
+def _rows(raw):
+    """The answers list of a model reply, as a ValueError when malformed."""
+    try:
+        rows = json.loads(raw)["answers"]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ValueError("Decision reply is not a JSON answers object") from None
+    if not isinstance(rows, list):
+        raise ValueError("Decision answers must be a list")
+    return rows
+
+
 def answers(questions, rows, backend, start):
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Decision answers must be a list")
+    if any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows):
+        raise ValueError("Invalid decision answer")
     by_name = {row["name"]: row for row in rows}
     if len(rows) != len(questions) or set(by_name) != {q.name for q in questions}:
         raise ValueError("Incomplete or duplicate decision answers")
@@ -50,17 +75,23 @@ def answers(questions, rows, backend, start):
             raise ValueError(f"Refusal or wrong type for {q.name}")
         answer = Answer(q.name, q.kind, backend=backend, latency_ms=elapsed)
         if q.kind == "predicate":
-            answer.probability = number(row["probability"])
+            answer.probability = number(_field(row, "probability"))
         elif q.kind == "choice":
-            if row["choice"] not in q.options:
+            choice = _field(row, "choice")
+            if choice not in q.options:
                 raise ValueError("Unknown choice")
-            answer.choice = row["choice"]
+            answer.choice = choice
         else:
-            answer.score = number(row["score"], (q.levels or 5) - 1)
+            answer.score = number(_field(row, "score"), (q.levels or 5) - 1)
         probs = row.get("probabilities")
         if probs is not None:
             if isinstance(probs, list):
-                probs = {str(p["value"]): p["probability"] for p in probs}
+                try:
+                    probs = {str(p["value"]): p["probability"] for p in probs}
+                except (KeyError, TypeError):
+                    raise ValueError("Invalid probabilities") from None
+            if not isinstance(probs, dict):
+                raise ValueError("Invalid probabilities")
             if q.kind == "choice" and set(probs) != set(q.options):
                 raise ValueError("Invalid choice probabilities")
             answer.probabilities = {str(k): number(v) for k, v in probs.items()}
@@ -113,7 +144,7 @@ class StructuredDecider:
         raw = "".join(chunks).strip()
         if raw.startswith("```") and raw.endswith("```"):
             raw = raw[3:-3].removeprefix("json").strip()
-        return answers(questions, json.loads(raw)["answers"], self.name, start)
+        return answers(questions, _rows(raw), self.name, start)
 
 
 def create(spec_rest, config):

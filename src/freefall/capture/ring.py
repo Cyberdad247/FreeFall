@@ -52,9 +52,10 @@ class FrameRing:
                 for f in self._frames:
                     if predicate(f):
                         return f
-            if loop.time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 return None
-            await asyncio.sleep(poll)
+            await asyncio.sleep(min(poll, remaining))
 
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)

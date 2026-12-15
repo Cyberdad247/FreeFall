@@ -93,6 +93,7 @@ public final class ClientSession {
     // MARK: - Lifecycle
 
     public func start() {
+        KeyboardLayout.shared.warmUp()
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onMedia = { [weak self] m in

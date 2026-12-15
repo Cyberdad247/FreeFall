@@ -150,11 +150,8 @@ struct SettingsView: View {
         }
     }
 
-    @State var keyDraft = ""
+    @State var keyDraft = KeychainDraft()
     @State var keyAccount = "OPENAI_API_KEY"
-    @State var keySaved = false
-    @State var replacing = false
-    @State var saveFailed = false
 
     var models: some View {
         Form {
@@ -164,32 +161,26 @@ struct SettingsView: View {
                     ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono) }
                 }
                 .onChange(of: keyAccount) { _, _ in
-                    replacing = false
-                    saveFailed = false
-                    keyDraft = ""
+                    keyDraft = KeychainDraft()
                 }
-                if KeychainStore.has(account: keyAccount) && !replacing {
+                if KeychainStore.has(account: keyAccount) && !keyDraft.replacing {
                     LabeledContent("Saved in Keychain") {
-                        Button("Replace") { replacing = true }
+                        Button("Replace") { keyDraft.beginReplacement() }
                     }
                 } else {
                     HStack {
-                        SecureField("Paste the key", text: $keyDraft)
+                        SecureField("Paste the key", text: $keyDraft.value)
                         Button("Save") {
-                            saveFailed = !KeychainStore.save(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines), account: keyAccount)
-                            guard !saveFailed else { return }
-                            replacing = false
-                            keyDraft = ""
-                            keySaved.toggle()
-                            state.brainSettingsChanged()
-                        }.disabled(keyDraft.isEmpty)
+                            if keyDraft.save(using: { KeychainStore.save($0, account: keyAccount) }) {
+                                state.brainSettingsChanged()
+                            }
+                        }.disabled(!keyDraft.canSave)
                     }
                 }
-                if saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
+                if keyDraft.saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
                 Text("Keys stay in your login Keychain. Freefall hands the selected model's key (and the OpenAI key, for voice) only to the brain it starts on this Mac, as that process's environment: never over the network, never to files or logs. Saving a key or changing the model restarts that brain. A brain you start yourself, or a remote one, uses its own environment.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
-            .id(keySaved)
         }
     }
 

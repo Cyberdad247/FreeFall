@@ -154,6 +154,20 @@ def test_serve_parser_accepts_provider_flags():
     assert args.port == 9999 and args.provider == "fake:demo"
 
 
+def test_serve_treats_off_and_none_pointer_as_disabled(monkeypatch, capsys):
+    async def fake_serve(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("freefall.server.serve", fake_serve)
+    for value in ("off", "none"):
+        args = build_parser().parse_args(
+            ["serve", "--provider", "fake:demo", "--decider", "local", "--pointer", value]
+        )
+        assert args.func(args) in (None, 0)
+    captured = capsys.readouterr()
+    assert "unknown pointer" not in captured.err and captured.out.count("brain listening on") == 2
+
+
 def test_demo_script_is_valid_and_harmless():
     parsed = parse_all(DEMO_SCRIPT, width=1280, height=800)
     assert all(isinstance(p, Command) for p in parsed), parsed
@@ -270,3 +284,12 @@ def test_scripted_sink_refuses_each_line_outside_dry_run():
 def test_cli_refuses_live_with_scripted_model(capsys):
     assert main(["run", "--live", "--yes-live", "--provider", "fake:demo", "--text", "hi", "--no-tap"]) == 2
     assert "dry-run only" in capsys.readouterr().out
+
+
+def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
+    """--live with no terminal for the confirmation aborts instead of raising EOFError."""
+    def no_tty(prompt=""):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", no_tty)
+    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi", "--no-tap"]) == 2
+    assert "no terminal" in capsys.readouterr().out

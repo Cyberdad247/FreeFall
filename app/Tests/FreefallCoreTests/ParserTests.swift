@@ -52,7 +52,7 @@ import Testing
         #expect(cmd("hotkey cmd+c") == .press(keys: ["cmd", "c"]))
         #expect(cmd("click 10.6 20.4") == .click(x: 11, y: 20, button: .left, count: 1))
         #expect(cmd(#"type "a\nb""#) == .type(text: "a\nb"))
-        #expect(cmd("press cmd++") == .press(keys: ["cmd", "="]))
+        #expect(cmd("press cmd++") == .press(keys: ["cmd", "+"]))
     }
 
     @Test func proseIsIgnored() {
@@ -94,6 +94,9 @@ import Testing
         #expect(Keys.normalize("⌘") == "cmd")
         #expect(Keys.normalize("nope") == nil)
         #expect(Keys.parseCombo("+") == nil)
+        #expect(Keys.parseCombo("plus") == ["+"])
+        #expect(Keys.parseCombo("cmd++") == ["cmd", "+"])
+        #expect(Keys.parseCombo("cmd+plus") == ["cmd", "+"])
         #expect(Keys.flags(for: ["cmd", "shift"]) == 0x0012_0000)
         #expect(Keys.codes["return"] == 36)
     }
