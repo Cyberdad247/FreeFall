@@ -21,9 +21,8 @@ class Message:
 class DisplayGeometry:
     """Where a captured display sits in global screen space.
 
-    Quartz global coordinates: origin at the top-left of the main display,
-    Y grows downward, units are points (not Retina pixels). CGEvent uses this
-    space directly, so no Y flip is needed for injection.
+    The main display starts at (0, 0) and Y grows downward. Geometry is in
+    Quartz points on macOS and physical pixels on Windows (scale 1).
     """
 
     display_id: int

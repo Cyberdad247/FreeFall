@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -38,6 +39,27 @@ DENY_TEXT = re.compile(
     r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I,
 )
+# Match command positions (including shell wrappers and pipelines) instead
+# of blocking ordinary prose such as "please format the report".
+WINDOWS_DENY_TEXT = re.compile(
+    r"""(?:^|[;&|({'\r\n"]|\b(?:cmd|powershell|pwsh)(?:\.exe)?\s+(?:[/-]\w+\s+)*)\s*
+        @?(?:(?:[a-z]:)?[\\/\w.-]*[\\/])?
+        (?:
+            (?:del|erase|rd|rmdir|deltree|diskpart|shutdown|taskkill|bcdedit|cipher\s+/w|
+               remove-item|ri|rm|clear-disk|initialize-disk|format-volume|remove-partition|
+               remove-volume|stop-computer|restart-computer|stop-process|invoke-expression|iex)
+               (?:\.exe)?(?=[\s/;"']|$)
+          | format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
+          | sc(?:\.exe)?\s+delete\b
+          | reg(?:\.exe)?\s+(?:delete|import|restore)\b
+          | vssadmin(?:\.exe)?\s+delete\b
+          | (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
+        )""",
+    re.I | re.X,
+)
+# Windows: Shift+Delete deletes files without the Recycle Bin. Like the macOS
+# list below, only deleting asks; locking, Run and closing an app do not.
+WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 
 
 def normalize_for_deny(text: str) -> str:
@@ -61,6 +83,9 @@ SAFE_COMBOS = [
     {"cmd", "="}, {"cmd", "+"}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
     {"control", "shift", "tab"},
 ]
+WINDOWS_SAFE_COMBOS = [
+    {"control", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "+", "-")
+] + [{"shift", "tab"}, {"option", "tab"}, {"control", "shift", "tab"}, {"control", "shift", "t"}]
 CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
@@ -114,7 +139,10 @@ class SafetyGate:
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
-            if DENY_TEXT.search(normalize_for_deny(text)):
+            # The Windows check reads the raw text: normalize_for_deny drops
+            # backslashes, which are path separators on Windows.
+            if DENY_TEXT.search(normalize_for_deny(text)) or (
+                    sys.platform == "win32" and WINDOWS_DENY_TEXT.search(text)):
                 return Verdict("deny", "dangerous shell text")
             if "\n" in text or "\r" in text:
                 # Typing this presses Return mid-text in whatever app has focus.
@@ -122,6 +150,8 @@ class SafetyGate:
         if cmd.verb == "press":
             keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
                     for k in cmd.args["keys"]}
+            if sys.platform == "win32" and any(c <= keys for c in WINDOWS_CONFIRM_COMBOS):
+                return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
         return None
@@ -133,6 +163,8 @@ class SafetyGate:
             return False
         if cmd.verb == "press":
             keys = set(cmd.args["keys"])
+            if sys.platform == "win32":
+                return not (keys <= SAFE_KEYS or keys in WINDOWS_SAFE_COMBOS)
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
 

@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Foundation
 
 /// Converts any PCM buffer to 24 kHz mono 16-bit little-endian samples.
@@ -84,6 +85,44 @@ public enum AudioLevel {
         guard r > 0 else { return 0 }
         let db = 20 * log10(r)
         return min(1, max(0, (db + 50) / 50))
+    }
+}
+
+/// Request access without opening an audio stream.
+@MainActor
+public final class MicrophonePermission: ObservableObject {
+    @Published public private(set) var status: AVAuthorizationStatus
+    @Published public private(set) var requesting = false
+    private let readStatus: () -> AVAuthorizationStatus
+    private let request: () async -> Bool
+
+    public convenience init() {
+        self.init(readStatus: { MicStreamer.permission },
+                  request: { await AVCaptureDevice.requestAccess(for: .audio) })
+    }
+
+    init(readStatus: @escaping () -> AVAuthorizationStatus, request: @escaping () async -> Bool) {
+        self.readStatus = readStatus
+        self.request = request
+        status = readStatus()
+    }
+
+    public func refresh() {
+        let current = readStatus()
+        if current != status { status = current }
+    }
+
+    public func resolve(openSettings: () -> Void) async {
+        guard !requesting else { return }
+        refresh()
+        guard status == .notDetermined else {
+            openSettings()
+            return
+        }
+        requesting = true
+        defer { requesting = false }
+        _ = await request()
+        refresh()
     }
 }
 

@@ -64,7 +64,7 @@ class Bridge:
         """(reader, writer, token) for the brain's loopback control port, or
         None when no brain is running (missing, stale or malformed endpoint)."""
         try:
-            endpoint = json.loads(Path(path).read_text())
+            endpoint = json.loads(Path(path).read_text(encoding="utf-8"))
             port, token = int(endpoint["port"]), endpoint["token"]
             if not isinstance(token, str):
                 return None

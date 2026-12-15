@@ -206,7 +206,7 @@ class Bench:
 
     async def client_up(self, log_path: Path):
         before = set(self.hub.sessions)
-        fh = log_path.open("w")
+        fh = log_path.open("w", encoding="utf-8")
         proc = await asyncio.create_subprocess_exec(
             str(self.freefall), "connect", "--brain", f"ws://127.0.0.1:{self.port}", "--mode", "background",
             "--target-app", "FixtureApp", "--capture", "app", "--confirm", "yes", "--fps", "4",
@@ -226,7 +226,7 @@ class Bench:
             pass  # the client already exited
         await proc.wait()
         fh.close()
-        if "no capturable window" in log_path.read_text(errors="replace"):
+        if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
             raise RuntimeError("FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run")
         raise RuntimeError(f"freefall did not connect or send frames (see {log_path})")
 
@@ -319,7 +319,7 @@ class Bench:
                     gm = PRICES.get(g.spec.split(":", 1)[-1], PRICES["gemini-3.5-flash-lite"])
                     r.cost_usd += (g.input_tokens * gm["in_image"] + g.output_tokens * gm["out_text"]) / 1e6
                 r.notes += [f"usage {summ['usage']}", f"resolver {summ['resolver']}"] + [f"error {e}" for e in summ["errors"]]
-                (self.out_dir / f"trace-live-{i}.json").write_text(json.dumps(s.live.trace, indent=1, default=str))
+                (self.out_dir / f"trace-live-{i}.json").write_text(json.dumps(s.live.trace, indent=1, default=str), encoding="utf-8")
                 audio.cancel()
                 await asyncio.gather(audio, return_exceptions=True)
             else:
@@ -367,7 +367,7 @@ class Bench:
                 r.guard_passed, r.guard_blocked, r.guard_held = guard.passed, guard.blocked, guard.held
                 r.notes.append(f"guard passed={guard.passed} held={guard.held} blocked={guard.blocked} "
                                f"worst={guard.worst:.3%} sizes={sorted(guard.by_size)}")
-                (self.out_dir / f"guard-{mode}-{i}.json").write_text(json.dumps(guard.log))
+                (self.out_dir / f"guard-{mode}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
             await s.stop(False)
             if proc.returncode is not None:
                 r.notes.append(f"freefall exited early with code {proc.returncode}")
@@ -503,7 +503,7 @@ async def bench_live(args, cfg: Config) -> int:
     print()
     print(table(results))
     out = out_dir / "results.json"
-    out.write_text(json.dumps([asdict(r) for r in results], indent=1))
+    out.write_text(json.dumps([asdict(r) for r in results], indent=1), encoding="utf-8")
     print(f"\nraw results: {out}")
     if args.json:
         shutil.copy(out, args.json)

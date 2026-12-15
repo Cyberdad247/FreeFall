@@ -59,11 +59,12 @@ CONFIG_PATHS = [
 ]
 # A config file in the working directory can ride along with a cloned repo.
 # It may not reroute API traffic or screen frames, pick which env vars are
-# read as keys, or weaken the safety check. The user config and an explicit
-# --config path keep full trust; environment variables still apply.
+# read as keys, weaken the safety check, or choose a program to run (codex_bin).
+# The user config and an explicit --config path keep full trust; environment
+# variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
-    "pointer", "dexter_url", "dexter_allow_cleartext",
+    "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
 })
 
 
@@ -158,6 +159,13 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+
+    # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
+    # unless that provider is picked. "" = find a trusted `codex` in the usual
+    # install folders, then absolute PATH folders; else an absolute path. Never
+    # installed or downloaded by Freefall, and never set by ./freefall.toml.
+    codex_bin: str = ""
+    codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
 
     # storage
     runs_dir: str = "runs"

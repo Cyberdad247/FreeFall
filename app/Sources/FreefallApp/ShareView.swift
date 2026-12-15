@@ -15,7 +15,10 @@ struct ShareConsent: View {
                 .font(T.body).foregroundStyle(P.ink)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-                .padding(.bottom, 10)
+                .padding(.bottom, state.disclosureNewLine == nil ? 10 : 4)
+            if let new = state.disclosureNewLine {
+                Text(new).font(T.callout.weight(.semibold)).foregroundStyle(P.ink).padding(.bottom, 10)
+            }
             if state.captureMode == .app {
                 HStack(spacing: 8) {
                     Text("App to share").font(T.callout).foregroundStyle(P.ink2)

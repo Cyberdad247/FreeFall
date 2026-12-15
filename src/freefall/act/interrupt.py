@@ -1,11 +1,13 @@
-"""Listen-only CGEvent tap: real user input interrupts the agent, Esc x2 kills.
+"""Listen-only OS input monitor: real user input interrupts the agent, Esc x2 kills.
 
-The tap never modifies or blocks events (kCGEventTapOptionListenOnly). Our own
-injected events carry OUR_TAG and are ignored. Needs Input Monitoring
-permission; without it the tap cannot be created and we warn instead.
+macOS uses a CGEvent tap (kCGEventTapOptionListenOnly); Windows uses
+WH_KEYBOARD_LL / WH_MOUSE_LL hooks. Neither modifies or blocks events. Our own
+injected events carry OUR_TAG and are ignored. On macOS the tap needs Input
+Monitoring permission; without it the tap cannot be created and we warn instead.
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from typing import Callable
@@ -13,7 +15,7 @@ from typing import Callable
 from ..safety.killswitch import KillSwitch
 from .quartz import OUR_TAG
 
-ESC_KEYCODE = 53
+ESC_KEYCODE = 0x1B if sys.platform == "win32" else 53
 
 
 class UserInputMonitor:
@@ -53,6 +55,20 @@ class UserInputMonitor:
         return time.monotonic() - self.last_user_input
 
     def _run(self) -> None:
+        if sys.platform == "win32":
+            try:
+                from .interrupt_win import run_hook
+
+                run_hook(self)
+            except Exception as exc:
+                self.error = f"Windows input monitor failed: {exc}"
+                if self._ready.is_set():
+                    self.killswitch.trigger(self.error)
+                self._ready.set()
+            return
+        self._run_quartz()
+
+    def _run_quartz(self) -> None:
         try:
             import Quartz as Q
         except Exception as exc:
@@ -108,10 +124,16 @@ class UserInputMonitor:
     def start(self) -> "UserInputMonitor":
         self._thread = threading.Thread(target=self._run, name="freefall-input-tap", daemon=True)
         self._thread.start()
-        self._ready.wait(2.0)
+        if not self._ready.wait(2.0):
+            self.error = "input monitor startup timed out"
         return self
 
     def stop(self) -> None:
+        if sys.platform == "win32":
+            from .interrupt_win import stop_hook
+
+            stop_hook(self)
+            return
         if self._loop is not None:
             import Quartz as Q
 

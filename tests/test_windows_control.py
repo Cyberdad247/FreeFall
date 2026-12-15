@@ -32,7 +32,7 @@ def test_control_port_needs_the_run_token_and_removes_its_endpoint(tmp_path):
         path = tmp_path / "control-1.json"
         control = await server._start_windows_control(server.Hub(Config()), path)
         async with control:
-            endpoint = json.loads(path.read_text())
+            endpoint = json.loads(path.read_text(encoding="utf-8"))
             assert set(endpoint) == {"port", "token"} and len(endpoint["token"]) == 64
             port = endpoint["port"]
             assert await ask(port, {"op": "tasks"}) == {"error": "unauthorized"}
@@ -51,12 +51,12 @@ def test_bridge_reads_the_endpoint_or_falls_back(tmp_path):
         listener = await asyncio.start_server(handler, "127.0.0.1", 0)
         port = listener.sockets[0].getsockname()[1]
         good = tmp_path / "good.json"
-        good.write_text(json.dumps({"port": port, "token": "tok-123"}))
+        good.write_text(json.dumps({"port": port, "token": "tok-123"}), encoding="utf-8")
         reader, writer, token = await Bridge._open_windows(good)
         assert token == "tok-123"
         writer.close()
         for bad in ({"port": port}, {"port": "x", "token": "t"}, {"port": port, "token": 5}, []):
-            (tmp_path / "bad.json").write_text(json.dumps(bad))
+            (tmp_path / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
             assert await Bridge._open_windows(tmp_path / "bad.json") is None, bad
         assert await Bridge._open_windows(tmp_path / "missing.json") is None
         listener.close()

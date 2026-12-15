@@ -66,9 +66,21 @@ final class AppState: ObservableObject {
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
     @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
-    /// The user read and accepted what Freefall sends, and to whom. No frame
-    /// is sent before this (connect() waits for it).
-    @Published var disclosureAccepted: Bool { didSet { defaults.set(disclosureAccepted, forKey: "disclosureAccepted") } }
+    /// The companies the user accepted in the disclosure (what Freefall
+    /// sends, and to whom). Stored as a set, so turning Live on or switching
+    /// the model to a company not in it asks again before any frame or audio
+    /// goes there.
+    @Published var consent: Disclosure.Consent {
+        didSet { defaults.set(consent.stored, forKey: "disclosureRecipients") }
+    }
+    /// Live was asked for, but its company is not accepted yet: the
+    /// disclosure names it, and accepting turns Live on.
+    @Published var wantsLive = false
+    /// Who receives data right now (with the Live model while Live is on or asked for).
+    var shownRecipients: [String] { recipients(includeLive: live || wantsLive) }
+    /// Accepted, and the acceptance covers everyone who would receive data now.
+    /// No frame is sent before this (connect() waits for it).
+    var disclosureAccepted: Bool { consent.covers(shownRecipients) }
     /// Set when something wanted to connect before the disclosure was accepted.
     @Published var needsDisclosure = false
     /// Shows the disclosure window (set by the app delegate).
@@ -108,6 +120,8 @@ final class AppState: ObservableObject {
     @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
+    /// "Use my ChatGPT plan": is the user's Codex CLI there and signed in (category only).
+    @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// The first-run dry run: nil = not run, else what happened.
     @Published var demo: DemoState = .idle
 
@@ -139,7 +153,7 @@ final class AppState: ObservableObject {
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
-        disclosureAccepted = d.bool(forKey: "disclosureAccepted")
+        consent = Disclosure.Consent()
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         voiceOn = d.object(forKey: "voiceOn") as? Bool ?? true
@@ -148,21 +162,38 @@ final class AppState: ObservableObject {
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
+        // Before the set existed a plain flag was stored. An old `true`
+        // counts as accepted for the current recipients (Live off): turning
+        // Live on, or a new company, asks again.
+        consent = Disclosure.Consent.load(stored: d.stringArray(forKey: "disclosureRecipients"),
+                                          legacyAccepted: d.bool(forKey: "disclosureAccepted"),
+                                          legacyRecipients: { self.recipients(includeLive: false) })
+        if d.object(forKey: "disclosureAccepted") != nil {
+            d.set(consent.stored, forKey: "disclosureRecipients")
+            d.removeObject(forKey: "disclosureAccepted")
+        }
     }
 
     var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
 
     // MARK: - What leaves the Mac
 
-    /// Who receives data: the model's company, the Live model's (when Live is
-    /// on, or always for the first-run screen), and OpenAI when its key is
-    /// saved (speech-to-text and the safety check).
+    /// Who receives data: the model's company, the Live model's (only while
+    /// Live is on), and OpenAI when its key is saved (speech-to-text and the
+    /// safety check).
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"))
+                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL)
     }
 
-    var disclosureText: String { Disclosure.firstRun(recipients: recipients(includeLive: true)) }
+    /// Where the Local (Ollama) model runs, as the brain will read it.
+    var localBaseURL: String? {
+        let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/freefall/config.toml")
+        return Disclosure.ollamaBaseURL(env: ProcessInfo.processInfo.environment,
+                                        configText: try? String(contentsOf: config, encoding: .utf8))
+    }
+
+    var disclosureText: String { Disclosure.firstRun(recipients: shownRecipients) }
 
     /// The app Private mode shares, nil when none is picked.
     var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
@@ -194,9 +225,21 @@ final class AppState: ObservableObject {
 
     func acceptDisclosure() {
         let wanted = needsDisclosure  // something tried to connect before
-        disclosureAccepted = true
+        let liveWanted = wantsLive
+        consent.accept(shownRecipients)
         needsDisclosure = false
-        if wanted || !pendingText.isEmpty || demo == .running { connect() }
+        wantsLive = false
+        if liveWanted {
+            setLive(true)  // connects too when needed
+        } else if wanted || !pendingText.isEmpty || demo == .running {
+            connect()
+        }
+    }
+
+    /// Shown under the disclosure when it comes back: the companies added
+    /// since the user last agreed (nil on the first run).
+    var disclosureNewLine: String? {
+        consent.accepted == nil ? nil : Disclosure.newRecipientsLine(consent.unaccepted(shownRecipients))
     }
 
     var menuBarTitle: String {
@@ -355,7 +398,7 @@ final class AppState: ObservableObject {
     func ask(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        if let session, status == .connected {
+        if let session, status == .connected, disclosureAccepted {
             session.sendText(t)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
@@ -425,8 +468,15 @@ final class AppState: ObservableObject {
     /// the screen and acts through the same safety gate and modes.
     func setLive(_ on: Bool) {
         if on == live { return }
-        if !on { endLive(notify: true); return }
-        guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
+        if !on { wantsLive = false; endLive(notify: true); return }
+        // The Live model's company must be in what the user accepted; if it
+        // is new, ask first (accepting turns Live on). No audio or frame before.
+        guard consent.covers(recipients(includeLive: true)) else {
+            wantsLive = true
+            needsDisclosure = true
+            showDisclosure()
+            return
+        }
         if listening { stopListening() }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
@@ -571,7 +621,7 @@ enum HistoryStore {
 final class PermissionsModel: ObservableObject {
     @Published var screen = CGPreflightScreenCaptureAccess()
     @Published var accessibility = AXIsProcessTrusted()
-    @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+    // Microphone state lives in MicrophonePermission (FreefallClient/Audio.swift).
     private var timer: Timer?
 
     func poll() {
@@ -586,7 +636,6 @@ final class PermissionsModel: ObservableObject {
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
         accessibility = AXIsProcessTrusted()
-        microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
     static func open(_ pane: String) {
         // macOS lists an app under a privacy setting only after the app has asked for it.

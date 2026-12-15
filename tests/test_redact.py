@@ -106,3 +106,34 @@ def test_redact_shapes_and_custom_key_env(monkeypatch):
 
 def test_provider_error_scrubs_its_own_message(keys):
     assert OR_KEY not in str(ProviderError(f"boom {OR_KEY}"))
+
+
+@pytest.mark.parametrize("scheme", ["ApiKey", "Token", "OAuth", "Digest"])
+def test_authorization_other_schemes_scrub_the_token_not_the_scheme(scheme):
+    # Compat gateways echo headers back with schemes other than Bearer/Basic.
+    # The scrubber must not eat the scheme word and leave the token plain.
+    token = "abcdef" + "1234567890" + "secret"  # synthetic, built at runtime
+    out = redact(f"upstream said Authorization: {scheme} {token} (401)")
+    assert token not in out
+    assert f"{scheme} {MARK}" in out
+
+
+def test_jwt_is_scrubbed():
+    # Synthetic three-segment shape, assembled at runtime (like the keys above)
+    # so no literal token-shaped string sits in the source for secret scanners.
+    jwt = ".".join([
+        "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "eyJ" + "zdWIiOiJ0ZXN0LXN1YmplY3QifQ",
+        "dGVzdHNpZ25hdHVyZWR1bW15",
+    ])
+    out = redact(f"token rejected: {jwt} retry later")
+    assert jwt not in out
+    assert "token rejected:" in out and "retry later" in out
+
+
+def test_longest_extra_secret_wins_over_its_prefix():
+    long = "secret" + "1234567890"  # synthetic, built at runtime
+    out = redact(f"a {long} b", extra=[long[:9], long])
+    assert long not in out
+    assert "4567890" not in out
+    assert out == f"a {MARK} b"

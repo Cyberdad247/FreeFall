@@ -405,6 +405,39 @@ import Testing
         #expect(seen == [.interrupt, .killAll])
     }
 
+    @Test @MainActor func firstMicrophoneClickRequestsAccessAndUpdatesStatus() async {
+        for answer in [AVAuthorizationStatus.authorized, .denied] {
+            var current = AVAuthorizationStatus.notDetermined
+            var prompts = 0
+            let mic = MicrophonePermission(readStatus: { current }, request: {
+                prompts += 1
+                current = answer
+                return answer == .authorized
+            })
+            #expect(prompts == 0)
+            await mic.resolve { Issue.record("Settings opened before the first request") }
+            #expect(prompts == 1)
+            #expect(mic.status == answer)
+            #expect(!mic.requesting)
+        }
+    }
+
+    @Test @MainActor func existingMicrophoneDecisionOpensSettingsAndRefreshes() async {
+        for initial in [AVAuthorizationStatus.denied, .restricted, .authorized] {
+            var current = initial
+            var opened = false
+            let mic = MicrophonePermission(readStatus: { current }, request: {
+                Issue.record("macOS already has a microphone decision")
+                return false
+            })
+            await mic.resolve { opened = true }
+            #expect(opened)
+            current = .authorized
+            mic.refresh()
+            #expect(mic.status == .authorized)
+        }
+    }
+
     // MARK: Audio with generated buffers
 
     func sine(_ freq: Double, rate: Double, seconds: Double, amp: Float) -> AVAudioPCMBuffer {

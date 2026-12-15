@@ -1,5 +1,7 @@
-"""Display enumeration and cursor position via Quartz (macOS only)."""
+"""Display enumeration and cursor position: Quartz on macOS, Win32 on Windows."""
 from __future__ import annotations
+
+import sys
 
 from ..types import DisplayGeometry
 
@@ -10,7 +12,7 @@ def _quartz():
     return Quartz
 
 
-def list_displays() -> list[DisplayGeometry]:
+def _list_displays_quartz() -> list[DisplayGeometry]:
     Q = _quartz()
     err, ids, count = Q.CGGetActiveDisplayList(16, None, None)
     if err:
@@ -38,10 +40,26 @@ def list_displays() -> list[DisplayGeometry]:
     return out
 
 
-def cursor_position() -> tuple[float, float]:
+def _cursor_position_quartz() -> tuple[float, float]:
     Q = _quartz()
     p = Q.CGEventGetLocation(Q.CGEventCreate(None))
     return float(p.x), float(p.y)
+
+
+def list_displays() -> list[DisplayGeometry]:
+    if sys.platform == "win32":
+        from .displays_win import list_displays as _win_list
+
+        return _win_list()
+    return _list_displays_quartz()
+
+
+def cursor_position() -> tuple[float, float]:
+    if sys.platform == "win32":
+        from .displays_win import cursor_position as _win_cursor
+
+        return _win_cursor()
+    return _cursor_position_quartz()
 
 
 def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:

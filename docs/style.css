@@ -145,5 +145,6 @@ tbody th { font-weight: 600; }
 .cta p { color: var(--muted); }
 
 footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; padding: 24px 0 40px; }
+footer .wrap.guides { display: block; padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--line); line-height: 2; }
 footer .wrap { max-width: 1040px; display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; }
 footer a { color: inherit; }

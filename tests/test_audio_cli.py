@@ -140,7 +140,7 @@ def test_cli_parser_and_replay(tmp_path, capsys):
          "app_response_t": None, "feedback_t": None, "extra": {}},
         {"t": 0.7, "type": "run_done", "status": "done", "summary": "ok"},
     ]
-    run.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    run.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
     assert main(["replay", str(run)]) == 0
     out = capsys.readouterr().out
     assert "click 1 1" in out and "done: ok" in out and "400" in out

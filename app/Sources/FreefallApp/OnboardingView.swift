@@ -10,6 +10,7 @@ struct OnboardingView: View {
 
     @ObservedObject var state: AppState
     @StateObject var perms = PermissionsModel()
+    @StateObject var mic = MicrophonePermission()
     @State var page: Page = .microphone
     @State var replied = false
     @State var keyDraft = KeychainDraft()
@@ -43,6 +44,10 @@ struct OnboardingView: View {
         .animation(Theme.Motion.soft, value: page)
         .onAppear { perms.poll() }
         .onDisappear { perms.stopPolling() }
+        // Back from System Settings: pick up a microphone switch turned on there.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            mic.refresh()
+        }
         .task(id: grantedPage) {
             guard let page = grantedPage else { return }
             let shouldAdvance = await PermissionAdvance.afterDelay(from: page, delay: {
@@ -54,7 +59,7 @@ struct OnboardingView: View {
 
     var granted: Bool {
         switch page {
-        case .microphone: return perms.microphone
+        case .microphone: return mic.status == .authorized
         case .screen: return perms.screen
         case .accessibility: return perms.accessibility
         case .model, .share, .tryIt, .sayHi: return false
@@ -145,14 +150,32 @@ struct OnboardingView: View {
             }
         } else {
             HStack(spacing: 10) {
-                Button("Open System Settings") { PermissionsModel.open(c.pane) }.buttonStyle(PrimaryButton())
-                Button("Not now") { next() }.buttonStyle(SecondaryButton())
+                if granted {
+                    Button("Next") { next() }.buttonStyle(PrimaryButton())
+                } else {
+                    // Microphone: ask macOS first (an app appears under Privacy >
+                    // Microphone only after it asked); after a decision, open Settings.
+                    let ask = page == .microphone && mic.status == .notDetermined
+                    Button(ask ? "Allow Microphone" : "Open System Settings") {
+                        if page == .microphone {
+                            Task { await mic.resolve { PermissionsModel.open(c.pane) } }
+                        } else {
+                            PermissionsModel.open(c.pane)
+                        }
+                    }
+                    .buttonStyle(PrimaryButton()).disabled(mic.requesting)
+                    Button("Not now") { next() }.buttonStyle(SecondaryButton()).disabled(mic.requesting)
+                }
             }
             .padding(.bottom, 14)
             HStack(spacing: 6) {
                 if granted {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
                     Text("Done").font(T.callout).foregroundStyle(P.ink2)
+                } else if page == .microphone && mic.status == .denied {
+                    Text("Turn on Freefall in Privacy & Security > Microphone.").font(T.callout).foregroundStyle(P.ink2)
+                } else if page == .microphone && mic.status == .restricted {
+                    Text("Your Mac restricts microphone access.").font(T.callout).foregroundStyle(P.ink2)
                 } else {
                     ProgressView().controlSize(.mini)
                     Text(c.waiting).font(T.callout).foregroundStyle(P.ink2)
@@ -199,7 +222,8 @@ struct OnboardingView: View {
         if keyDraft.saveFailed {
             Text("Could not save to Keychain. Try again.").font(T.caption).foregroundStyle(P.cutaway)
         }
-        Text(chosen.keyHint).font(T.caption).foregroundStyle(P.ink3).padding(.bottom, 12)
+        Text(chosen.keyHint).font(T.caption).foregroundStyle(P.ink3).padding(.bottom, 10)
+        ChatGPTPlanRow(state: state).padding(.bottom, 12)
         HStack(spacing: 10) {
             Button("Continue") { next() }.buttonStyle(PrimaryButton())
             if !hasKey {

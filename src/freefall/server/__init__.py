@@ -141,7 +141,7 @@ async def _start_windows_control(hub, path):
     try:
         fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
         tmp = Path(name)
-        with os.fdopen(fd, "w") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"port": server.sockets[0].getsockname()[1], "token": token}))
         os.replace(tmp, path)
     except BaseException:

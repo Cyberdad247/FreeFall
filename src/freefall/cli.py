@@ -51,7 +51,8 @@ def _config_from_args(args) -> Config:
 def _key_vendor(spec: str) -> str | None:
     """The vendor whose key a spec needs (None = no key needed)."""
     vendor, rest = split_spec(spec)
-    if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible"}:
+    if vendor in {"local", "heuristic", "none", "fake", "ollama", "lmstudio", "vllm", "openai-compatible",
+                  "chatgpt", "codex"}:
         return None
     if vendor == "structured":
         return _key_vendor(rest)
@@ -70,7 +71,33 @@ def _vendor_has_key(cfg: Config, spec: str) -> bool:
 
 
 # ---------------------------------------------------------------------- doctor
-def _perm_checks() -> list[tuple[str, str, str]]:
+def _perm_checks_windows() -> list[tuple[str, str, str]]:
+    """Windows has no TCC-style permission prompts; report what applies."""
+    rows = []
+    try:
+        import ctypes
+
+        elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        elevated = False
+    rows.append(("Screen capture", "ok", "capture (no permission prompt on Windows)"))
+    rows.append(
+        (
+            "Input injection",
+            "ok" if elevated else "limited",
+            "--live" + ("" if elevated else " (elevated targets need running as administrator)"),
+        )
+    )
+    try:
+        import sounddevice  # noqa: F401
+
+        rows.append(("Microphone", "ok", "--voice (optional extra installed)"))
+    except Exception:
+        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
+    return rows
+
+
+def _perm_checks_macos() -> list[tuple[str, str, str]]:
     rows = []
     try:
         import Quartz as Q
@@ -92,6 +119,12 @@ def _perm_checks() -> list[tuple[str, str, str]]:
     except Exception as exc:
         rows.append(("Microphone", f"unknown ({type(exc).__name__})", "--voice"))
     return rows
+
+
+def _perm_checks() -> list[tuple[str, str, str]]:
+    if sys.platform == "win32":
+        return _perm_checks_windows()
+    return _perm_checks_macos()
 
 
 async def _ping(spec: str, cfg: Config) -> str:
@@ -272,9 +305,13 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
                      f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
-    if not usable:
+    if not usable and sys.platform == "win32":
+        fixes.append("No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
+                     "For an offline demo run freefall run --provider fake:demo --text hi")
+    elif not usable:
         fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
-                     "export OPENROUTER_API_KEY=... (one key, many models), or start Ollama (ollama serve). "
+                     "export OPENROUTER_API_KEY=... (one key, many models), start Ollama (ollama serve), or "
+                     "use your ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
                      "Using the app instead? Paste the key in Freefall.app > Settings > Models; the app hands it "
                      "only to the brain it starts, not to this terminal. To try it with no model at all: "
                      "freefall run --provider fake:demo --text hi")
@@ -283,7 +320,7 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
         alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
         hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
         fixes.append(f"The configured model {cfg.provider} needs {env}, which is not set. "
-                     f"Export {env}=...{hint}.")
+                     f"Set {env} in your environment{hint}.")
     return fixes
 
 
@@ -321,6 +358,27 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     return line + ". Frames flow only from a client with a target app.", None
 
 
+def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+    """(status line, fix or None) for "Use my ChatGPT plan". Runs only
+    `codex login status` and reports its category: never a token, never the
+    CLI's own output, and Codex's credential files are never opened."""
+    from .providers import chatgpt
+
+    codex = (find or chatgpt.find_codex)(cfg)
+    selected = split_spec(cfg.provider)[0] in ("chatgpt", "codex")
+    if not codex:
+        return ("Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
+                chatgpt.INSTALL_HINT if selected else None)
+    state = (status or chatgpt.login_status)(codex)
+    words = {"chatgpt": "signed in with ChatGPT", "api-key": "signed in with an API key (not a ChatGPT plan)",
+             "signed-out": "not signed in", "unknown": "sign-in state unknown"}[state]
+    line = f"Codex CLI at {codex}, {words}" + ("; selected" if selected else "; use it with --provider chatgpt:")
+    fix = None
+    if selected and state in ("signed-out", "unknown"):
+        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
+    return line, fix
+
+
 def _port_open(host: str, port: int) -> bool:
     import socket
 
@@ -340,9 +398,10 @@ def cmd_doctor(args) -> int:
         from .capture.displays import cursor_position, list_displays
 
         print("\nDisplays:")
+        unit = "px" if sys.platform == "win32" else "pt"
         for d in list_displays():
             main = " main" if d.is_main else ""
-            print(f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} pt @{d.scale:g}x")
+            print(f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x")
         cx, cy = cursor_position()
         print(f"  cursor at ({cx:.0f},{cy:.0f})")
     except Exception as exc:
@@ -357,11 +416,12 @@ def cmd_doctor(args) -> int:
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
-    for line in selected_key_report(cfg, *app_selection()):
+    selection = (None, None) if sys.platform == "win32" else app_selection()
+    for line in selected_key_report(cfg, *selection):
         print(line)
     brain_up = _port_open("127.0.0.1", 8765)
-    print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
-          "not running (Freefall.app starts one by itself; by hand: freefall serve)"))
+    how = "start with freefall serve" if sys.platform == "win32" else "Freefall.app starts one by itself; by hand: freefall serve"
+    print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"))
     if args.ping:
         print("\nPing (tiny text request, a fraction of a cent each):")
         specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
@@ -369,11 +429,17 @@ def cmd_doctor(args) -> int:
             print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
     point_line, point_fix = pointer_check(cfg)
     print(f"Pointer lane: {point_line}")
+    plan_line, plan_fix = chatgpt_plan_check(cfg)
+    print(f"ChatGPT plan: {plan_line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = {v for v, s in local if s.startswith("reachable")}
+    if "signed in with ChatGPT" in plan_line:
+        up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
     fixes = doctor_fixes(perms, keys, up, cfg, _host_app())
     if point_fix:
         fixes.append(point_fix)
+    if plan_fix:
+        fixes.append(plan_fix)
     for note in doctor_notes(cfg):
         print(f"\nNote: {note}")
     if not fixes:
@@ -387,8 +453,8 @@ def cmd_doctor(args) -> int:
 
 # ------------------------------------------------------------------------- run
 async def _run_async(args, cfg: Config) -> int:
+    from .act.backend import make_input_backend
     from .act.executor import Executor
-    from .act.quartz import DryRunBackend, QuartzBackend
     from .brain import Brain, BrainConfig, Printer, timing_table
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
@@ -431,12 +497,13 @@ async def _run_async(args, cfg: Config) -> int:
         backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
     )
-    out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} pt "
+    unit = "px" if sys.platform == "win32" else "pt"
+    out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
     capturer.start()
 
     killswitch = KillSwitch()
-    exec_backend = QuartzBackend() if live else DryRunBackend()
+    exec_backend = make_input_backend(live)
     executor = Executor(exec_backend, clock, killswitch, live=live)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live,
@@ -447,7 +514,7 @@ async def _run_async(args, cfg: Config) -> int:
     brain = Brain(
         provider=provider, decider=decider, ring=ring, executor=executor, gate=gate, clock=clock,
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
-        ax_chain=element_chain,
+        ax_chain=None if sys.platform == "win32" else element_chain,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,
@@ -458,16 +525,21 @@ async def _run_async(args, cfg: Config) -> int:
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
+        loop = asyncio.get_running_loop()
         monitor = UserInputMonitor(
             killswitch,
-            on_user_input=(lambda kind: brain.interrupt(f"user {kind}")) if live else None,
-            on_kill=lambda: out("KILL SWITCH: Esc x2, stopping"),
+            on_user_input=(lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}")) if live else None,
+            on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
         brain.user_idle = monitor.idle_for
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:
-                out("refusing --live without the input tap (needs Input Monitoring). Use --no-tap to override.")
+                out("refusing --live without the input monitor")
+                monitor.stop()
+                tasks.close()
+                tele.close()
+                await aclose_all()
                 capturer.stop()
                 return 2
         else:
@@ -578,9 +650,12 @@ def cmd_run(args) -> int:
             print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
                   "so it runs in dry-run only. Pick a real model for --live.")
             return 2
+        if sys.platform == "win32" and args.no_tap:
+            print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
+            return 2
         cfg.dry_run = False
         if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this Mac. Esc twice stops it.")
+            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
             try:
                 answer = input("Type 'live' to continue: ")
             except EOFError:
@@ -655,6 +730,9 @@ def cmd_replay(args) -> int:
 
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
+    if args.target == "live" and sys.platform == "win32":
+        print("bench live requires the macOS app", file=sys.stderr)
+        return 2
     if args.target == "live":
         from .bench_live import bench_live
 
@@ -668,8 +746,12 @@ def cmd_bench(args) -> int:
     from .capture.gate import encode_jpeg
 
     cfg = _config_from_args(args)
-    display = pick_display(cfg.display)
-    backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+    try:
+        display = pick_display(cfg.display)
+        backend = make_backend(args.capture_backend, cfg.exclude_bundle_ids)
+    except Exception as exc:
+        print(f"capture unavailable: {exc}", file=sys.stderr)
+        return 2
     grabs, encs, sizes = [], [], []
     for _ in range(args.n):
         t0 = time.perf_counter()
@@ -691,7 +773,7 @@ def cmd_bench(args) -> int:
 
 # ------------------------------------------------------------------------ main
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="freefall", description="Voice-and-screen computer-use agent for macOS")
+    p = argparse.ArgumentParser(prog="freefall", description="Voice-and-screen computer-use agent for macOS and Windows")
     p.add_argument("--version", action="version", version=f"freefall {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -700,7 +782,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--key-env", action="append", metavar="VENDOR=ENV",
                         help="read VENDOR's key from env var ENV (e.g. anthropic=MY_CLAUDE_KEY)")
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
-        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture")
+        sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)")
         sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
 
     r = sub.add_parser("run", help="run the agent loop")
@@ -713,12 +795,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe")
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
-    mode.add_argument("--live", action="store_true", help="inject real input with CGEvent")
+    mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
     r.add_argument("--max-turns", type=int)
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
-    r.add_argument("--no-tap", action="store_true", help="do not install the listen-only input tap")
+    r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument("--no-confirm", action="store_true",
                    help="never ask before sending, deleting, paying or entering credentials")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")

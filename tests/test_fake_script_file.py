@@ -25,6 +25,6 @@ def test_non_utf8_script_file_names_the_variable(tmp_path, monkeypatch):
 
 def test_script_file_still_replays(tmp_path, monkeypatch):
     path = tmp_path / "script.txt"
-    path.write_text('say "one"\n---\nsay "two"\n')
+    path.write_text('say "one"\n---\nsay "two"\n', encoding="utf-8")
     monkeypatch.setenv("FREEFALL_FAKE_SCRIPT_FILE", str(path))
     assert create("bench", None).scripts == ['say "one"\n', 'say "two"\n']

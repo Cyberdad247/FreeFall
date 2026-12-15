@@ -22,6 +22,7 @@ struct SettingsView: View {
 
     @ObservedObject var state: AppState
     @State var pane: Pane? = .general
+    @StateObject var mic = MicrophonePermission()
 
     var body: some View {
         NavigationSplitView {
@@ -144,6 +145,7 @@ struct SettingsView: View {
                         .onSubmit { state.brainSettingsChanged() }
                 }
             }
+            ChatGPTPlanRow(state: state)
         }
     }
 
@@ -222,9 +224,21 @@ struct SettingsView: View {
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
             }
             Section(header: FormHeader("Permissions")) {
-                permissionRow("Screen Recording", CGPreflightScreenCaptureAccess(), "Privacy_ScreenCapture")
-                permissionRow("Accessibility", AXIsProcessTrusted(), "Privacy_Accessibility")
-                permissionRow("Microphone", MicStreamer.permission == .authorized, "Privacy_Microphone")
+                permissionRow("Screen Recording", CGPreflightScreenCaptureAccess()) {
+                    PermissionsModel.open("Privacy_ScreenCapture")
+                }
+                permissionRow("Accessibility", AXIsProcessTrusted()) {
+                    PermissionsModel.open("Privacy_Accessibility")
+                }
+                permissionRow("Microphone", mic.status == .authorized,
+                              button: mic.status == .notDetermined ? "Allow" : "Open") {
+                    Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
+                }
+                .disabled(mic.requesting)
+                .onAppear { mic.refresh() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    mic.refresh()
+                }
             }
         }
     }
@@ -236,11 +250,11 @@ struct SettingsView: View {
         return apps
     }
 
-    func permissionRow(_ name: String, _ ok: Bool, _ pane: String) -> some View {
+    func permissionRow(_ name: String, _ ok: Bool, button: String = "Open", action: @escaping () -> Void) -> some View {
         LabeledContent(name) {
             HStack {
                 Image(systemName: ok ? "checkmark.circle.fill" : "circle").foregroundStyle(ok ? P.landed : P.ink3)
-                Button("Open") { PermissionsModel.open(pane) }
+                Button(button, action: action)
             }
         }
     }
