@@ -9,7 +9,7 @@ import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from freefall.providers._http import post_json
+from freefall.providers._http import _origin, aclose_all, client, post_json, sse_json
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -26,6 +26,56 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+def test_only_loopback_clients_ignore_environment():
+    async def check():
+        try:
+            for host in ("localhost", "127.0.0.2", "[::1]"):
+                origin = _origin(f"http://{host}:8080/v1/chat?model=test")
+                assert origin == f"http://{host}:8080"
+                assert not client(origin).trust_env
+            assert client("https://localhost.example.com/v1").trust_env
+        finally:
+            await aclose_all()
+
+    asyncio.run(check())
+
+
+def test_loopback_skips_proxy_but_remote_still_uses_it(monkeypatch):
+    class Handler(_Handler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            # A proxy sees an absolute URL; the origin sees just the path.
+            body = b'{"proxy":true}' if self.path.startswith("http://") else b'{"proxy":false}'
+            if self.path.endswith("/stream"):
+                body = b"data: " + body + b"\n\n"
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        local = f"http://127.0.0.1:{server.server_port}"
+        for key in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("http_proxy", local)
+
+        async def check():
+            try:
+                assert await post_json(local + "/chat", headers={}, payload={}) == {"proxy": False}
+                remote = "http://model.invalid/chat"
+                assert await post_json(remote, headers={}, payload={}) == {"proxy": True}
+                events = sse_json(local + "/stream", headers={}, payload={}, base_url=local)
+                assert [event async for event in events] == [{"proxy": False}]
+            finally:
+                await aclose_all()
+
+        try:
+            asyncio.run(check())
+        finally:
+            server.shutdown()
 
 
 def test_pooled_client_is_not_reused_across_event_loops():
