@@ -64,6 +64,7 @@ CONFIG_PATHS = [
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
+    "confirmations",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
 })
 
