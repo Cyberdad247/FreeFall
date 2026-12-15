@@ -12,13 +12,13 @@ Clocks (all on the brain's session clock):
   first action         first acknowledged mutating command (click/type/press)
   verified             opened-label reads "Opened Jev result 2"
 """
+
 from __future__ import annotations
 
 import array
 import asyncio
 import json
 import math
-import os
 import shutil
 import statistics
 import struct
@@ -143,8 +143,14 @@ class Bench:
 
     async def read_label(self, ident: str) -> str:
         p = await asyncio.create_subprocess_exec(
-            str(self.freefall), "read", "--app", "FixtureApp", "--id", ident,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            str(self.freefall),
+            "read",
+            "--app",
+            "FixtureApp",
+            "--id",
+            ident,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         out, _ = await p.communicate()
         return out.decode().strip()
@@ -159,7 +165,9 @@ class Bench:
             if in_app_frame:
                 args.append("--in-app-frame")
             p = await asyncio.create_subprocess_exec(
-                *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
             )
             out, _ = await p.communicate()
             xy = out.decode(errors="replace").split()
@@ -171,9 +179,17 @@ class Bench:
         # Local act uses display pixels. The brain receives a crop of FixtureApp.
         display_field = await locate("search-field")
         p = await asyncio.create_subprocess_exec(
-            str(self.freefall), "act", "--mode", "background", "--app", "FixtureApp",
-            f"click {display_field}", 'type "Jev"', "press enter",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            str(self.freefall),
+            "act",
+            "--mode",
+            "background",
+            "--app",
+            "FixtureApp",
+            f"click {display_field}",
+            'type "Jev"',
+            "press enter",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
         if await p.wait() != 0:
             raise RuntimeError("calibration failed: the native client could not prepare FixtureApp")
@@ -208,9 +224,22 @@ class Bench:
         before = set(self.hub.sessions)
         fh = log_path.open("w", encoding="utf-8")
         proc = await asyncio.create_subprocess_exec(
-            str(self.freefall), "connect", "--brain", f"ws://127.0.0.1:{self.port}", "--mode", "background",
-            "--target-app", "FixtureApp", "--capture", "app", "--confirm", "yes", "--fps", "4",
-            stdout=fh, stderr=subprocess.STDOUT,
+            str(self.freefall),
+            "connect",
+            "--brain",
+            f"ws://127.0.0.1:{self.port}",
+            "--mode",
+            "background",
+            "--target-app",
+            "FixtureApp",
+            "--capture",
+            "app",
+            "--confirm",
+            "yes",
+            "--fps",
+            "4",
+            stdout=fh,
+            stderr=subprocess.STDOUT,
         )
         for _ in range(100):
             await asyncio.sleep(0.1)
@@ -227,7 +256,9 @@ class Bench:
         await proc.wait()
         fh.close()
         if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
-            raise RuntimeError("FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run")
+            raise RuntimeError(
+                "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"
+            )
         raise RuntimeError(f"freefall did not connect or send frames (see {log_path})")
 
     async def stream_audio(self, s, pcm: bytes, rate: int, *, tail_s: float, stop: asyncio.Event) -> None:
@@ -247,8 +278,18 @@ class Bench:
             if delay > 0:
                 await asyncio.sleep(delay)
 
-    async def run_one(self, mode: str, i: int, pcm: bytes, rate: int, span: tuple[float, float], *,
-                      live_provider: str, planner: str, timeout_s: float) -> RunResult:
+    async def run_one(
+        self,
+        mode: str,
+        i: int,
+        pcm: bytes,
+        rate: int,
+        span: tuple[float, float],
+        *,
+        live_provider: str,
+        planner: str,
+        timeout_s: float,
+    ) -> RunResult:
         import freefall.server.session as session_mod
 
         from .telemetry import Telemetry, read_run
@@ -319,8 +360,12 @@ class Bench:
 
                     gm = PRICES.get(g.spec.split(":", 1)[-1], PRICES["gemini-3.5-flash-lite"])
                     r.cost_usd += (g.input_tokens * gm["in_image"] + g.output_tokens * gm["out_text"]) / 1e6
-                r.notes += [f"usage {summ['usage']}", f"resolver {summ['resolver']}"] + [f"error {e}" for e in summ["errors"]]
-                (self.out_dir / f"trace-live-{i}.json").write_text(json.dumps(agent.trace, indent=1, default=str), encoding="utf-8")
+                r.notes += [f"usage {summ['usage']}", f"resolver {summ['resolver']}"] + [
+                    f"error {e}" for e in summ["errors"]
+                ]
+                (self.out_dir / f"trace-live-{i}.json").write_text(
+                    json.dumps(agent.trace, indent=1, default=str), encoding="utf-8"
+                )
                 audio.cancel()
                 await asyncio.gather(audio, return_exceptions=True)
             else:
@@ -337,7 +382,9 @@ class Bench:
                 r.model_calls = len(turns)
                 r.frames_to_model = len(turns) * self.cfg.frames_per_turn
                 stt_model = self.cfg.stt.split(":", 1)[-1]
-                r.cost_usd = (tin * pm["in_image"] + tout * pm["out_text"]) / 1e6 + len(pcm) / 2 / rate / 60 * (0.0 if self.cfg.stt.startswith("fake") else STT_PER_MIN.get(stt_model, 0.003))
+                r.cost_usd = (tin * pm["in_image"] + tout * pm["out_text"]) / 1e6 + len(pcm) / 2 / rate / 60 * (
+                    0.0 if self.cfg.stt.startswith("fake") else STT_PER_MIN.get(stt_model, 0.003)
+                )
                 r.notes.append(f"planner tokens in={tin} out={tout} turns={len(turns)}")
                 if s.last_error:
                     r.notes.append(f"error {s.last_error}")
@@ -366,8 +413,10 @@ class Bench:
                 await s.live_stop()
             if guard is not None:
                 r.guard_passed, r.guard_blocked, r.guard_held = guard.passed, guard.blocked, guard.held
-                r.notes.append(f"guard passed={guard.passed} held={guard.held} blocked={guard.blocked} "
-                               f"worst={guard.worst:.3%} sizes={sorted(guard.by_size)}")
+                r.notes.append(
+                    f"guard passed={guard.passed} held={guard.held} blocked={guard.blocked} "
+                    f"worst={guard.worst:.3%} sizes={sorted(guard.by_size)}"
+                )
                 (self.out_dir / f"guard-{mode}-{i}.json").write_text(json.dumps(guard.log), encoding="utf-8")
             await s.stop(False)
             if proc.returncode is not None:
@@ -481,15 +530,25 @@ async def bench_live(args, cfg: Config) -> int:
                 break
             for mode in modes:
                 try:
-                    r = await bench.run_one(mode, i, pcm, rate, span, live_provider=args.live_provider,
-                                            planner=args.planner, timeout_s=args.timeout)
+                    r = await bench.run_one(
+                        mode,
+                        i,
+                        pcm,
+                        rate,
+                        span,
+                        live_provider=args.live_provider,
+                        planner=args.planner,
+                        timeout_s=args.timeout,
+                    )
                 except Exception as exc:
                     r = RunResult(mode, i, notes=[f"{type(exc).__name__}: {exc}"[:300]])
                 results.append(r)
-                print(f"{mode:<8} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
-                      f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
-                      f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
-                      f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}")
+                print(
+                    f"{mode:<8} run {i:>2}: {'OK ' if r.ok else 'FAIL'} end->act {_fmt(r.end_to_first_ms)} ms, "
+                    f"act->verified {_fmt(r.action_to_verified_ms)} ms, end->verified {_fmt(r.end_to_verified_ms)} ms, "
+                    f"frames/min {r.frames_per_min}, ${r.cost_usd:.4f}, guard held {r.guard_held} "
+                    f"blocked {r.guard_blocked} | {'; '.join(r.actions)[:120]}"
+                )
                 for n in r.notes:
                     if "error" in n.lower() or not r.ok:
                         print(f"           {n[:200]}")

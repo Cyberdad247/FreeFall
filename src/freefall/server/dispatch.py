@@ -1,9 +1,11 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import base64
 import uuid
 from io import BytesIO
 
 from PIL import Image
+from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
@@ -24,6 +26,25 @@ def target(cmd, frame):
         y=a.get("y", a.get("y1")),
         display=frame.meta.get("display", 0),
     )
+
+
+CLIPBOARD_NOTICE = "I copied a picture to your clipboard. It replaced what you had copied before."
+
+
+def crop_png(frame, a):
+    """`copy X Y W H`: that region of `frame` as a base64 PNG with its size,
+    clipped to the frame, or None when nothing of it is inside."""
+    try:
+        img = Image.open(BytesIO(frame.jpeg))
+        box = (max(0, a["x"]), max(0, a["y"]), min(img.width, a["x"] + a["w"]), min(img.height, a["y"] + a["h"]))
+        if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+            return None
+        crop = img.crop(box).convert("RGB")
+        buf = BytesIO()
+        crop.save(buf, "PNG")
+    except Exception:
+        return None
+    return dict(png=base64.b64encode(buf.getvalue()).decode("ascii"), width=crop.width, height=crop.height)
 
 
 def stale(cmd, frame, latest, now):
@@ -68,6 +89,7 @@ class WireGate(SafetyGate):
             # first unless the user turned confirmations off in the app.
             mode=cfg.risk_check if not live else "mutating",
             confirmations=getattr(session, "confirmations", True),
+            platform=getattr(session, "platform", None),
         )
 
         self.held = session.held
@@ -104,8 +126,10 @@ class WireGate(SafetyGate):
 class DryRunOnly(ValueError):
     """A scripted (fake:) planner asked to act outside dry-run."""
 
-    MESSAGE = ("The Demo model is scripted and runs in dry-run only. "
-               "Switch to Dry-run, or pick a real model for Background or Drive.")
+    MESSAGE = (
+        "The Demo model is scripted and runs in dry-run only. "
+        "Switch to Dry-run, or pick a real model for Background or Drive."
+    )
 
     def __init__(self, message: str = MESSAGE):
         super().__init__(message)
@@ -125,6 +149,7 @@ class WireSink(Executor):
         self.s = session
         # Set when a scripted planner drives this sink: its lines never leave dry-run.
         self.scripted = scripted
+        self.clipboard_said = False
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -146,9 +171,7 @@ class WireSink(Executor):
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
-            await s.emit(
-                "ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200
-            )
+            await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,
@@ -158,6 +181,13 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
+        if cmd.verb == "copy":
+            # The picture is cut from the frame the model looked at, so it is
+            # exactly what it asked for and nothing the client did not send.
+            image = crop_png(frame, cmd.args)
+            if image is None:
+                return ExecResult(cmd, error="bad_command: nothing to copy in that region")
+            item["image"] = image
         if cmd.verb in ELEMENT_REF_VERBS:
             if cmd.args.get("table") is None:
                 return ExecResult(cmd, error="no element table")
@@ -166,17 +196,45 @@ class WireSink(Executor):
         await s.label("Working")
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
-            return ExecResult(
-                cmd, error=(reply or {}).get("error") or "no acknowledgement"
-            )
+            return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+        if cmd.verb == "copy" and s.mode != "dry-run" and not self.clipboard_said:
+            # The picture replaced whatever the user had copied: say so, once per task.
+            self.clipboard_said = True
+            await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         return ExecResult(cmd, posted_t=s.clock.now())
 
 
+# Client refusals the planner can work around. Nothing was posted for any of
+# them, so another turn is safe. A safety denial, a failed post or anything
+# unknown still stops the task, and so does every refusal in Drive mode, where
+# the real pointer and keyboard are in play.
+RECOVERY_HINTS = {
+    "no_target_app": 'no app is receiving input yet. Write open "App name" for the app you need, or click '
+    "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
+    "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
+    "in an app that is already open.",
+    "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
+    "task inside the shared app, or tell the user with say what you need them to share.",
+    "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
+    "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+}
+MAX_RECOVERIES = 2  # refusals in a row before the task stops
+
+
+def recoverable(error, mode):
+    """The planner hint for a client refusal it may recover from, else None."""
+    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+        return None
+    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+
+
 class SessionBrain(Brain):
+    _recoveries = 0
+
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
         another app is in front, or before the first report."""
@@ -194,6 +252,8 @@ class SessionBrain(Brain):
             if assessment:
                 assessment.cancel()
             return
+        if self.refuses_draw(cmd, timing, assessment):
+            return  # over a limit or not drawable on this client: no command id, the run goes on
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
         s.serial += 1
@@ -203,14 +263,26 @@ class SessionBrain(Brain):
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
         error = timing.extra.get("error")
+        if error and cmd.verb in draw.ALL_DRAW_VERBS:
+            # A drawing the client could not show (over a password field, too
+            # many on screen, drawing paused): the model gets the feedback
+            # line, nothing was acted on, the run goes on.
+            return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
             self.interrupt("command rejected")
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+                # The client refused the line and posted nothing: tell the
+                # planner why and let it try another way on the next turn.
+                self._recoveries += 1
+                self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
                 self.killswitch.trigger("command failed or denied")
+        elif cmd.verb in MUTATING:
+            self._recoveries = 0
 
     async def report(self, timing):
         c = timing.clocks()
@@ -251,21 +323,14 @@ class SessionBrain(Brain):
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
         table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
-        commands = [
-            parse_line(line, width=frame.width, height=frame.height, elements=table)
-            for line in lines
-        ]
-        if any(
-            not isinstance(c, Command) or "\n" in line or "\r" in line
-            for c, line in zip(commands, lines)
-        ):
+        commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
+        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
         for i, cmd in enumerate(commands, 1):
             t = self.clock.now()
-            await self._dispatch(
-                cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame
-            )
-            if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
+            await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+            last = self.timings[-1].extra
+            if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
                 break
         return self.confirmed

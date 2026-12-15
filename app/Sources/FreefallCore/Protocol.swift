@@ -18,6 +18,12 @@ public enum EventType {
     public static let liveStop = "live.stop"
     public static let axResult = "ax.result"
     public static let axElements = "ax.elements"
+    /// The user's local memory as short planner context ("" = none).
+    public static let memorySet = "memory.set"
+    /// Type an answer into the focused field (safety gate and mode apply).
+    public static let answerInsert = "answer.insert"
+    /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
+    public static let drawEvent = "draw.event"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -108,7 +114,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var capture: String?
     /// false: the user turned confirmations off; the brain never asks.
     public var confirmations: Bool?
-    /// Optional features this client implements: "ax.query", "live", "voice.out".
+    /// Optional features this client implements: "ax.query", "live", "voice.out",
+    /// "draw" (shapes, ink and the answer card), "draw.visible" (drawings are in the frames).
     public var capabilities: [String]?
 
     public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
@@ -279,6 +286,32 @@ public struct InputNack: Codable, Equatable, Sendable {
     }
 }
 
+/// A typed request. `replay: true` (History's "Replay in Dry-run") starts it
+/// as a model task (origin "model"): a replayed title may be model text, so
+/// it never becomes a remembered task or preference. Absent = typed by the user.
+public struct InputTextAppend: Codable, Equatable, Sendable {
+    public var text: String
+    public var replay: Bool?
+    public init(text: String, replay: Bool? = nil) {
+        self.text = text
+        self.replay = replay
+    }
+}
+
+/// The user (or the client) changed the model's drawings: cleared, dismissed,
+/// moved with a window, paused or resumed. One feedback line for the planner.
+public struct DrawEvent: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable { case cleared, dismissed, moved, paused, resumed }
+    public var kind: String
+    public var ids: [String]?
+    public var by: String?
+    public init(kind: Kind, ids: [String] = [], byUser: Bool = true) {
+        self.kind = kind.rawValue
+        self.ids = ids.isEmpty ? nil : Array(ids.prefix(32))
+        self.by = byUser ? "user" : "client"
+    }
+}
+
 public struct ConfirmReply: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var approved: Bool
@@ -340,6 +373,8 @@ public struct SessionCreated: Codable, Equatable, Sendable {
     public var brain: String?
     public var provider: String?
     public var decider: String?
+    /// The brain's speech-to-text runs on this Mac (whisper-local). Absent from older brains.
+    public var voice_local: Bool?
 }
 
 public enum AgentLabel: String, Codable, CaseIterable, Sendable {
@@ -376,10 +411,22 @@ public struct WireCommand: Codable, Equatable, Sendable {
             self.n = n
         }
     }
+    /// `copy X Y W H`: the picture the brain cut from the frame, as a base64 PNG.
+    public struct Picture: Codable, Equatable, Sendable {
+        public var png: String
+        public var width: Int?
+        public var height: Int?
+        public init(png: String, width: Int? = nil, height: Int? = nil) {
+            self.png = png
+            self.width = width
+            self.height = height
+        }
+    }
     public var cmd_id: String
     public var line: String
     public var target: Target?
     public var mode: String?
+    public var image: Picture?
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
     public var element: ElementRef?
@@ -443,12 +490,18 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
     public var state: String
     public var title: String
     public var notes: [String]?
-    public init(taskID: String, state: String, title: String, notes: [String]? = nil) {
+    /// "user" when the user started it (typed, spoken, re-activated); "model"
+    /// for a task the model added. Memory keeps only "user" tasks.
+    public var origin: String?
+    public init(taskID: String, state: String, title: String, notes: [String]? = nil, origin: String? = nil) {
         self.task_id = taskID
         self.state = state
         self.title = title
         self.notes = notes
+        self.origin = origin
     }
+
+    public var startedByUser: Bool { origin == "user" }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -467,6 +520,7 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
         } else {
             notes = nil
         }
+        origin = try? c.decode(String.self, forKey: .origin)
     }
 }
 
@@ -494,11 +548,6 @@ public enum Freefall {
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
     public static let capabilities = ["ax.query", "ax.elements", "live", "voice.out"]
-    /// The push-to-talk shortcut (hold to talk, let go to send), as shown in
-    /// the menu-bar popover, onboarding and Settings. Registered in
-    /// FreefallApp/main.swift as Control + Space.
-    public static let talkShortcut = "⌃Space"
-    public static let talkShortcutWords = "hold Control and Space"
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

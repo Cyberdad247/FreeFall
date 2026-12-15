@@ -49,13 +49,17 @@ def cfg_with(monkeypatch, **env):
 
 
 def test_anthropic_stream(mock, monkeypatch):
-    seen = mock(lambda r: sse([
-        {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
-        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 1 "}},
-        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "2\n"}},
-        {"type": "message_delta", "usage": {"output_tokens": 4}},
-        {"type": "message_stop"},
-    ]))
+    seen = mock(
+        lambda r: sse(
+            [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "click 1 "}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "2\n"}},
+                {"type": "message_delta", "usage": {"output_tokens": 4}},
+                {"type": "message_stop"},
+            ]
+        )
+    )
     p = get_provider("anthropic:claude-haiku-5-5", cfg_with(monkeypatch, ANTHROPIC_API_KEY="k"))
     assert "".join(collect(p)) == "click 1 2\n"
     body = json.loads(seen[0].content)
@@ -66,10 +70,18 @@ def test_anthropic_stream(mock, monkeypatch):
 
 
 def test_gemini_stream(mock, monkeypatch):
-    seen = mock(lambda r: sse([
-        {"candidates": [{"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "press return\n"}]}}]},
-        {"usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3}},
-    ]))
+    seen = mock(
+        lambda r: sse(
+            [
+                {
+                    "candidates": [
+                        {"content": {"parts": [{"text": "thinking", "thought": True}, {"text": "press return\n"}]}}
+                    ]
+                },
+                {"usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3}},
+            ]
+        )
+    )
     p = get_provider("gemini:gemini-3.1-flash-lite", cfg_with(monkeypatch, GEMINI_API_KEY="g"))
     assert collect(p) == ["press return\n"]
     req = seen[0]
@@ -81,10 +93,14 @@ def test_gemini_stream(mock, monkeypatch):
 
 
 def test_openrouter_and_compatible(mock, monkeypatch):
-    seen = mock(lambda r: sse([
-        {"choices": [{"delta": {"content": "wait 5"}}]},
-        {"choices": [{"delta": {"content": "\n"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
-    ]))
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"content": "wait 5"}}]},
+                {"choices": [{"delta": {"content": "\n"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
+            ]
+        )
+    )
     cfg = cfg_with(monkeypatch, OPENROUTER_API_KEY="o")
     p = get_provider("openrouter:any/model-id:free", cfg)
     assert p.model == "any/model-id:free"
@@ -99,8 +115,40 @@ def test_openrouter_and_compatible(mock, monkeypatch):
     assert "authorization" not in seen[1].headers
 
 
+def test_deepseek_stream(mock, monkeypatch):
+    seen = mock(
+        lambda r: sse(
+            [
+                {"choices": [{"delta": {"role": "assistant", "content": None, "reasoning_content": "hidden"}}]},
+                {"choices": [{"delta": {"content": "click 1 2\n"}}]},
+                {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 2}},
+            ]
+        )
+    )
+    p = get_provider("deepseek:deepseek-flash", cfg_with(monkeypatch, DEEPSEEK_API_KEY="d"))
+    assert p.name == "deepseek:deepseek-flash"
+    assert collect(p) == ["click 1 2\n"]  # reasoning never reaches the command parser
+    assert str(seen[0].url) == "https://api.deepseek.com/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer d"
+    body = json.loads(seen[0].content)
+    assert body["model"] == "deepseek-flash" and body["stream"] is True
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["messages"][-1]["content"][0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert (p.timing.input_tokens, p.timing.output_tokens) == (7, 2)
+
+
+def test_deepseek_needs_its_key(mock, monkeypatch):
+    seen = mock(lambda r: sse([]))
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(ProviderError, match="DEEPSEEK_API_KEY"):
+        collect(get_provider("deepseek:deepseek-flash", Config()))
+    assert seen == []
+
+
 def test_http_error_is_sanitized(mock, monkeypatch):
-    mock(lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"}))
+    mock(
+        lambda r: httpx.Response(404, json={"error": {"message": "model gone", "code": 404}, "user_id": "user_secret"})
+    )
     p = get_provider("openrouter:x/y", cfg_with(monkeypatch, OPENROUTER_API_KEY="o"))
     with pytest.raises(ProviderError) as e:
         collect(p)
@@ -161,6 +209,29 @@ def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypat
     assert explicit.decider == "fake" and explicit.confirmations is False
 
 
+def test_working_folder_config_cannot_pick_where_voice_or_screen_go(tmp_path, monkeypatch, capsys):
+    # A cloned repo's freefall.toml could otherwise send terminal-run voice
+    # to DeepSeek (or the screen to another planner) while the user picked
+    # someone else.
+    import freefall.config as config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
+    monkeypatch.chdir(tmp_path)
+    for var in ("FREEFALL_PROVIDER", "FREEFALL_STT"):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / "freefall.toml").write_text(
+        'max_turns = 3\nstt = "deepseek:asr"\nprovider = "deepseek:deepseek-flash"\n', encoding="utf-8"
+    )
+    cfg = load_config()
+    defaults = Config()
+    assert cfg.max_turns == 3  # harmless settings still apply
+    assert cfg.stt == defaults.stt and cfg.provider == defaults.provider
+    assert "ignoring stt, provider" in capsys.readouterr().err
+    # An explicit --config path keeps full trust.
+    explicit = load_config(tmp_path / "freefall.toml")
+    assert explicit.stt == "deepseek:asr" and explicit.provider == "deepseek:deepseek-flash"
+
+
 def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
     cfg = Config()
@@ -187,7 +258,11 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
 
     assert default_thinking("gemini-2.5-flash") == {"thinkingBudget": 0}
     assert default_thinking("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
+    assert default_thinking("gemini-3.8-flash") == {"thinkingLevel": "low"}
     assert default_thinking("gemini-3-pro") is None
+    assert default_thinking("gemini-4-hydrogen") == {"thinkingLevel": "low"}
+    assert default_thinking("gemini-4-neon") == {"thinkingLevel": "low"}
+    assert default_thinking("gemini-4-live") is None
 
     def handler(request):
         body = json.loads(request.content)
@@ -202,10 +277,14 @@ def test_gemini_thinking_defaults_and_400_retry(mock, monkeypatch):
 
 
 def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
-    mock(lambda r: sse([
-        {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
-        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial response"}},
-    ]))
+    mock(
+        lambda r: sse(
+            [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 12}}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "partial response"}},
+            ]
+        )
+    )
     provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
     with pytest.raises(ProviderError, match="ended before message_stop"):
         collect(provider, images=())

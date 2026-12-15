@@ -12,6 +12,7 @@ to one target app; the client reads only that app's process. Elements whose
 centre is outside the frame are dropped here as well, so nothing the
 screenshot does not show reaches a model through the table.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -27,9 +28,24 @@ MAX_TEXT = 200
 PROMPT_VALUE_CHARS = 60
 TEXT_KEYS = ("title", "label", "placeholder", "id", "value")
 ACTIONABLE = {
-    "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
-    "AXDisclosureTriangle", "AXTab", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXCell", "AXRow",
-    "AXSlider", "AXIncrementor", "AXColorWell",
+    "AXButton",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXMenuItem",
+    "AXMenuButton",
+    "AXPopUpButton",
+    "AXLink",
+    "AXDisclosureTriangle",
+    "AXTab",
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXCell",
+    "AXRow",
+    "AXSlider",
+    "AXIncrementor",
+    "AXColorWell",
 }
 
 
@@ -90,7 +106,7 @@ class ElementTable:
     def state_text(self, limit: int = 40) -> str:
         """Names and values for a decision question ("App state ...")."""
         parts = []
-        for n, el in list(self.elements.items())[:limit]:
+        for el in list(self.elements.values())[:limit]:
             name, value = element_name(el), el.get("value")
             if not (name or value):
                 continue
@@ -163,7 +179,12 @@ class ElementStore:
         the table it names still holds for a newer frame."""
         if data.get("unchanged") is True:
             t, seq, frame = self.latest, data.get("frame_seq"), data.get("frame")
-            if t is not None and data.get("table") == t.table and _int(seq) is not None and frame == [t.width, t.height]:
+            if (
+                t is not None
+                and data.get("table") == t.table
+                and _int(seq) is not None
+                and frame == [t.width, t.height]
+            ):
                 t.frame_seq = max(t.frame_seq, seq)
                 self.received += 1
                 self._changed.set()
