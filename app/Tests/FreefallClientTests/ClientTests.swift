@@ -28,10 +28,10 @@ import Testing
     @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
         let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
-        // No target app: no element command runs, in any mode.
+        // No target app: no element command runs, in any mode (Guide refuses it before looking).
         for mode in InputMode.allCases {
             let out = Executor(mode: mode).executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
-            #expect(!out.ok && out.error == "no_target_app" && out.planned.isEmpty)
+            #expect(!out.ok && out.error == (mode == .guide ? Executor.guideRefusal : "no_target_app") && out.planned.isEmpty)
         }
         // The element belongs to another process than the target: refused before any AX read or action.
         let finder = Executor(mode: .background, targetApp: "com.apple.finder")
@@ -102,9 +102,47 @@ import Testing
         #expect(ex.held.isEmpty)
     }
 
+    /// New defaults: Background (acting), the whole screen, confirmations on.
+    @Test func sessionDefaultsAreBackgroundScreenAndConfirm() {
+        let c = SessionConfig()
+        #expect(c.mode == .background && c.captureMode == .screen && c.confirmations)
+        #expect(!c.isPrivate && !c.interruptsOnInput)  // your own input does not stop Background
+        var priv = SessionConfig()
+        priv.targetApp = "FixtureApp"
+        #expect(!priv.isPrivate)  // a target app alone is not Private mode
+        priv.captureMode = .app
+        #expect(priv.isPrivate)
+        #expect(ClientSession(config: c).executor.restrictClicksToTarget == false)
+        #expect(ClientSession(config: priv).executor.restrictClicksToTarget == true)
+        var screenWithTarget = c
+        screenWithTarget.targetApp = "FixtureApp"
+        #expect(ClientSession(config: screenWithTarget).executor.restrictClicksToTarget == false)
+        var drive = c
+        drive.mode = .drive
+        #expect(drive.interruptsOnInput)  // Drive and Dry-run still stop when you touch the mouse
+        drive.mode = .dryRun
+        #expect(drive.interruptsOnInput)
+    }
+
+    /// Screen mode: drive clicks are not limited to the target's windows
+    /// (the agent may act on any window). Recording poster: nothing is posted.
+    @Test func driveOnTheWholeScreenMayClickAnyWindow() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        ex.restrictClicksToTarget = false
+        ex.windowStack = { [StackedWindow(x: 120, y: 120, w: 60, h: 40, isTarget: false, owner: "Mail"),
+                            StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)] }
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+        let other = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)  // on Mail's window
+        #expect(other.ok && other.via == "hid-events")
+        let gap = ex.execute(.click(x: 700, y: 700, button: .left, count: 1), mapping: m)  // the desktop
+        #expect(gap.ok)
+        #expect(poster.log.allSatisfy { $0.1 == .system })
+    }
+
     /// Drive mode posts HID events, which land on whatever is under the
-    /// point: with a target app, a press off its windows posts nothing and
-    /// returns an error line the planner can act on.
+    /// point: in Private mode, a press off the target's windows posts nothing
+    /// and returns an error line the planner can act on.
     @Test func driveRefusesPressesOffTheTargetWindows() {
         let poster = RecordingPoster()
         let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)

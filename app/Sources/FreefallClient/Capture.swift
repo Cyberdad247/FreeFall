@@ -37,8 +37,14 @@ public struct CaptureOptions: Sendable {
     public var heartbeat: Double = 1.0
     /// Let the model see Freefall's own windows (overlay, popover).
     public var includeOwnWindows = false
-    /// Capture only this app's windows (name, bundle id or pid), at their screen positions.
+    /// `screen`: the whole display, every window. `app` (Private mode): only
+    /// `targetApp`'s windows, masked; nothing at all without a target app.
+    public var mode: CaptureMode = .defaultMode
+    /// The app input is aimed at (name, bundle id or pid). In `app` mode
+    /// only its windows are captured, at their screen positions.
     public var targetApp: String?
+    /// Private mode with a target app: mask, crop and bind to its process.
+    public var guardsFrames: Bool { mode.guardsFrames(targetApp: targetApp) }
     /// How long a just-launched target app gets to appear on screen.
     public var targetWait: Double = 5
     /// With a target app, crop frames to the bounding box of its windows
@@ -106,7 +112,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // model would see everything else on screen.
         var targetApp: SCRunningApplication?
         var running: NSRunningApplication?
-        if let target = options.targetApp {
+        if options.mode == .app, let target = options.targetApp {
             let deadline = Date().addingTimeInterval(options.targetWait)
             while true {
                 running = Self.targetProcess(target)
@@ -117,11 +123,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         if stopped { throw Self.stoppedError }  // stop() during the startup wait
-        let plan = CaptureSource.choose(targetApp: options.targetApp, appCapturable: targetApp != nil)
+        let plan = CaptureSource.choose(mode: options.mode, targetApp: options.targetApp, appCapturable: targetApp != nil)
         if plan == .refuse {
-            throw NSError(domain: "Freefall", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "target app '\(options.targetApp ?? "")' has no capturable window; not capturing anything else",
-            ])
+            let why = options.targetApp.map { "target app '\($0)' has no capturable window; not capturing anything else" }
+                ?? "Private mode needs an app to share; not capturing anything"
+            throw NSError(domain: "Freefall", code: 2, userInfo: [NSLocalizedDescriptionKey: why])
         }
         // With a target app, capture the display that holds its first
         // on-screen window (it may live on a secondary display).
@@ -152,8 +158,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 onLog?("capture region \(Self.describe(display)); windows: \(Self.regionWindows(pid: id.pid))")
             }
         case .display:
-            // Whole display: only reachable without a target app.
-            guard options.targetApp == nil else { throw Self.stoppedError }
+            // Whole display: only in screen mode, never in Private mode.
+            guard options.mode == .screen else { throw Self.stoppedError }
             if options.includeOwnWindows {
                 filter = SCContentFilter(display: scDisplay, excludingWindows: [])
             } else {
@@ -339,8 +345,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped else { return }
         let jpeg: Data?
         var windows: Int?
-        if options.targetApp != nil {
-            // Target-app capture: only while the bound process instance is
+        if options.guardsFrames {
+            // Private mode: only while the bound process instance is
             // alive, and only the pixels inside its own window rectangles,
             // whatever the capture filter returned. No window here: send nothing.
             guard let id = bound, boundAlive(id) else { return }

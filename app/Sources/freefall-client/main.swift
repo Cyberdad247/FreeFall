@@ -4,8 +4,9 @@ import FreefallCore
 
 // freefall-client: headless Freefall client. Same stack as the app, no menu-bar UI.
 //
-//   freefall-client connect [--brain URL] [--mode dry-run|background|drive] [--target-app NAME] [--fps 4]
-//               [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
+//   freefall-client connect [--brain URL] [--mode background|dry-run|drive|guide] [--target-app NAME] [--capture screen|app]
+//               [--confirmations on|off] [--fps 4] [--text "task"] [--overlay] [--drive-consent] [--once SECONDS]
+//               [--tts system|openai|off]
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
 //   freefall-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
 //   freefall-client ax --app NAME [--depth N]                         print the AX tree
@@ -46,7 +47,7 @@ struct Args {
 
     func mode(default d: InputMode = .dryRun) -> InputMode {
         guard let m = options["mode"] else { return d }
-        guard let mode = InputMode(rawValue: m) else { fail("unknown mode '\(m)' (dry-run|background|drive)") }
+        guard let mode = InputMode(rawValue: m) else { fail("unknown mode '\(m)' (dry-run|background|drive|guide)") }
         return mode
     }
 

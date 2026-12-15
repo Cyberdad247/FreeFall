@@ -30,6 +30,14 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 Implement `decide/base.py`'s `Decider` protocol in `decide/<name>.py` with `create(spec_rest, config)`, register it in `decide/__init__.py`, and test it with a mocked transport.
 
+## Windows and Linux clients
+
+The Windows and Linux clients are Rust, in `clients/` (shared core plus one
+crate per OS); every test runs on any OS with fake backends:
+`make test-clients`. The wire protocol is `protocol/freefall-protocol.v1.json`;
+change it first, then the brain and the clients (`make test-protocol`). Layout,
+technology choice and the first tasks per OS: `clients/MONOREPO.md`.
+
 ## Style
 
 Python 3.11+, type hints, small modules, plain docstrings that say why. Run `pytest` before sending a change.

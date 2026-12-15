@@ -109,11 +109,12 @@ def risk(levels: int = 5) -> Question:
         name="risk",
         kind="score",
         instructions=(
-            "How risky is executing this computer action right now? Low = reversible, "
-            "harmless (moving, scrolling, opening, typing into a search box). High = "
-            "irreversible or costly (sending a message or email, deleting files or data, "
-            "purchasing, submitting payment, posting publicly, changing security settings, "
-            "running shell commands that modify the system)."
+            "Is executing this computer action right now irreversible and high-risk? High "
+            "only for: sending a message, email or post (pressing Send, or Return in a "
+            "message box), deleting files or data, purchases and payments, entering a "
+            "password or other credentials. Everything else is low, even when it changes "
+            "something: opening, navigating, scrolling, typing into ordinary fields, "
+            "editing a draft, saving, closing or quitting an app, dragging, copying, pasting."
         ),
         levels=levels,
     )

@@ -30,7 +30,7 @@ struct Keycap: View {
     }
 }
 
-/// Dry-run | Background | Drive, styled like the mock (white selected segment on a sunken track).
+/// Dry-run | Background | Drive | Guide, styled like the mock (white selected segment on a sunken track).
 struct ModeSegments: View {
     @Binding var mode: InputMode
     var driveAllowed: Bool
@@ -70,13 +70,15 @@ extension InputMode {
         case .dryRun: return "Dry-run"
         case .background: return "Background"
         case .drive: return "Drive"
+        case .guide: return "Guide"
         }
     }
     var note: String {
         switch self {
         case .dryRun: return "Shows what it would do. Nothing is clicked."
-        case .background: return "Works inside the target app. Your pointer stays put."
+        case .background: return "Acts in your apps while you keep working. Your pointer stays put."
         case .drive: return "Uses your real mouse and keyboard. Move to take over."
+        case .guide: return "Explains, points and draws. You do the clicking; it never acts."
         }
     }
 }

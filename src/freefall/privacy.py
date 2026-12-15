@@ -1,6 +1,6 @@
 """Frame privacy guard for tests and benchmarks against one target app.
 
-With `--target-app`, the client must send only that app's windows at their
+In Private mode (`--target-app NAME --capture app`), the client must send only that app's windows at their
 screen positions, everything else black. `lit_outside` measures how much of a
 frame is lit outside a box around the app, so a run can refuse to continue
 when capture is not limited to the target. This is a heuristic check on one

@@ -2,18 +2,40 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct CapturePlanTests {
-    @Test func withoutTargetAppTheDisplayIsCaptured() {
-        #expect(CaptureSource.choose(targetApp: nil, appCapturable: false) == .display)
+    // Screen mode (the default): the whole display, with or without a target app.
+    @Test func screenModeCapturesTheWholeDisplay() {
+        #expect(CaptureMode.defaultMode == .screen)
+        #expect(CaptureSource.choose(mode: .screen, targetApp: nil, appCapturable: false) == .display)
+        #expect(CaptureSource.choose(mode: .screen, targetApp: "FixtureApp", appCapturable: true) == .display)
+        #expect(CaptureSource.choose(mode: .screen, targetApp: "FixtureApp", appCapturable: false) == .display)
+        #expect(!CaptureMode.screen.guardsFrames(targetApp: "FixtureApp"))
+        #expect(!CaptureMode.screen.restrictsClicks(targetApp: "FixtureApp"))
     }
 
+    // Private mode (app): only the target's windows, fail-closed.
     @Test func capturableTargetAppIsCapturedAlone() {
-        #expect(CaptureSource.choose(targetApp: "FixtureApp", appCapturable: true) == .targetApp)
+        #expect(CaptureSource.choose(mode: .app, targetApp: "FixtureApp", appCapturable: true) == .targetApp)
+        #expect(CaptureMode.app.guardsFrames(targetApp: "FixtureApp"))
+        #expect(CaptureMode.app.restrictsClicks(targetApp: "FixtureApp"))
     }
 
-    /// The privacy rule: a target app that cannot be captured never turns
-    /// into a whole-display capture.
+    /// The privacy rule: in Private mode a target app that cannot be
+    /// captured, or no app at all, never turns into a whole-display capture.
     @Test func uncapturableTargetAppCapturesNothing() {
-        #expect(CaptureSource.choose(targetApp: "FixtureApp", appCapturable: false) == .refuse)
+        #expect(CaptureSource.choose(mode: .app, targetApp: "FixtureApp", appCapturable: false) == .refuse)
+        #expect(CaptureSource.choose(mode: .app, targetApp: nil, appCapturable: false) == .refuse)
+        #expect(CaptureSource.choose(mode: .app, targetApp: nil, appCapturable: true) == .refuse)
+        #expect(!CaptureMode.app.guardsFrames(targetApp: nil))
+    }
+
+    /// freefall-client connect: --capture wins; --target-app alone keeps Private mode so
+    /// older scripts never stream the whole screen; nothing named = screen.
+    @Test func clientCaptureFlagResolution() {
+        #expect(CaptureMode.resolve(nil, targetApp: nil) == .screen)
+        #expect(CaptureMode.resolve(nil, targetApp: "FixtureApp") == .app)
+        #expect(CaptureMode.resolve("screen", targetApp: "FixtureApp") == .screen)
+        #expect(CaptureMode.resolve("app", targetApp: "FixtureApp") == .app)
+        #expect(CaptureMode.resolve("everything", targetApp: nil) == nil)
     }
 
     @Test func maskKeepsOnlyTheTargetWindowsOnThisDisplay() {

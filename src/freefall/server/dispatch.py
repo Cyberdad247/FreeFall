@@ -8,15 +8,15 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import ELEMENT_VERBS, MUTATING, POINTER, Command, describe_command, parse_line
+from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..safety.gate import SafetyGate
 
 
 def target(cmd, frame):
-    if cmd.verb in ELEMENT_VERBS:
+    if cmd.verb in ELEMENT_REF_VERBS:
         el = cmd.args["element"]
         return dict(x=el["x"] + el["w"] // 2, y=el["y"] + el["h"] // 2, display=frame.meta.get("display", 0))
-    if cmd.verb not in POINTER:
+    if cmd.verb not in COORD_VERBS:
         return None
     a = cmd.args
     return dict(
@@ -27,7 +27,7 @@ def target(cmd, frame):
 
 
 def stale(cmd, frame, latest, now):
-    if cmd.verb in ELEMENT_VERBS:
+    if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
@@ -63,9 +63,11 @@ class WireGate(SafetyGate):
             threshold=cfg.risk_threshold,
             timeout_s=cfg.risk_timeout_s,
             # risk_check = "off" only applies to dry runs. In background and
-            # drive mode, sends, deletes, purchases and payments are always
-            # risk-checked and confirmed, whatever the config file says.
+            # drive mode, sends, deletes, purchases, payments and credentials
+            # are always risk-checked, whatever the config file says; they ask
+            # first unless the user turned confirmations off in the app.
             mode=cfg.risk_check if not live else "mutating",
+            confirmations=getattr(session, "confirmations", True),
         )
 
         self.held = session.held
@@ -128,6 +130,9 @@ class WireSink(Executor):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
+        if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
+            # The brain refuses these first; this holds even if a caller skips it.
+            return ExecResult(cmd, error="guide_mode: Guide never acts")
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):
@@ -153,7 +158,7 @@ class WireSink(Executor):
         )
         if point := target(cmd, frame):
             item["target"] = point
-        if cmd.verb in ELEMENT_VERBS:
+        if cmd.verb in ELEMENT_REF_VERBS:
             if cmd.args.get("table") is None:
                 return ExecResult(cmd, error="no element table")
             # The client resolves #N in this table and re-reads the element.
@@ -173,9 +178,10 @@ class WireSink(Executor):
 
 class SessionBrain(Brain):
     async def _dispatch(self, cmd, timing, frame, assessment=None):
-        if cmd.verb == "point":
+        if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
+            # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
         if self.interrupted.is_set() or self.killswitch.stopped:

@@ -38,11 +38,12 @@ import Testing
         out = executor(.drive, opens: opens).execute(.open(target: "downloads"), mapping: nil)
         #expect(out.ok && out.observed["open"] == "folder")
         #expect(opens.calls.map(\.1) == [false, true])
-        // Not found, in every mode, and no event is ever posted.
+        // Not found, in every mode, and no event is ever posted (Guide refuses
+        // before it even looks the name up).
         for mode in InputMode.allCases {
             let e = executor(mode, opens: opens)
             let miss = e.execute(.open(target: "Nonexistent"), mapping: nil)
-            #expect(!miss.ok && miss.error == "open_not_found" && e.postedCount == 0)
+            #expect(!miss.ok && miss.error == (mode == .guide ? Executor.guideRefusal : "open_not_found") && e.postedCount == 0)
         }
         #expect(opens.calls.count == 2)
     }

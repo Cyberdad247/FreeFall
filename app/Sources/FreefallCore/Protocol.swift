@@ -92,6 +92,9 @@ public enum InputMode: String, Codable, CaseIterable, Sendable {
     case dryRun = "dry-run"
     case background
     case drive
+    /// Explain, point and draw; never act. The executor refuses every acting
+    /// command in this mode (Command.isGuideSafe) and posts no OS event.
+    case guide
 }
 
 public struct SessionCreate: Codable, Equatable, Sendable {
@@ -101,10 +104,15 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var mode: String
     public var input_backend: String
     public var target_app: String?
+    /// "screen" (whole display) or "app" (Private mode: only target_app's windows).
+    public var capture: String?
+    /// false: the user turned confirmations off; the brain never asks.
+    public var confirmations: Bool?
     /// Optional features this client implements: "ax.query", "live", "voice.out".
     public var capabilities: [String]?
 
     public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+                capture: CaptureMode = .defaultMode, confirmations: Bool = true,
                 capabilities: [String]? = Freefall.capabilities) {
         self.client = client
         self.displays = displays
@@ -112,6 +120,8 @@ public struct SessionCreate: Codable, Equatable, Sendable {
         self.mode = mode.rawValue
         self.input_backend = inputBackend
         self.target_app = targetApp
+        self.capture = capture.rawValue
+        self.confirmations = confirmations ? nil : false
         self.capabilities = capabilities
     }
 }

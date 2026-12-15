@@ -19,7 +19,10 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
-from ..commands import MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, parse_line
+from ..commands import (
+    GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, element_name,
+    parse_line, quote,
+)
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..providers.base import Message, Provider
@@ -53,6 +56,10 @@ class BrainConfig:
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
     coordinate_space: str = "auto"
+    # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
+    # refused here before the safety gate or the client sees it. A turn that
+    # does not ask to inspect ends the run: the user acts next.
+    guide: bool = False
 
 
 @dataclass
@@ -154,6 +161,9 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self.last_point = None  # PointResult of the last `point` line
+        self._inspected = False  # guide: this turn asked to inspect, so another turn follows
+        self._showed = False  # guide: this turn had a line that was not refused
+        self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -237,12 +247,54 @@ class Brain:
         self.print(f"target -> {answers[0].choice}{where}")
 
     # ---------------------------------------------------------------- dispatch
+    def refuses(self, cmd: Command) -> bool:
+        """Guide mode never acts: True for every line it does not allow."""
+        return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+
+    def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
+        if assessment is not None:
+            assessment.cancel()
+        timing.dispatched_t = self.clock.now()
+        timing.extra["verdict"] = "deny"
+        self.confirmed.append(f"{cmd.as_written} (refused: guide mode never acts)")
+        self.feedback.append(f"{cmd.as_written} refused: Guide mode never acts. Show it with point, circle or arrow "
+                             "and let the user do it.")
+        self.print(f"  REFUSED {cmd.raw}: guide mode")
+        self._log("guide_refused", line=cmd.raw)
+        self._finish_timing(timing)
+
+    def _snap(self, cmd: Command) -> Command:
+        """`point X Y` on an element of this turn's table becomes `point #N`:
+        the client then flies to the element's exact frame (re-read when it
+        runs) instead of the model's pixel guess. The smallest element under
+        the point wins; with none, the pixel point stays."""
+        table = self.table
+        if table is None or cmd.verb != "point_at":
+            return cmd
+        x, y = cmd.args["x"], cmd.args["y"]
+        hits = [(el["w"] * el["h"], n, el) for n, el in table.elements.items()
+                if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]]
+        if not hits:
+            return cmd
+        _, n, el = min(hits, key=lambda h: (h[0], h[1]))
+        label = cmd.args.get("label") or element_name(el)[:MAX_LABEL_CHARS]
+        line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
+        return Command("el_point", {"el": n, "element": el, "table": table.table, "label": label}, line, cmd.index,
+                       source=cmd.as_written)
+
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self.killswitch.stopped or self.interrupted.is_set():
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
                 assessment.cancel()
             return
+        if self.refuses(cmd):
+            self._refuse(cmd, timing, assessment)
+            return
+        self._showed = True
+        if cmd.verb == "inspect":
+            self._inspected = True
+        cmd = self._snap(cmd)
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -254,6 +306,7 @@ class Brain:
             self._task_cmd(cmd)
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
+            self.said.append(cmd.args["text"])
         elif cmd.verb == "inspect":
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
@@ -444,11 +497,13 @@ class Brain:
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
+            guide=self.cfg.guide,
         )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(self.space, pointer=self.pointer is not None, elements=bool(table))
+        prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
+                               guide=self.cfg.guide)
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -481,7 +536,8 @@ class Brain:
         assessments = []
         disp_task = asyncio.create_task(dispatcher())
         replan_task = None
-        if self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run:
+        replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
+        if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
         line_start: float | None = None
@@ -733,6 +789,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
+            self._inspected = self._showed = False
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -760,6 +817,14 @@ class Brain:
             result.commands += n
             if stopped and self.killswitch.stopped:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+                # Answered (or nothing more to look at): the user acts next.
+                # Nothing changed on screen, so there is nothing to verify.
+                # A turn whose lines were all refused gets another turn, with
+                # the refusals as feedback.
+                result.status = "done"
+                result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
             if self._done_summary is not None:
                 summary = self._done_summary

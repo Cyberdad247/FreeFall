@@ -12,10 +12,11 @@ from typing import Sequence
 from ..types import Frame
 from .base import Answer, Question
 
+# Irreversible, high-risk actions only: sending, deleting, paying, credentials.
 RISKY = re.compile(
-    r"\b(send|sent|delete|remove|erase|trash|buy|purchase|pay|payment|checkout|order|"
-    r"transfer|wire|publish|post|tweet|submit|confirm|unsubscribe|uninstall|format|"
-    r"sudo|rm\s+-rf|drop\s+table|reset|sign\s*out|log\s*out|empty\s+trash|permanently)\b",
+    r"\b(send|sent|reply|forward|publish|post|tweet|delete|remove|erase|trash|empty\s+trash|"
+    r"permanently|uninstall|format|rm\s+-rf|drop\s+table|buy|purchase|pay|payment|checkout|"
+    r"place\s+order|order\s+now|transfer|wire|password|passcode|credentials?)\b",
     re.I,
 )
 MILD = re.compile(r"\b(save|download|install|accept|allow|share|invite|reply|forward|close|quit)\b", re.I)

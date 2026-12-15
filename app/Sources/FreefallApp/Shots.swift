@@ -48,6 +48,11 @@ enum Shots {
                 state: state, page: name == "onboarding-model" ? .model : .tryIt))
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
+        case "onboarding-share":
+            w = AppWindows.make("onboarding", state: state)
+            w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, page: .share))
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
         case "onboarding":
             w = AppWindows.make("onboarding", state: state)
             w.contentViewController = NSHostingController(rootView: OnboardingView(state: state, page: .screen))

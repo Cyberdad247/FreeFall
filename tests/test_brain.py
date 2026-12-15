@@ -83,7 +83,8 @@ def test_context_carries_held_modifiers_and_confirmed_commands():
     assert result.status == "done" and result.turns == 2
     second_ctx = provider.calls[1]["messages"][1].content
     assert "Held modifiers: shift" in second_ctx
-    assert "click 5 5 (ok, simulated, would ask user)" in second_ctx
+    # Held keys no longer need a confirmation: only sends, deletes, payments, credentials do.
+    assert "click 5 5 (ok, simulated" in second_ctx and "would ask user" not in second_ctx
     assert "Mode: dry-run" in second_ctx
     assert brain.executor.held.describe() == "none"
 

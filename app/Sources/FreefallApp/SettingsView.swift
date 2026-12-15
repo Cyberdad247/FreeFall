@@ -64,7 +64,7 @@ struct SettingsView: View {
         Form {
             Section(header: FormHeader("Behaviour")) {
                 LabeledContent("Input mode") {
-                    ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 250)
+                    ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 320)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
@@ -86,7 +86,12 @@ struct SettingsView: View {
 
     var safetySection: some View {
         Section(header: FormHeader("Safety")) {
-            Toggle("Confirm before sending, deleting or paying", isOn: $state.confirmRisky)
+            Toggle(isOn: $state.confirmRisky) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ask before sending, deleting, paying or entering a password")
+                    Text("Everything else runs without asking. Off: Freefall never asks.").font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
             Stepper(value: $state.countdown, in: 1...10) {
                 HStack { Text("Countdown"); Spacer(); Text("\(state.countdown) s").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2) }
             }
@@ -195,6 +200,23 @@ struct SettingsView: View {
 
     var privacy: some View {
         Form {
+            Section(header: FormHeader("What leaves your Mac")) {
+                Picker("Share", selection: $state.captureMode) {
+                    Text("Whole screen").tag(CaptureMode.screen)
+                    Text("Private mode: one app").tag(CaptureMode.app)
+                }
+                if state.captureMode == .app {
+                    Picker("App to share", selection: $state.privateApp) {
+                        Text("Pick an app").tag("")
+                        ForEach(Self.appChoices(state.privateApp), id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                Text(state.sendingText + ".").font(T.callout).foregroundStyle(P.ink2)
+                Text(state.captureMode == .screen
+                     ? "Every window on the display you are using streams to the model while Freefall runs, plus your voice and the text of the app you are using."
+                     : "Only that app's windows are sent; everything else is blacked out, and Freefall reads and acts in that app only.")
+                    .font(T.callout).foregroundStyle(P.ink2)
+            }
             Section(header: FormHeader("What the model sees")) {
                 Toggle("Let the model see Freefall", isOn: $state.letModelSeeFreefall)
                 Text("Off: the buddy, pills and popover are hidden from screen capture.").font(T.callout).foregroundStyle(P.ink2)
@@ -205,6 +227,13 @@ struct SettingsView: View {
                 permissionRow("Microphone", MicStreamer.permission == .authorized, "Privacy_Microphone")
             }
         }
+    }
+
+    /// Running apps for the Private mode picker, keeping the saved one listed.
+    static func appChoices(_ saved: String) -> [String] {
+        var apps = AppState.shareableApps()
+        if !saved.isEmpty, !apps.contains(saved) { apps.insert(saved, at: 0) }
+        return apps
     }
 
     func permissionRow(_ name: String, _ ok: Bool, _ pane: String) -> some View {
@@ -231,7 +260,39 @@ struct SettingsView: View {
             Section(header: FormHeader("Voice")) {
                 LabeledContent("Microphone") { Text("System default").foregroundStyle(P.ink2) }
                 LabeledContent("Format") { Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink2) }
-                Text("The microphone opens only while you hold the talk keys.").font(T.callout).foregroundStyle(P.ink2)
+                Text("The microphone opens while you hold the talk keys, and stays open while Live is on.").font(T.callout).foregroundStyle(P.ink2)
+            }
+            Section(header: FormHeader("Spoken replies")) {
+                Toggle("Speak replies", isOn: $state.voiceOn)
+                Picker("Voice engine", selection: $state.voiceEngine) {
+                    Text("On this Mac").tag(SpeechSettings.Engine.system)
+                    Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
+                }
+                .disabled(!state.voiceOn)
+                .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
+                Picker("Voice", selection: $state.voiceName) {
+                    Text("Default").tag("")
+                    if state.voiceEngine == .system {
+                        ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
+                    } else {
+                        ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
+                    }
+                }
+                .disabled(!state.voiceOn)
+                HStack {
+                    Text("Rate")
+                    Spacer()
+                    Text("Slow").font(T.caption).foregroundStyle(P.ink3)
+                    Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
+                    Text("Fast").font(T.caption).foregroundStyle(P.ink3)
+                }
+                .disabled(!state.voiceOn)
+                Text(state.voiceEngine == .system
+                     ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
+                     : (KeychainStore.has(account: "OPENAI_API_KEY")
+                        ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."
+                        : "Needs an OpenAI key (Settings > Models). Until then replies are spoken on this Mac."))
+                    .font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }

@@ -53,13 +53,26 @@ final class AppState: ObservableObject {
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
     @Published var driveConsent: Bool { didSet { defaults.set(driveConsent, forKey: "driveConsent"); if !driveConsent && mode == .drive { mode = .background } } }
-    @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky") } }
+    /// Ask before sending, deleting, paying or entering credentials (default
+    /// on). Off: Freefall never asks. Sent to the brain in session.create.
+    @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
     @Published var countdown: Int { didSet { defaults.set(countdown, forKey: "countdown") } }
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
+    /// `screen` (default): the whole display goes to the model. `app`: Private
+    /// mode, only `privateApp`'s windows.
+    @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
+    @Published var privateApp: String { didSet { defaults.set(privateApp, forKey: "privateApp"); captureChanged(oldValue != privateApp && captureMode == .app) } }
+    /// The user read and accepted what Freefall sends, and to whom. No frame
+    /// is sent before this (connect() waits for it).
+    @Published var disclosureAccepted: Bool { didSet { defaults.set(disclosureAccepted, forKey: "disclosureAccepted") } }
+    /// Set when something wanted to connect before the disclosure was accepted.
+    @Published var needsDisclosure = false
+    /// Shows the disclosure window (set by the app delegate).
+    var showDisclosure: () -> Void = {}
 
     @Published var autoStartBrain: Bool { didSet { defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
@@ -68,6 +81,21 @@ final class AppState: ObservableObject {
             defaults.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
             if pointerTolerance != oldValue, session != nil { connect() }  // the input tap reads it at session start
         }
+    }
+
+    // Spoken replies (Settings > Voice). Applied to the next session.
+    @Published var voiceOn: Bool { didSet { defaults.set(voiceOn, forKey: "voiceOn"); speechChanged() } }
+    @Published var voiceEngine: SpeechSettings.Engine { didSet { defaults.set(voiceEngine.rawValue, forKey: "voiceEngine"); speechChanged() } }
+    @Published var voiceName: String { didSet { defaults.set(voiceName, forKey: "voiceName"); speechChanged() } }
+    @Published var voiceRate: Double { didSet { defaults.set(voiceRate, forKey: "voiceRate"); speechChanged() } }
+
+    var speechSettings: SpeechSettings {
+        SpeechSettings(enabled: voiceOn, engine: voiceEngine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
+    }
+
+    /// The running session keeps its engine; swap it for the new settings.
+    func speechChanged() {
+        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
     }
 
     @Published var status: ConnectionStatus = .off
@@ -109,13 +137,72 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
+        captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
+        privateApp = d.string(forKey: "privateApp") ?? ""
+        disclosureAccepted = d.bool(forKey: "disclosureAccepted")
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
+        voiceOn = d.object(forKey: "voiceOn") as? Bool ?? true
+        voiceEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
+        voiceName = d.string(forKey: "voiceName") ?? ""
+        voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
     }
 
     var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+
+    // MARK: - What leaves the Mac
+
+    /// Who receives data: the model's company, the Live model's (when Live is
+    /// on, or always for the first-run screen), and OpenAI when its key is
+    /// saved (speech-to-text and the safety check).
+    func recipients(includeLive: Bool) -> [String] {
+        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"))
+    }
+
+    var disclosureText: String { Disclosure.firstRun(recipients: recipients(includeLive: true)) }
+
+    /// The app Private mode shares, nil when none is picked.
+    var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
+
+    /// Something is going out right now: a task or a confirmation, push to
+    /// talk, or Live. Otherwise frames stay with the brain on this Mac.
+    var isSharingNow: Bool { live || listening || label != .idle }
+
+    /// The streaming indicator line, while connected.
+    var sendingText: String {
+        Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+                             active: isSharingNow)
+    }
+
+    /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
+    static func shareableApps() -> [String] {
+        let own = ProcessInfo.processInfo.processIdentifier
+        let names = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.processIdentifier != own }
+            .compactMap(\.localizedName)
+        return Array(Set(names)).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// A capture change takes effect on a fresh session.
+    func captureChanged(_ changed: Bool) {
+        guard changed, session != nil else { return }
+        connect()
+    }
+
+    func acceptDisclosure() {
+        let wanted = needsDisclosure  // something tried to connect before
+        disclosureAccepted = true
+        needsDisclosure = false
+        if wanted || !pendingText.isEmpty || demo == .running { connect() }
+    }
+
+    var menuBarTitle: String {
+        Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
+                                active: isSharingNow)
+    }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
     var effectiveMode: InputMode {
@@ -156,6 +243,13 @@ final class AppState: ObservableObject {
         connectionAttempt = attempt
         session?.close()
         session = nil
+        // Nothing is captured or sent before the user accepted the disclosure.
+        guard disclosureAccepted else {
+            status = .off
+            needsDisclosure = true
+            showDisclosure()
+            return
+        }
         guard let url = BrainLaunch.sessionURL(brainURL) else {
             let why = "Enter a valid ws:// or wss:// address in Settings > Brain."
             status = .unreachable(why)
@@ -215,10 +309,17 @@ final class AppState: ObservableObject {
         cfg.brainURL = url
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
+        cfg.captureMode = captureMode
+        cfg.targetApp = captureMode == .app ? sharedApp : nil  // Private mode: input and capture stay in that app
+        cfg.confirmations = confirmRisky
+        cfg.captureEnabled = disclosureAccepted
         cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.speakLive = true
+        cfg.speech = speechSettings
+        // Read only when the cloud voice is picked; it stays in this process.
+        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
         let s = ClientSession(config: cfg, overlay: overlay)
         s.events.connected = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
@@ -325,6 +426,7 @@ final class AppState: ObservableObject {
     func setLive(_ on: Bool) {
         if on == live { return }
         if !on { endLive(notify: true); return }
+        guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         if listening { stopListening() }
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
@@ -354,7 +456,9 @@ final class AppState: ObservableObject {
 
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
+        session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
+        guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
@@ -438,6 +542,11 @@ extension Step {
         case .typeElement(_, let t): return "Typed \"\(t)\""
         case .focusElement: return "Focused"
         case .open(let name): return "Opened \(name)"
+        case .pointAt(_, _, let l), .pointElement(_, let l): return l.isEmpty ? "Pointed" : "Pointed at \"\(l)\""
+        case .circle: return "Circled"
+        case .arrow: return "Drew an arrow"
+        case .highlight: return "Highlighted"
+        case .clearInk: return "Cleared the drawings"
         default: return line
         }
     }

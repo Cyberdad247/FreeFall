@@ -13,6 +13,10 @@ One command per line; a line is executed as soon as its newline arrives.
                                        folder; the client resolves the name)
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
+    point X Y ["label"] | point #N ["label"]        (Guide: show, never act)
+    circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
+                                                    (ink on the overlay; an
+                                                     `ink ` prefix is accepted)
 
 Coordinates are screenshot pixels. Element lines are valid only when the
 parser has the element table the model was shown (`elements=`); the id must
@@ -29,10 +33,11 @@ from typing import Any, Union
 
 from .act.keys import MODIFIERS, normalize_key, parse_combo
 
+INK_VERBS = {"circle", "arrow", "highlight", "clear"}
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open",
-}
+    "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open", "ink",
+} | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
     "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
@@ -45,11 +50,23 @@ VERB_ALIASES = {
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
+# Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
+# (el_point) and ink only draw on the client's overlay.
+SHOW_VERBS = {"point_at", "el_point"} | INK_VERBS
+# Element-id lines the client resolves in its table (acting or not).
+ELEMENT_REF_VERBS = ELEMENT_VERBS | {"el_point"}
+# Lines with screenshot coordinates (grid conversion, stale checks).
+COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
+# Everything Guide mode lets through. Anything else (including `open`) is
+# refused in code (brain and client), so a verb added later is refused until
+# it is listed here.
+GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
 MAX_OPEN_CHARS = 200
+MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
@@ -79,7 +96,7 @@ def element_text(cmd: "Command") -> str:
     """What an element id stands for: `button "Send"` (name capped at 80
     characters), or "" for other commands. Role and name come from the
     target app, so callers treat this as untrusted app text."""
-    el = cmd.args.get("element") if cmd.verb in ELEMENT_VERBS else None
+    el = cmd.args.get("element") if cmd.verb in ELEMENT_REF_VERBS else None
     if not el:
         return ""
     name = element_name(el)
@@ -182,8 +199,24 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     return out
 
 
+def _label(tail: str) -> str | None:
+    """An optional quoted label after a point: "" when absent, None when the
+    tail is not one short quoted string."""
+    tail = tail.strip()
+    if tail.startswith(":"):
+        tail = tail[1:].strip()
+    if not tail:
+        return ""
+    if not (len(tail) >= 2 and tail[0] in "\"'" and tail[-1] == tail[0]):
+        return None
+    text = " ".join(_unquote(tail).split())
+    if len(text) > MAX_LABEL_CHARS or not text.isprintable():
+        return None
+    return text
+
+
 def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
-    """`press #N`, `click #N`, `type #N "text"`, `focus #N`."""
+    """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
     def bad(reason: str) -> Rejected:
         return Rejected(raw=raw, reason=reason, index=index)
@@ -195,7 +228,13 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     if not 1 <= n <= MAX_ELEMENT_ID:
         return bad(f"no element #{n} in the table")
     text = None
-    if verb in {"press", "click"}:
+    label = None
+    if verb == "point":
+        label = _label(tail)
+        if label is None:
+            return bad('point #N takes an optional quoted label: point #N "label"')
+        kind = "el_point"
+    elif verb in {"press", "click"}:
         if verb_raw in {"rightclick", "right_click"} or tail:
             return bad("press #N takes no options; use coordinates for right or multiple clicks")
         kind = "el_press"
@@ -219,15 +258,54 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
     el = elements.get(n)
     if not isinstance(el, dict):
         return bad(f"no element #{n} in the table")
-    if kind != "el_focus" and el.get("enabled") is False:
+    if kind not in {"el_focus", "el_point"} and el.get("enabled") is False:
         return bad(f"element #{n} is disabled")
     args: dict[str, Any] = {"el": n, "element": el, "table": getattr(elements, "table", None)}
-    if text is None:
+    if kind == "el_point":
+        args["label"] = label or element_name(el)[:MAX_LABEL_CHARS]
+        line = f"point #{n}" + (f" {quote(label)}" if label else "")
+    elif text is None:
         line = f"{'focus' if kind == 'el_focus' else 'press'} #{n}"
     else:
         args["text"] = text
         line = f"type #{n} {quote(text)}"
     return Command(kind, args, line, index, source=raw if raw != line else None)
+
+
+def _ink_line(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds) -> Parsed | None:
+    """`circle X Y R`, `arrow X1 Y1 X2 Y2`, `highlight X Y W H`, `clear`.
+    A line that does not start with a number ("Circle the total") is prose."""
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    if verb == "clear":
+        return Command("clear", {}, raw, index) if not rest else None
+    tokens = [t for t in re.split(r"[\s,]+", rest) if t]
+    if not tokens or not re.match(_NUM, tokens[0]):
+        return None
+    n = {"circle": 3, "arrow": 4, "highlight": 4}[verb]
+    v = _nums(tokens, n)
+    if v is None or len(tokens) != n:
+        return bad({"circle": "circle needs X Y R", "arrow": "arrow needs X1 Y1 X2 Y2",
+                    "highlight": "highlight needs X Y W H"}[verb])
+    if verb == "circle":
+        if not in_bounds(v[0], v[1]):
+            return bad(f"circle centre {v[0]},{v[1]} outside screenshot")
+        if v[2] <= 0:
+            return bad("circle needs a positive R")
+        return Command("circle", {"x": v[0], "y": v[1], "r": v[2]}, raw, index)
+    if verb == "arrow":
+        if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
+            return bad("arrow point outside screenshot")
+        if (v[0], v[1]) == (v[2], v[3]):
+            return bad("arrow needs two different points")
+        return Command("arrow", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
+    if not in_bounds(v[0], v[1]):
+        return bad(f"highlight corner {v[0]},{v[1]} outside screenshot")
+    if v[2] <= 0 or v[3] <= 0:
+        return bad("highlight needs positive W H")
+    return Command("highlight", {"x": v[0], "y": v[1], "w": v[2], "h": v[3]}, raw, index)
 
 
 def parse_line(line: str, *, width: int | None = None, height: int | None = None, index: int = 0,
@@ -262,8 +340,30 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return x >= 0 and y >= 0
         return 0 <= x < width and 0 <= y < height
 
-    if verb == "focus" or (verb in {"press", "click", "type"} and rest.startswith("#")):
+    if verb == "ink":
+        sub = re.match(r"([A-Za-z_]+)\b(.*)$", rest)
+        if not sub or sub.group(1).lower() not in INK_VERBS:
+            return None if m.group(1)[0].isupper() else bad("ink needs circle, arrow, highlight or clear")
+        verb, rest = sub.group(1).lower(), sub.group(2).strip()
+
+    if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+
+    if verb == "point" and re.match(_NUM, rest):
+        # Guide mode: show a place (the pointer overlay flies there with a label).
+        pm = re.match(rf"({_NUM})[\s,]+({_NUM})(.*)$", rest, re.S)
+        xy = _nums([pm.group(1), pm.group(2)], 2) if pm else None
+        if xy is None:
+            return bad('point needs X Y: point X Y "label"')
+        if not in_bounds(*xy):
+            return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+        label = _label(pm.group(3))
+        if label is None:
+            return bad('point X Y takes an optional quoted label: point X Y "label"')
+        return Command("point_at", {"x": xy[0], "y": xy[1], "label": label}, raw, index)
+
+    if verb in INK_VERBS:
+        return _ink_line(verb, m.group(1), rest, raw, index, in_bounds)
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
@@ -426,25 +526,35 @@ def format_command(cmd: Command) -> str:
         return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
     if cmd.verb == "scroll":
         return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
-    if cmd.verb == "inspect":
-        return f"inspect {a['x']} {a['y']} {a['w']} {a['h']}"
+    if cmd.verb in {"inspect", "highlight"}:
+        return f"{cmd.verb} {a['x']} {a['y']} {a['w']} {a['h']}"
+    if cmd.verb == "point_at":
+        return f"point {a['x']} {a['y']}" + (f" {quote(a['label'])}" if a.get("label") else "")
+    if cmd.verb == "circle":
+        return f"circle {a['x']} {a['y']} {a['r']}"
+    if cmd.verb == "arrow":
+        return f"arrow {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
     return cmd.raw
 
 
 def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
     """Convert a command written on the 0-1000 grid to frame pixels.
 
-    Points and inspect sizes are scaled; scroll amounts (DX DY) stay as they
-    are, since the grammar defines them as an amount to scroll, not a place.
+    Points, inspect and highlight sizes are scaled; a circle's radius is
+    scaled by the mean of the frame's width and height (the grid stretches
+    the two axes differently). Scroll amounts (DX DY) stay as they are, since
+    the grammar defines them as an amount to scroll, not a place.
     """
-    if cmd.verb not in POINTER:
+    if cmd.verb not in COORD_VERBS:
         return cmd
     a = dict(cmd.args)
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
         if kx in a:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
-    if cmd.verb == "inspect":
+    if cmd.verb in {"inspect", "highlight"}:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
+    if cmd.verb == "circle":
+        a["r"] = grid_len_to_px(a["r"], round((width + height) / 2))
     out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
     out.raw = format_command(out)
     return out

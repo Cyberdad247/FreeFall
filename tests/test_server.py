@@ -43,7 +43,7 @@ async def until(ws, kind, **fields):
 
 
 @asynccontextmanager
-async def client(mode="dry-run"):
+async def client(mode="dry-run", **create):
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
@@ -52,6 +52,7 @@ async def client(mode="dry-run"):
                 "session.create",
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
+                **create,
             )
             await until(ws, "session.created", brain="freefall/0.2")
             await until(ws, "computer.label.updated", label="Listening")
@@ -124,20 +125,37 @@ def test_nack_stops_pending_and_requires_fresh_frame():
     asyncio.run(run())
 
 
-def test_held_modifier_needs_separate_confirmation():
+def test_held_modifier_runs_without_confirmation_but_delete_asks():
     async def run():
         async with client("background") as (ws, s):
-            work = asyncio.create_task(s.call("act", lines=["hold cmd", "press q"]))
-            first = await until(ws, "confirm.request")
-            await send(ws, "confirm.reply", confirm_id=first["confirm_id"], approved=True)
-            command = (await until(ws, "computer.commands"))["cmds"][0]
-            assert command["line"] == "hold cmd"
-            await ack(ws, command)
-            second = await until(ws, "confirm.request")
-            assert "held: cmd" in second["summary"]
-            await send(ws, "confirm.reply", confirm_id=second["confirm_id"], approved=False)
-            assert "denied" in (await work)[-1]
+            # Holding keys is not irreversible: no prompt (a prompt would
+            # stall here until the 3 s timeout).
+            lines = ["hold cmd", "press q", "release cmd"]
+            work = asyncio.create_task(s.call("act", lines=lines))
+            for line in lines:
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == line
+                await ack(ws, command)
+            assert all("denied" not in r for r in await work)
             assert not s.held
+            # Deleting still asks, and a no is a no.
+            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            assert "denied" in (await work)[-1]
+
+    asyncio.run(run())
+
+
+def test_confirmations_off_never_asks():
+    async def run():
+        async with client("background", confirmations=False) as (ws, s):
+            assert s.confirmations is False and s.capture_mode == "screen"
+            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            assert command["line"] == "press cmd+delete"
+            await ack(ws, command)
+            assert (await work) == ["press cmd+delete (ok)"]
 
     asyncio.run(run())
 
@@ -151,11 +169,11 @@ def test_consent_confirmation_and_revocation():
             await send(ws, "bad")
             await until(ws, "error")
             await s.call("set_mode", mode="drive")
-            work = asyncio.create_task(s.call("act", lines=["press cmd+q"]))
+            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await work)[0]
-            work = asyncio.create_task(s.call("act", lines=["press cmd+q"]))
+            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
             await until(ws, "confirm.request")
             await send(ws, "client.state", drive_consent=False)
             with pytest.raises(ValueError):
@@ -421,13 +439,13 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     async def run():
         async with client("background") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            work = asyncio.create_task(s.call("act", lines=["press cmd+q"]))
+            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "background" and c["frame_seq"] == 17
             await ack(ws, c)
-            assert (await work) == ["press cmd+q (ok)"]
+            assert (await work) == ["press cmd+delete (ok)"]
             task = s.tasks.add("one")
             await send(ws, "task.dismiss", task_id=task.id)
             await until(ws, "task.updated", state="stopped")

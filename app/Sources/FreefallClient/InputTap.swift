@@ -8,6 +8,8 @@ import FreefallCore
 /// `Freefall.eventTag` and are ignored.
 public final class UserInputTap {
     public var onDecision: ((InputArbiter.Decision, ObservedInput) -> Void)?
+    /// Every Esc the user presses (not ours): stops speech and clears ink.
+    public var onEscape: (() -> Void)?
     /// Whether commands are in flight (user input interrupts only then).
     public var agentBusy: () -> Bool = { false }
     public private(set) var arbiter = InputArbiter()
@@ -53,6 +55,7 @@ public final class UserInputTap {
     /// Feed one event through the arbiter (also used by tests).
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {
+        if input.kind == .keyDown, input.keyCode == 53, !input.isOurs { onEscape?() }
         let d = arbiter.observe(input, agentBusy: agentBusy())
         if d != .ignore { onDecision?(d, input) }
         return d

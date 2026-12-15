@@ -56,7 +56,7 @@ struct OverlayRootView: View {
         let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
         ZStack(alignment: .topLeading) {
             Color.clear
-            ForEach(model.ink) { i in InkView(ink: i, origin: origin) }
+            if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
             if !pose.trail.isEmpty && !Theme.Motion.reduce {
                 Canvas { ctx, _ in
                     for d in pose.trail {
@@ -111,24 +111,75 @@ struct OverlayRootView: View {
     }
 }
 
-struct InkView: View {
-    let ink: BuddyModel.Ink
+/// All ink on one screen, drawn in one canvas. Shapes are clipped to their
+/// `clip` rects (the target app's windows); labels are not, so a label next
+/// to a window edge stays readable.
+struct InkLayer: View {
+    let inks: [BuddyModel.Ink]
     let origin: CGPoint
+    let time: Double
+
     var body: some View {
-        let r = ink.rect.offsetBy(dx: -origin.x, dy: -origin.y)
-        Group {
-            switch ink.shape {
-            case "circle":
-                Circle().stroke(ink.color, lineWidth: 2.5).frame(width: r.width, height: r.height)
-            case "text":
-                Text(ink.text ?? "").font(Theme.Typography.headline).foregroundStyle(ink.color)
-            default:
-                RoundedRectangle(cornerRadius: 6).stroke(ink.color, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .frame(width: r.width, height: r.height)
+        Canvas { ctx, size in
+            for ink in inks {
+                var c = ctx
+                c.opacity = ink.opacity(at: time)
+                let r = ink.rect.offsetBy(dx: -origin.x, dy: -origin.y)
+                if let clip = ink.clip, ink.shape != "label" {
+                    var p = Path()
+                    for w in clip { p.addRect(w.offsetBy(dx: -origin.x, dy: -origin.y)) }
+                    c.clip(to: p)
+                }
+                switch ink.shape {
+                case "circle":
+                    c.stroke(Path(ellipseIn: r), with: .color(ink.color), lineWidth: 3)
+                case "highlight":
+                    let p = Path(roundedRect: r.insetBy(dx: -3, dy: -3), cornerRadius: 6)
+                    c.fill(p, with: .color(ink.color.opacity(0.14)))
+                    c.stroke(p, with: .color(ink.color), lineWidth: 2.5)
+                case "arrow":
+                    guard let e = ink.end else { continue }
+                    Self.arrow(&c, from: r.origin, to: CGPoint(x: e.x - origin.x, y: e.y - origin.y), color: ink.color)
+                case "label":
+                    Self.label(&c, ink.text ?? "", near: r, size: size, color: ink.color)
+                case "text":
+                    c.draw(c.resolve(Text(ink.text ?? "").font(Theme.Typography.headline).foregroundColor(ink.color)),
+                           at: CGPoint(x: r.midX, y: r.midY))
+                default:  // rect (inspect)
+                    c.stroke(Path(roundedRect: r, cornerRadius: 6), with: .color(ink.color),
+                             style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                }
             }
         }
-        .position(x: r.midX, y: r.midY)
         .allowsHitTesting(false)
+    }
+
+    static func arrow(_ c: inout GraphicsContext, from a: CGPoint, to b: CGPoint, color: Color) {
+        let angle = atan2(b.y - a.y, b.x - a.x), head: CGFloat = 14
+        var line = Path()
+        line.move(to: a)
+        line.addLine(to: CGPoint(x: b.x - cos(angle) * head * 0.6, y: b.y - sin(angle) * head * 0.6))
+        c.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+        var tip = Path()
+        tip.move(to: b)
+        tip.addLine(to: CGPoint(x: b.x - cos(angle - .pi / 7) * head, y: b.y - sin(angle - .pi / 7) * head))
+        tip.addLine(to: CGPoint(x: b.x - cos(angle + .pi / 7) * head, y: b.y - sin(angle + .pi / 7) * head))
+        tip.closeSubpath()
+        c.fill(tip, with: .color(color))
+    }
+
+    /// A bubble below the target (above it near the bottom edge), kept on screen.
+    static func label(_ c: inout GraphicsContext, _ text: String, near r: CGRect, size: CGSize, color: Color) {
+        guard !text.isEmpty else { return }
+        let t = c.resolve(Text(text).font(Theme.Typography.headline).foregroundColor(.white))
+        let m = t.measure(in: CGSize(width: 280, height: 60))
+        let w = m.width + 20, h = m.height + 10
+        let below = r.maxY + 10 + h < size.height
+        let x = min(max(8, r.midX - w / 2), size.width - w - 8)
+        let y = below ? r.maxY + 10 : r.minY - 10 - h
+        let box = CGRect(x: x, y: y, width: w, height: h)
+        c.fill(Path(roundedRect: box, cornerRadius: h / 2), with: .color(color))
+        c.draw(t, in: box.insetBy(dx: 10, dy: 5))
     }
 }
 

@@ -410,17 +410,27 @@ def test_session_builds_a_pointer_only_for_a_target_app_client(monkeypatch):
     remote = Session(cfg, ws=object())
     assert remote.pointer() is None  # no target app
     remote.target_app = "FixtureApp"
+    assert remote.pointer() is None  # whole-screen capture: never the pointer lane
+    remote.capture_mode = "app"  # Private mode: only the app's windows
     assert isinstance(remote.pointer(), DexterPointer)
     remote.cfg = Config()
     assert remote.pointer() is None  # off by default
 
-    async def create(target):
+    async def create(target, **extra):
         s = Session(cfg, ws=None)
         s.ws = None
-        await s.create({"modes": ["dry-run"], "target_app": target})
+        s.local = False
+        await s.create({"modes": ["dry-run"], "target_app": target, **extra})
         return s
 
     assert asyncio.run(create("FixtureApp")).target_app == "FixtureApp"
+    # A client from before capture modes limited capture to its target app.
+    assert asyncio.run(create("FixtureApp")).private_capture
+    assert asyncio.run(create("FixtureApp", capture="app")).private_capture
+    assert not asyncio.run(create("FixtureApp", capture="screen")).private_capture
+    assert asyncio.run(create(None)).capture_mode == "screen"
+    with pytest.raises(ValueError):
+        asyncio.run(create("FixtureApp", capture="everything"))
     assert asyncio.run(create("")).target_app is None  # no target app: no pointer
     for bad in (5, "x" * 300, "a\nb"):
         with pytest.raises(ValueError):

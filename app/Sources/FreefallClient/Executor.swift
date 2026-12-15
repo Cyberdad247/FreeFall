@@ -21,6 +21,9 @@ public struct ExecOutcome: Sendable {
     /// For the user only (client log, pill), never sent to the brain: may
     /// name other apps, e.g. "Blocked by Slack".
     public var localNote: String?
+    /// `point #N`: the element's frame now (global points), for the overlay.
+    /// Local only, never sent.
+    public var area: CGRect?
 
     public init(ok: Bool, error: String? = nil, via: String, postedAt: Double? = nil, observed: [String: String] = [:],
                 planned: [OSEvent] = [], cursor: CGPoint? = nil)
@@ -67,6 +70,10 @@ public final class Executor {
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
     var lastFocused: AXNode?
+    /// Drive mode with a target app refuses clicks that would land on another
+    /// app's window. Sessions set this from the capture mode: on in Private
+    /// mode, off when the whole screen is shared (the agent may act on any window).
+    public var restrictClicksToTarget = true
     /// Drive mode with a target app: every on-screen window that can take the
     /// click now, front to back, marked when the target owns it; nil when the
     /// target is not running. Replaceable in tests.
@@ -130,17 +137,21 @@ public final class Executor {
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
         self.targetApp = targetApp
-        self.poster = poster ?? (mode == .dryRun ? RecordingPoster() : CGEventPoster())
+        // Dry-run and Guide never get a poster that can reach the OS.
+        self.poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
         self.clock = clock
     }
 
     public var inputBackend: String {
         switch mode {
-        case .dryRun: return "none"
+        case .dryRun, .guide: return "none"
         case .background: return "ax+pid"
         case .drive: return "cgevent"
         }
     }
+
+    /// Guide mode's refusal, for every command that is not guide-safe.
+    public static let guideRefusal = "guide_mode: Guide never acts; point, circle or say instead"
 
     // MARK: - Target resolution
 
@@ -157,6 +168,10 @@ public final class Executor {
     // MARK: - Execute
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {
+        // Guide never acts: refused before planning, so nothing is posted or held.
+        if mode == .guide && !cmd.isGuideSafe {
+            return ExecOutcome(ok: false, error: Self.guideRefusal, via: "none")
+        }
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
@@ -171,7 +186,14 @@ public final class Executor {
         let cursor: CGPoint? = cmd.point.flatMap { p in
             mapping.map { m in let g = m.toGlobal(Double(p.x), Double(p.y)); return CGPoint(x: g.x, y: g.y) }
         }
+        if cmd.isShow {  // points and ink: the overlay draws them, in every mode
+            return ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), cursor: cursor)
+        }
         switch mode {
+        case .guide:
+            // Only guide-safe commands get here, and they plan no input
+            // (a wait plans a sleep, which the session runs off this queue).
+            return ExecOutcome(ok: true, via: "noop", postedAt: clock.now(), cursor: cursor)
         case .dryRun:
             held = planHeld
             for e in planned { try? poster.post(e, to: .system) }
@@ -179,7 +201,7 @@ public final class Executor {
                                planned: planned, cursor: cursor)
         case .drive:
             // A release without a point (`release_mouse`) always goes through.
-            if targetApp != nil, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
+            if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
                 // refuse any where that is not the target app's.
                 guard let stack = windowStack() else {
@@ -401,6 +423,8 @@ public final class Executor {
     /// brain gets back is the kind (app or folder), never another app's name.
     func open(_ name: String) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        // execute() refuses this first in Guide; kept here too so no path opens an app.
+        if mode == .guide { return fail(Self.guideRefusal) }
         guard let target = resolveOpen(name) else { return fail("open_not_found") }
         let kind: String
         switch target {
@@ -431,13 +455,20 @@ public final class Executor {
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
+        if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
         guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
         guard let now else { return fail("stale_target", "element gone") }
-        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
         let center = now.center.map { CGPoint(x: $0.x, y: $0.y) }
+        if case .pointElement = cmd {
+            // Re-read and checked like any element line; then only shown.
+            var out = ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: node.summary, cursor: center)
+            if now.frame.count == 4 { out.area = CGRect(x: now.frame[0], y: now.frame[1], width: now.frame[2], height: now.frame[3]) }
+            return out
+        }
+        if case .focusElement = cmd {} else if !now.enabled { return fail("element_disabled") }
         if mode == .dryRun {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: node.summary, cursor: center)
         }
@@ -536,7 +567,7 @@ public final class Executor {
         guard !names.isEmpty else { return [] }
         let evs = EventPlanner.releaseAll(&held)
         switch mode {
-        case .dryRun: break
+        case .dryRun, .guide: break
         case .drive: for e in evs { try? poster.post(e, to: .system) }
         case .background:
             if let pid = lastPID { for e in evs { try? poster.post(e, to: .process(pid)) } }

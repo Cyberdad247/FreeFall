@@ -155,7 +155,13 @@ def test_gate_sees_what_an_element_is():
         g = SafetyGate(None)
         await g.check(parse_line("hold shift"), None, "")
         for line in ("focus #1", "press #2", 'type #1 "x"'):
-            assert (await verdict(line, g)).action == "confirm"  # held input: ask first
+            assert (await verdict(line, g)).action == "allow"  # held input alone no longer asks
+        assert (await verdict("press #3", g)).action == "confirm"  # a send still does
+        # With an element the offline check knows the target: pressing Search
+        # in a send task runs, pressing Send asks.
+        send_task = "Task: send the email to Bob"
+        assert (await SafetyGate(None).check(parse_line("press #2", elements=t), None, send_task)).action == "allow"
+        assert (await SafetyGate(None).check(parse_line("press #3", elements=t), None, send_task)).action == "confirm"
         assert describe_command(parse_line("press #3", elements=t)) == 'press #3 (button "Send")'
 
     asyncio.run(run())
@@ -186,12 +192,12 @@ def test_risk_question_marks_element_text_as_untrusted():
 
 # ----------------------------------------------------------------- server
 @asynccontextmanager
-async def client(mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None):
+async def client(mode="background", target="FixtureApp", decider="local", script=None, monkeypatch=None, modes=None):
     hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
     with TemporaryDirectory(dir="/tmp") as tmp:
         path = tmp + "/ws"
         async with unix_serve(hub.websocket, path), unix_connect(path, uri="ws://localhost/v1/session") as ws:
-            create = dict(mode=mode, modes=["dry-run", "background", "drive"])
+            create = dict(mode=mode, modes=modes or ["dry-run", "background", "drive", mode])
             if target:
                 create["target_app"] = target
             await send(ws, "session.create", **create)

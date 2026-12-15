@@ -63,6 +63,9 @@ public final class BuddyModel: ObservableObject {
         }
     }
 
+    /// A drawing on the overlay. Shapes: circle, rect (inspect), highlight,
+    /// arrow (from `rect.origin` to `end`), label (a bubble next to `rect`),
+    /// text. Fades out over its last `fade` seconds.
     public struct Ink: Identifiable, Equatable {
         public var id = UUID()
         public var shape: String
@@ -70,7 +73,21 @@ public final class BuddyModel: ObservableObject {
         public var color: Color
         public var until: Double
         public var text: String?
+        /// Arrow head, global points.
+        public var end: CGPoint?
+        /// Draw only inside these rects (the target app's windows, global
+        /// points); nil draws anywhere.
+        public var clip: [CGRect]?
+        public var fade: Double = 0.8
+
+        public func opacity(at t: Double) -> Double {
+            guard fade > 0 else { return t < until ? 1 : 0 }
+            return max(0, min(1, (until - t) / fade))
+        }
     }
+
+    /// How long Guide ink and points stay up (seconds), fading at the end.
+    public static let guideInkSeconds = 6.0
 
     @Published public var state: BuddyState = .idle
     @Published public var labelText: String = ""
@@ -161,11 +178,32 @@ public final class BuddyModel: ObservableObject {
 
     public func setMicLevel(_ level: Double) { rawLevel = min(1, max(0, level)) }
 
-    public func draw(_ i: Ink) { ink.append(i) }
+    public func draw(_ i: Ink) {
+        ink.append(i)
+        if ink.count > 24 { ink.removeFirst(ink.count - 24) }
+    }
+
+    /// `clear`, and Esc: every drawing goes at once.
+    public func clearInk() {
+        if !ink.isEmpty { ink.removeAll() }
+        holdUntil = nil
+    }
+
+    /// While set and in the future, the companion stays where it landed
+    /// instead of following the pointer (a Guide point).
+    public private(set) var holdUntil: Double?
+
+    /// Guide: fly to a target and stay there for `hold` seconds. The user's
+    /// real pointer never moves: only the overlay does.
+    public func point(to target: CGPoint, hold: Double = BuddyModel.guideInkSeconds) {
+        fly(to: target)
+        holdUntil = Self.now + hold + (flight?.duration ?? 0)
+    }
 
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
     public func fly(to target: CGPoint, then: (() -> Void)? = nil) {
         let t = Self.now
+        holdUntil = nil
         if Theme.Motion.reduce {
             pose.tip = target
             flight = nil
@@ -210,7 +248,7 @@ public final class BuddyModel: ObservableObject {
                 p.scale = 1
                 clickRipple(at: f.end)
             }
-        } else if followPointer && state != .working && state != .waiting {
+        } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
             let k = 120.0, damp = 2 * sqrt(k) * 0.72
@@ -242,6 +280,7 @@ public final class BuddyModel: ObservableObject {
         if let b = bubble, b.expired(at: t) { bubble = nil }
         if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
+        if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }
         if let b = burstStart, t - b > 0.7 { burstStart = nil }
         pose = p

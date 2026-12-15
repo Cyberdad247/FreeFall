@@ -37,8 +37,8 @@ BUTTON="$("$FREEFALL_CLIENT" locate --app FixtureApp --id search-button --in-app
 echo "   search-field at frame px $FIELD, search-button at $BUTTON"
 FRONT_BEFORE="$(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true')"
 
-echo "== freefall-client connect --mode background --target-app FixtureApp"
-"$FREEFALL_CLIENT" connect --brain ws://127.0.0.1:8765 --mode background --target-app FixtureApp --confirm yes --once 40 \
+echo "== freefall-client connect --mode background --target-app FixtureApp --capture app (Private mode)"
+"$FREEFALL_CLIENT" connect --brain ws://127.0.0.1:8765 --mode background --target-app FixtureApp --capture app --confirm yes --once 40 \
   >"$LOG/freefall-client.log" 2>&1 &
 CLIENTPID=$!
 sleep 4

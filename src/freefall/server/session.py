@@ -25,7 +25,8 @@ from ..types import Frame
 from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
-MODES = {"dry-run", "background", "drive"}
+MODES = {"dry-run", "background", "drive", "guide"}
+GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 
 
 class NoModel:
@@ -76,10 +77,14 @@ class Session:
         self.transcription = None
         self.display = 0
         self.live = None
-        # Set from session.create when the client limits itself to one app
-        # (frames masked and cropped to its windows). The pointer lane needs
-        # it: it must never see the whole display.
+        # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
+        # What the client's frames show: "screen" (the whole display, the
+        # default) or "app" (Private mode: only target_app's windows, masked
+        # and cropped). The pointer lane needs "app": it never sees the whole
+        # display.
+        self.capture_mode = "screen"
+        self.confirmations = getattr(cfg, "confirmations", True)
         self.last_error = None
         self.capabilities = set()
         self.acted = []  # (t, verb, line) for every acknowledged mutating command
@@ -88,6 +93,7 @@ class Session:
         self.ax_windows = []  # target window rects from the last ax.result, frame px
         self.ax_frame = None  # [w, h] of the frame those rects belong to
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
+        self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.guard_refresh = None
         self.guard_stopped = False
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -149,11 +155,12 @@ class Session:
             raise ValueError("drive requires explicit app consent")
 
     def scripted_ok(self, mode):
-        """May a scripted model (fake:) send input in `mode`? Dry-run always.
-        Otherwise only background mode for a client that limits capture and
-        input to one declared app (`target_app`, e.g. FixtureApp in tests
-        and benches): events then go to that app's pid and nowhere else."""
-        return mode == "dry-run" or (mode == "background" and bool(self.target_app) and not self.local)
+        """May a scripted model (fake:) send input in `mode`? Dry-run and
+        Guide always (Guide never sends input). Otherwise only background
+        mode for a client that limits capture and input to one declared app
+        (`target_app`, e.g. FixtureApp in tests and benches): events then go
+        to that app's pid and nowhere else."""
+        return mode in ("dry-run", "guide") or (mode == "background" and bool(self.target_app) and not self.local)
 
     async def create(self, data):
         modes = data.get("modes", [])
@@ -176,6 +183,14 @@ class Session:
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
             raise ValueError("invalid target_app")
         self.target_app = target if isinstance(target, str) and target.strip() else None
+        capture = data.get("capture")
+        if capture is not None and capture not in ("screen", "app"):
+            raise ValueError("invalid capture")
+        # Clients from before capture modes limited capture to the target app.
+        # ("app" without a target app: the client captures nothing.)
+        self.capture_mode = capture or ("app" if self.target_app else "screen")
+        if data.get("confirmations") is False:
+            self.confirmations = False
         await self.emit(
             "session.created",
             session=self.id,
@@ -363,12 +378,16 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
-    def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app.
+    @property
+    def private_capture(self):
+        """Frames show only the target app's windows (Private mode)."""
+        return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
-        A local session captures the whole display, so it never gets one.
+    def pointer(self):
+        """The pointer lane, only for a remote client capturing one target app
+        (Private mode). Screen capture and local sessions never get one.
         """
-        if not self.cfg.pointer or self.local or not self.target_app:
+        if not self.cfg.pointer or not self.private_capture:
             return None
         from ..point import get_pointer
 
@@ -387,6 +406,7 @@ class Session:
                 decision = None  # no key yet: the gate's offline checker answers
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
+        guide = self.mode == "guide"
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -396,7 +416,7 @@ class Session:
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda _: None,
-            pointer=self.pointer(),
+            pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,
             telemetry=self.telemetry,
             config=BrainConfig(
@@ -407,10 +427,15 @@ class Session:
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
+                guide=guide,
             ),
         )
         if self.state:
             b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+        if guide and self.guide_history:
+            b.hints.append("Earlier in this conversation (oldest first):\n" + "\n".join(
+                f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:]
+            ))
         return b
 
     def idle(self):
@@ -461,6 +486,10 @@ class Session:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
                 result = await b.run(t.title)
+            if b.cfg.guide:
+                shown = "; ".join(b.confirmed)
+                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                del self.guide_history[:-GUIDE_HISTORY]
             self.tasks.note(result.summary or result.status, t.id)
             if result.status != "done":
                 self.stopped.add(t.id)
@@ -488,6 +517,7 @@ class Session:
         "off_target_app": "this session only acts in its target app",
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
+        "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
     }
 
     def start_instant(self, text, intent, mode=None, decider=None):
@@ -526,7 +556,7 @@ class Session:
             if failed or len(b.timings) < len(lines):
                 self.stopped.add(t.id)
                 why = failed[0].extra.get("error") if failed and failed[0].extra.get("error") else (
-                    "blocked by the safety gate" if failed else "stopped")
+                    "guide_mode" if failed and b.cfg.guide else "blocked by the safety gate" if failed else "stopped")
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
         except instant.InstantError as exc:

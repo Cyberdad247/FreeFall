@@ -11,6 +11,10 @@ import Foundation
 ///     press #N | click #N    type #N "text"    focus #N   (element N of the
 ///                                                         ax.elements table)
 ///     open "Safari" | open "Downloads"   (open an app or a folder, see OpenTarget)
+///     point X Y ["label"] | point #N ["label"]           (show, never act)
+///     circle X Y R    arrow X1 Y1 X2 Y2    highlight X Y W H    clear
+///                                                         (overlay ink; `ink `
+///                                                          prefix accepted)
 ///
 /// Lenient like the Python parser: bullets, numbering, backticks, commas,
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
@@ -40,14 +44,44 @@ public enum Command: Equatable, Sendable {
     case pressElement(n: Int)
     case typeElement(n: Int, text: String)
     case focusElement(n: Int)
-    /// Open (or bring forward) an app, or open a folder, by name. No OS events.
+    /// Open (or bring forward) an app, or open a folder, by name. No OS events,
+    /// but it acts: refused in Guide.
     case open(target: String)
+    /// Guide: fly the pointer overlay to a place and show a label. Never acts.
+    case pointAt(x: Int, y: Int, label: String)
+    case pointElement(n: Int, label: String)
+    /// Overlay ink. Never acts.
+    case circle(x: Int, y: Int, r: Int)
+    case arrow(x1: Int, y1: Int, x2: Int, y2: Int)
+    case highlight(x: Int, y: Int, w: Int, h: Int)
+    case clearInk
 
     /// The element id for element commands.
     public var element: Int? {
         switch self {
-        case .pressElement(let n), .typeElement(let n, _), .focusElement(let n): return n
+        case .pressElement(let n), .typeElement(let n, _), .focusElement(let n), .pointElement(let n, _): return n
         default: return nil
+        }
+    }
+
+    /// What Guide mode lets through: speech, notes, waits, a look, points and
+    /// ink. Everything else would post input or change the app and is refused
+    /// there. A case added later is refused until it is listed here.
+    public var isGuideSafe: Bool {
+        switch self {
+        case .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .wait, .inspect,
+             .pointAt, .pointElement, .circle, .arrow, .highlight, .clearInk:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Point and ink lines: drawn on the overlay, nothing else.
+    public var isShow: Bool {
+        switch self {
+        case .pointAt, .pointElement, .circle, .arrow, .highlight, .clearInk: return true
+        default: return false
         }
     }
 
@@ -72,6 +106,11 @@ public enum Command: Equatable, Sendable {
         case .typeElement: return "type"
         case .focusElement: return "focus"
         case .open: return "open"
+        case .pointAt, .pointElement: return "point"
+        case .circle: return "circle"
+        case .arrow: return "arrow"
+        case .highlight: return "highlight"
+        case .clearInk: return "clear"
         }
     }
 
@@ -85,6 +124,7 @@ public enum Command: Equatable, Sendable {
             return (x, y)
         case .drag(let x1, let y1, _, _): return (x1, y1)
         case .inspect(let x, let y, let w, let h): return (x + w / 2, y + h / 2)
+        case .pointAt(let x, let y, _): return (x, y)
         default: return nil
         }
     }
@@ -104,12 +144,14 @@ public struct ParsedLine: Equatable, Sendable {
 public enum CommandParser {
     public static let maxWaitMs = 10_000
     public static let maxTypeChars = 2_000
-    static let verbs: Set<String> = [
+    static let inkVerbs: Set<String> = ["circle", "arrow", "highlight", "clear"]
+    static let verbs: Set<String> = Set([
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note", "focus", "open",
-    ]
+        "wait", "inspect", "say", "done", "task", "note", "focus", "open", "point", "ink",
+    ]).union(inkVerbs)
     public static let maxElementID = 100_000
     public static let maxOpenChars = 200
+    public static let maxLabelChars = 120
     static let verbAliases: [String: String] = [
         "doubleclick": "double", "double_click": "double", "dblclick": "double",
         "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
@@ -185,11 +227,11 @@ public enum CommandParser {
         if s.isEmpty || s.hasPrefix("#") || s.hasPrefix("//") { return nil }
         guard let vr = s.range(of: #"^[A-Za-z_]+"#, options: .regularExpression) else { return nil }
         let verbWord = String(s[vr])
-        let rest = String(s[vr.upperBound...]).trimmingCharacters(in: .whitespaces)
+        var rest = String(s[vr.upperBound...]).trimmingCharacters(in: .whitespaces)
         // \b after verb: next char must not be a word char
         if let next = s[vr.upperBound...].first, next.isNumber { return nil }
         let verbRaw = verbWord.lowercased()
-        let verb = verbAliases[verbRaw] ?? verbRaw
+        var verb = verbAliases[verbRaw] ?? verbRaw
         guard verbs.contains(verb) else { return nil }
 
         func ok(_ c: Command) -> ParsedLine { ParsedLine(raw: s, index: index, result: .command(c)) }
@@ -199,8 +241,38 @@ public enum CommandParser {
             return x >= 0 && x < w && y >= 0 && y < h
         }
 
-        if verb == "focus" || (["press", "click", "type"].contains(verb) && rest.hasPrefix("#")) {
+        if verb == "ink" {
+            guard let sr = rest.range(of: #"^[A-Za-z_]+"#, options: .regularExpression),
+                  inkVerbs.contains(rest[sr].lowercased()),
+                  rest[sr.upperBound...].first.map({ !$0.isNumber && !$0.isLetter }) ?? true
+            else {
+                return verbWord.first?.isUppercase == true ? nil : bad("ink needs circle, arrow, highlight or clear")
+            }
+            verb = rest[sr].lowercased()
+            rest = String(rest[sr.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+
+        if verb == "focus" || (["press", "click", "type", "point"].contains(verb) && rest.hasPrefix("#")) {
             return element(verb: verb, verbRaw: verbRaw, verbWord: verbWord, rest: rest, ok: ok, bad: bad)
+        }
+
+        if verb == "point" {
+            // `point X Y "label"`. The brain's pointer lane (`point "..."`)
+            // never reaches the client.
+            guard let m = rest.range(of: #"^-?\d+(?:\.\d+)?[\s,]+-?\d+(?:\.\d+)?"#, options: .regularExpression) else {
+                return verbWord.first?.isUppercase == true ? nil : bad("point needs X Y or #N")
+            }
+            let parts = rest[m].split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\t" }).map(String.init)
+            guard let xy = nums(parts, 2) else { return bad("point needs X Y") }
+            if !inBounds(xy[0], xy[1]) { return bad("point \(xy[0]),\(xy[1]) outside screenshot") }
+            guard let label = label(String(rest[m.upperBound...])) else {
+                return bad("point X Y takes an optional quoted label: point X Y \"label\"")
+            }
+            return ok(.pointAt(x: xy[0], y: xy[1], label: label))
+        }
+
+        if inkVerbs.contains(verb) {
+            return ink(verb: verb, rest: rest, inBounds: inBounds, ok: ok, bad: bad)
         }
 
         if stringVerbs.contains(verb) {
@@ -306,7 +378,47 @@ public enum CommandParser {
 }
 
 extension CommandParser {
-    /// `press #N`, `click #N`, `type #N "text"`, `focus #N` (mirror of `_element_line`).
+    /// An optional quoted label after a point (mirror of `_label`): "" when
+    /// absent, nil when the tail is not one short quoted string.
+    static func label(_ raw: String) -> String? {
+        var tail = raw.trimmingCharacters(in: .whitespaces)
+        if tail.hasPrefix(":") { tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces) }
+        if tail.isEmpty { return "" }
+        guard tail.count >= 2, let f = tail.first, f == "\"" || f == "'", tail.last == f else { return nil }
+        let text = unquote(tail).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard text.count <= maxLabelChars, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else { return nil }
+        return text
+    }
+
+    /// `circle X Y R`, `arrow X1 Y1 X2 Y2`, `highlight X Y W H`, `clear`
+    /// (mirror of `_ink_line`). A line that does not start with a number is prose.
+    static func ink(verb: String, rest: String, inBounds: (Int, Int) -> Bool,
+                    ok: (Command) -> ParsedLine, bad: (String) -> ParsedLine) -> ParsedLine? {
+        if verb == "clear" { return rest.isEmpty ? ok(.clearInk) : nil }
+        let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\t" }).map(String.init)
+        guard let first = tokens.first, first.range(of: #"^-?\d"#, options: .regularExpression) != nil else { return nil }
+        let n = verb == "circle" ? 3 : 4
+        guard tokens.count == n, let v = nums(tokens, n) else {
+            return bad(["circle": "circle needs X Y R", "arrow": "arrow needs X1 Y1 X2 Y2", "highlight": "highlight needs X Y W H"][verb]!)
+        }
+        switch verb {
+        case "circle":
+            if !inBounds(v[0], v[1]) { return bad("circle centre \(v[0]),\(v[1]) outside screenshot") }
+            if v[2] <= 0 { return bad("circle needs a positive R") }
+            return ok(.circle(x: v[0], y: v[1], r: v[2]))
+        case "arrow":
+            if !(inBounds(v[0], v[1]) && inBounds(v[2], v[3])) { return bad("arrow point outside screenshot") }
+            if v[0] == v[2] && v[1] == v[3] { return bad("arrow needs two different points") }
+            return ok(.arrow(x1: v[0], y1: v[1], x2: v[2], y2: v[3]))
+        default:
+            if !inBounds(v[0], v[1]) { return bad("highlight corner \(v[0]),\(v[1]) outside screenshot") }
+            if v[2] <= 0 || v[3] <= 0 { return bad("highlight needs positive W H") }
+            return ok(.highlight(x: v[0], y: v[1], w: v[2], h: v[3]))
+        }
+    }
+
+    /// `press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N` (mirror of `_element_line`).
     static func element(verb: String, verbRaw: String, verbWord: String, rest: String,
                         ok: (Command) -> ParsedLine, bad: (String) -> ParsedLine) -> ParsedLine? {
         guard let m = rest.range(of: #"^#(\d{1,6})\b"#, options: .regularExpression),
@@ -317,6 +429,9 @@ extension CommandParser {
         guard (1...maxElementID).contains(n) else { return bad("no element #\(n) in the table") }
         var tail = String(rest[m.upperBound...]).trimmingCharacters(in: .whitespaces)
         switch verb {
+        case "point":
+            guard let l = label(tail) else { return bad("point #N takes an optional quoted label: point #N \"label\"") }
+            return ok(.pointElement(n: n, label: l))
         case "press", "click":
             if verbRaw == "rightclick" || verbRaw == "right_click" || !tail.isEmpty {
                 return bad("press #N takes no options; use coordinates for right or multiple clicks")

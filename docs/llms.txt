@@ -14,7 +14,7 @@ License: MIT
 - Background mode: acts inside an app without moving your mouse pointer, so you can keep working.
 - MCP server: other agents (Claude Code, Codex, Cursor) can drive it.
 - Safety: checks enforced in code on your Mac, including a confirmation before sending messages, deleting, buying or paying. Press Esc twice to stop everything.
-- Privacy: it tells you what it sends and to which model; you can limit capture to the one app you pick. No telemetry.
+- Privacy: it streams the whole screen to the model you pick by default and says so before the first frame and in the menu bar; Private mode limits capture to the one app you pick. No telemetry.
 - Quality: over 300 automated tests; dependencies pinned to exact versions.
 - Traction: 1,100+ GitHub stars and 170+ forks in its first day; 50+ community pull requests; the launch post on X passed 330,000 views.
 - Origin: built in about 30 minutes on the night OpenAI Skydive launched, using Skydive itself.

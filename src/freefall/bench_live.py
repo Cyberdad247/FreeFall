@@ -209,7 +209,7 @@ class Bench:
         fh = log_path.open("w")
         proc = await asyncio.create_subprocess_exec(
             str(self.freefall), "connect", "--brain", f"ws://127.0.0.1:{self.port}", "--mode", "background",
-            "--target-app", "FixtureApp", "--confirm", "yes", "--fps", "4",
+            "--target-app", "FixtureApp", "--capture", "app", "--confirm", "yes", "--fps", "4",
             stdout=fh, stderr=subprocess.STDOUT,
         )
         for _ in range(100):

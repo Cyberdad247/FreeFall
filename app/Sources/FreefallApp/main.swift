@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
     var labelObserver: Any?
+    var indicatorObserver: Any?
+    var listeningObserver: Any?
 
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
     /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
@@ -64,7 +66,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.show()
         labelObserver = state.$label.sink { [weak self] s in
             self?.statusItem?.button?.image = StatusIcon.image(running: s != .idle)
-            self?.statusItem?.button?.setAccessibilityLabel(s == .idle ? "Freefall" : "Freefall, \(s.word)")
+            DispatchQueue.main.async { self?.refreshIndicator() }  // after the new label is set
+        }
+        // While connected, frames stream: the menu bar says what goes where.
+        indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp).sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshIndicator() }
+        }
+        listeningObserver = state.$listening.sink { [weak self] _ in DispatchQueue.main.async { self?.refreshIndicator() } }
+        state.showDisclosure = { [weak self] in
+            guard let self, self.windows["onboarding"]?.isVisible != true else { return }
+            self.show("disclosure")
         }
 
         hotkey = Hotkey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey),
@@ -76,6 +87,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.brain.stop()  // only stops a brain this app started
+    }
+
+    /// "Screen → OpenAI" next to the icon while frames stream, with the full
+    /// sentence as tooltip and accessibility label; the bare icon otherwise.
+    func refreshIndicator() {
+        guard let item = statusItem, let b = item.button else { return }
+        let word = state.label == .idle ? "" : ", \(state.label.word)"
+        if state.status == .connected {
+            item.length = NSStatusItem.variableLength
+            b.imagePosition = .imageLeading
+            b.title = " " + state.menuBarTitle
+            b.toolTip = "\(state.sendingText). Hold \(Freefall.talkShortcut) to talk."
+            b.setAccessibilityLabel("Freefall\(word). \(state.sendingText)")
+        } else {
+            item.length = NSStatusItem.squareLength
+            b.title = ""
+            b.imagePosition = .imageOnly
+            b.toolTip = "Freefall: hold \(Freefall.talkShortcut) to talk. Not sending anything."
+            b.setAccessibilityLabel("Freefall\(word)")
+        }
     }
 
     @objc func togglePopover() {
@@ -92,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let w = AppWindows.make(name, state: state) { [weak self] in
             self?.windows[name]?.close()
-            self?.state.connect()
+            if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
         }
         w.isReleasedWhenClosed = false
         w.center()
@@ -119,6 +150,9 @@ enum AppWindows {
             view = AnyView(HistoryView(state: state))
             title = "History"
             style.insert(.fullSizeContentView)
+        case "disclosure":
+            view = AnyView(DisclosureView(state: state, done: onboardingDone))
+            title = "What Freefall sends"
         default:
             view = AnyView(PopoverView(state: state).background(.regularMaterial))
         }

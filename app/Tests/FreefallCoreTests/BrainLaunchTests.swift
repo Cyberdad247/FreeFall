@@ -54,10 +54,12 @@ import Testing
     }
 
     @Test func demoModelAlwaysGetsADryRun() {
-        // Demo picked with Drive allowed: the scripted click and typing must stay a dry run.
+        // Demo picked with Drive allowed: the scripted click and typing must stay a dry run
+        // (or Guide, which never acts and refuses those lines in the executor).
         for requested in InputMode.allCases {
             for consent in [false, true] {
-                #expect(BrainLaunch.effectiveMode(requested: requested, provider: "Demo", driveConsent: consent) == .dryRun)
+                #expect(BrainLaunch.effectiveMode(requested: requested, provider: "Demo", driveConsent: consent)
+                        == (requested == .guide ? .guide : .dryRun))
             }
         }
         #expect(BrainLaunch.provider(named: "Demo").scripted)

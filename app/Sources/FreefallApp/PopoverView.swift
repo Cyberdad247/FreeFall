@@ -15,6 +15,9 @@ struct PopoverView: View {
             if let note = state.brainNote, state.status != .connected {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }
+            if state.status == .connected {
+                sending.padding(.horizontal, 14).padding(.bottom, 10)
+            }
             askField.padding(.horizontal, 14)
             talkHint.padding(.horizontal, 14).padding(.top, 6)
             mode.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
@@ -55,6 +58,16 @@ struct PopoverView: View {
                 .textSelection(.enabled)
             Spacer(minLength: 0)
             if failed { Button("Retry") { state.connect() }.buttonStyle(LinkButton()) }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// What streams, and to whom, while connected.
+    var sending: some View {
+        HStack(spacing: 6) {
+            Circle().fill(P.canopy).frame(width: 6, height: 6)
+            Text(state.sendingText).font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
+            Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
     }
@@ -140,8 +153,8 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 7) {
             liveToggle.padding(.bottom, 3)
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
-            Text(BrainLaunch.provider(named: state.provider).scripted
-                 ? "The Demo model always runs as a dry run: it plans and clicks nothing."
+            Text(BrainLaunch.provider(named: state.provider).scripted && state.mode != .guide
+                 ? "The Demo model always runs as a dry run (or Guide): it plans and clicks nothing."
                  : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
                 .animation(Theme.Motion.snappy, value: state.mode)
         }

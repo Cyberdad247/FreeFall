@@ -8,7 +8,7 @@ lines that the caller dispatches through the safety gate and the client.
 
 Privacy: frames come only from the session ring, which the client fills with
 target-app frames masked to that app's windows. The session never builds a
-pointer without a target app. An optional guard box refuses any frame lit
+pointer outside Private mode (whole-screen capture). An optional guard box refuses any frame lit
 outside it before it leaves the brain.
 
 The cursor Dexter sees is virtual: the last point this lane commanded. In

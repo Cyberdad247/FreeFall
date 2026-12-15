@@ -56,16 +56,49 @@ focus #N                  (focus element #N)
 """
 
 
-def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False) -> str:
+GUIDE_PROMPT = """You are Freefall in Guide mode: a patient buddy who shows the user how to do things on their Mac. In this mode you never operate the computer. You explain, point and draw; the user does the clicking and typing. Click, key, typing and focus lines are refused.
+
+Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
+
+Commands (coordinates are pixels in the attached screenshot, origin top-left):
+say "short answer"        (spoken aloud: one or two short, plain sentences)
+point X Y "label"         (the pointer overlay flies to X Y and shows the label; the user's own pointer does not move)
+circle X Y R              (draw a circle of radius R around X Y)
+arrow X1 Y1 X2 Y2         (draw an arrow from the first point to the second)
+highlight X Y W H         (outline a rectangle)
+clear                     (erase your drawings)
+inspect X Y W H           (zoom into a region; you get it next turn, then answer)
+note "text"               (remember something for follow-up questions)
+
+How to answer:
+- Start with say: answer the question in plain words. Then show where with point, and circle, arrow or highlight when it helps.
+- Then stop and wait. The user acts and may ask a follow-up; earlier questions and your answers are listed in the context.
+- Point at one thing per line, at most three, in the order the user should use them. Labels are 1-5 words.
+- Point at the centre of the target. Never guess coordinates outside the screenshot.
+- If what the user asks about is not on screen, say so and say where to look.
+"""
+
+GUIDE_ELEMENT_PROMPT = """
+Element ids (this turn lists the app's accessibility elements as #N):
+point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
+"""
+
+
+def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False, guide: bool = False) -> str:
     """The planner prompt in the coordinate space the model writes.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     elements: add the element commands (only when this turn has a table).
+    guide: the teaching prompt (Guide mode): say, point and ink only.
     """
-    prompt = SYSTEM_PROMPT
+    prompt = GUIDE_PROMPT if guide else SYSTEM_PROMPT
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+        if guide:
+            prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
+    if guide:
+        return prompt + (GUIDE_ELEMENT_PROMPT if elements else "")
     return prompt + (ELEMENT_PROMPT if elements else "") + (POINT_PROMPT if pointer else "")
 
 
@@ -87,10 +120,11 @@ def build_context(
     space: str = "pixels",
     elements: list[str] | None = None,
     elements_truncated: bool = False,
+    guide: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
-    lines = [f"Task: {task}"]
+    lines = [f"{'User asks' if guide else 'Task'}: {task}"]
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
     if tasks_summary and tasks_summary != "none":
@@ -120,7 +154,12 @@ def build_context(
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:
         lines.append(h)
-    if dry_run:
+    if guide:
+        lines.append(
+            "Mode: guide. Nothing you write is executed in the app: answer, point and draw, then stop. "
+            "The user does the steps."
+        )
+    elif dry_run:
         lines.append(
             "Mode: dry-run. Commands are recorded, not executed, so the screenshot keeps showing the "
             "original screen. Assume every confirmed command worked. Do NOT repeat confirmed commands: "

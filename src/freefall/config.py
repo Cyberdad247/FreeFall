@@ -130,6 +130,10 @@ class Config:
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
+    # Ask before irreversible, high-risk actions (send, delete, pay,
+    # credentials). False: never ask; deny rules still apply. A client can
+    # turn it off per session (session.create `confirmations: false`).
+    confirmations: bool = True
 
     # pointer lane: the planner writes `point "Click the Apply button"` and a
     # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
