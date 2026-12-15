@@ -83,6 +83,21 @@ enum TaskBook {
 
 enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
 
+/// The brain uses Listening between tasks even when the client microphone is closed.
+struct MenuBarActivity {
+    let label: BuddyState
+    let microphoneOpen: Bool
+
+    var displayLabel: BuddyState {
+        guard label == .idle || label == .listening else { return label }
+        return microphoneOpen ? .listening : .idle
+    }
+
+    var isActive: Bool {
+        microphoneOpen || label == .thinking || label == .working || label == .waiting
+    }
+}
+
 /// App-wide state. Settings persist in UserDefaults, history in Application
 /// Support, API keys in the Keychain (never in files).
 final class AppState: ObservableObject {
@@ -249,14 +264,14 @@ final class AppState: ObservableObject {
     /// The app Private mode shares, nil when none is picked.
     var sharedApp: String? { privateApp.isEmpty ? nil : privateApp }
 
-    /// Something is going out right now: a task or a confirmation, push to
-    /// talk, or Live. Otherwise frames stay with the brain on this Mac.
-    var isSharingNow: Bool { live || listening || label != .idle }
+    var menuBarActivity: MenuBarActivity {
+        MenuBarActivity(label: status == .connected ? label : .idle, microphoneOpen: listening || live)
+    }
 
     /// The streaming indicator line, while connected.
     var sendingText: String {
         Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: isSharingNow)
+                             active: menuBarActivity.isActive)
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
@@ -295,7 +310,7 @@ final class AppState: ObservableObject {
 
     var menuBarTitle: String {
         Disclosure.menuBarTitle(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                                active: isSharingNow)
+                                active: menuBarActivity.isActive)
     }
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.

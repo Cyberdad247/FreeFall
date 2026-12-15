@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import FreefallClient
 import FreefallCore
 import SwiftUI
@@ -18,9 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
-    var labelObserver: Any?
-    var indicatorObserver: Any?
-    var listeningObserver: Any?
+    private var indicatorObserver: AnyCancellable?
 
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
     /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
@@ -64,15 +63,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
-        labelObserver = state.$label.sink { [weak self] s in
-            self?.statusItem?.button?.image = StatusIcon.image(running: s != .idle)
-            DispatchQueue.main.async { self?.refreshIndicator() }  // after the new label is set
-        }
-        // While connected, frames stream: the menu bar says what goes where.
-        indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp).sink { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshIndicator() }
-        }
-        listeningObserver = state.$listening.sink { [weak self] _ in DispatchQueue.main.async { self?.refreshIndicator() } }
+        indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
+            .combineLatest(state.$label, state.$listening)
+            .sink { [weak self] _ in
+                // Published emits before the properties are set.
+                DispatchQueue.main.async { self?.refreshIndicator() }
+            }
         state.showDisclosure = { [weak self] in
             guard let self, self.windows["onboarding"]?.isVisible != true else { return }
             self.show("disclosure")
@@ -93,7 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// sentence as tooltip and accessibility label; the bare icon otherwise.
     func refreshIndicator() {
         guard let item = statusItem, let b = item.button else { return }
-        let word = state.label == .idle ? "" : ", \(state.label.word)"
+        let activity = state.menuBarActivity
+        b.image = StatusIcon.image(running: activity.isActive)
+        let label = activity.displayLabel
+        let word = label == .idle ? "" : ", \(label.word)"
         if state.status == .connected {
             item.length = NSStatusItem.variableLength
             b.imagePosition = .imageLeading
@@ -173,7 +172,7 @@ enum AppWindows {
     }
 }
 
-/// Menu-bar icon: Drop outline as a template image, plus a canopy dot while a task runs.
+/// Menu-bar icon: template outline, with an orange dot during tasks or microphone capture.
 enum StatusIcon {
     static func image(running: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
