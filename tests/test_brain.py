@@ -267,3 +267,32 @@ def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
         brain.decider = None
         result = asyncio.run(brain.run("check the label"))
         assert result.status == "done" and result.verified_p is None
+
+
+def test_a_question_to_the_user_ends_the_run_instead_of_asking_again():
+    """#94: the prompt says "If you need the user, use say". A turn that only
+    asks must hand over to the user, not start another turn on the same
+    screen and ask the same question again until max_turns."""
+    question = 'say "Should I search YouTube or Google?"\n'
+    brain, provider, backend, _ = make(question, max_turns=6, dry_run=False, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("search for news"))
+    assert result.status == "asked" and result.turns == 1
+    assert result.summary == "Should I search YouTube or Google?"
+    assert len(provider.calls) == 1
+
+
+def test_saying_while_acting_or_waiting_is_not_a_question():
+    # Narration with an action, or with a wait for the page, keeps the run going.
+    for turn in ('say "Opening Chrome"\npress cmd+space\n', 'say "Waiting for the page"\nwait 100\n'):
+        brain, provider, _, _ = make([turn, 'done "ok"\n'], dry_run=False, app_response_timeout_s=0.01,
+                                     early_done_threshold=None)
+        result = asyncio.run(brain.run("open chrome"))
+        assert result.status == "done" and result.turns == 2, turn
+
+
+def test_a_question_after_some_work_still_hands_over():
+    scripts = ["click 10 10\n", 'note "two results"\nsay "Which of the two results do you want?"\n']
+    brain, provider, _, _ = make(scripts, decider=FakeDecider({"risk": 0, "step_done": 0.1}), max_turns=6,
+                                 dry_run=False, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("open the result"))
+    assert result.status == "asked" and result.turns == 2 and len(provider.calls) == 2

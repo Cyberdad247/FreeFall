@@ -92,7 +92,7 @@ def same_app(opened: str, front: str) -> bool:
 
 @dataclass
 class RunResult:
-    status: str  # done | unverified | max_turns | timeout | stopped | error
+    status: str  # done | asked | unverified | max_turns | timeout | stopped | error
     summary: str = ""
     turns: int = 0
     commands: int = 0
@@ -194,6 +194,9 @@ class Brain:
         self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        # Verbs this turn ran (refused and denied lines included): a turn of
+        # only say (and note/task) lines is a question to the user.
+        self._turn_verbs: set[str] = set()
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -336,6 +339,7 @@ class Brain:
             if assessment is not None:
                 assessment.cancel()
             return
+        self._turn_verbs.add(cmd.verb)
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
@@ -692,6 +696,11 @@ class Brain:
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
 
+    def _asked(self) -> bool:
+        """This turn said something and did nothing else: no action, no wait,
+        no pointing or inspecting, no done."""
+        return "say" in self._turn_verbs and self._turn_verbs <= {"say", "note", "task"}
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
@@ -862,6 +871,7 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
+            self._turn_verbs = set()
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -897,6 +907,13 @@ class Brain:
                 # the refusals as feedback.
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
+                break
+            if self._done_summary is None and self._asked():
+                # The model needs the user (the prompt says: use say). Another
+                # turn would only ask again on the same screen; the user
+                # answers with a new request.
+                result.status, result.summary = "asked", self.said[-1]
+                self._log("asked", turn=turn, said=self.said[-1])
                 break
             if self._done_summary is not None:
                 summary = self._done_summary

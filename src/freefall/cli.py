@@ -591,7 +591,7 @@ async def _run_async(args, cfg: Config) -> int:
     print(f"log: {tele.path}")
     tele.close()
     tasks.close()
-    ok = {"done", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
     return 0 if result.status in ok else 1
 
 
