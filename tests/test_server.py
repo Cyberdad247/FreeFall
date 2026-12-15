@@ -4,13 +4,12 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
-from tempfile import TemporaryDirectory
 
 import pytest
 from PIL import Image
-from websockets.asyncio.server import unix_serve
-from websockets.asyncio.client import unix_connect
 from mcp.shared.memory import create_connected_server_and_client_session
+
+from ws_test_server import socket_dir, ws_connection
 
 from freefall.config import Config
 from freefall.mcp import build
@@ -46,12 +45,8 @@ async def until(ws, kind, **fields):
 @asynccontextmanager
 async def client(mode="dry-run"):
     hub = Hub(Config(provider="fake", decider="fake", stt="fake:search"))
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        path = tmp + "/ws"
-        async with (
-            unix_serve(hub.websocket, path),
-            unix_connect(path, uri="ws://localhost/v1/session") as ws,
-        ):
+    with socket_dir() as tmp:
+        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(
                 ws,
                 "session.create",
@@ -120,6 +115,9 @@ def test_nack_stops_pending_and_requires_fresh_frame():
             assert not s.pending and s.job.done()
             await send(ws, "input.text.append", text="retry")
             await until(ws, "computer.label.updated", label="Thinking")
+            # The ring stamps frames with SessionClock.now(), which on Windows
+            # only ticks every ~15.6 ms: wait one tick so this frame is newer.
+            await asyncio.sleep(0.02)
             await ws.send(frame(18))
             assert (await until(ws, "computer.commands"))["cmds"][0]["seq"] == 18
 
@@ -271,7 +269,7 @@ def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    with TemporaryDirectory(dir="/tmp") as directory:
+    with socket_dir() as directory:
         asyncio.run(run())
 
 

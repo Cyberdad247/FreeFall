@@ -30,6 +30,15 @@ DENY_TEXT = re.compile(
     r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I,
 )
+
+
+def normalize_for_deny(text: str) -> str:
+    """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
+    out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
+    # The shell drops a backslash before a letter or digit: s\udo runs sudo.
+    return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
+
+
 CONFIRM_COMBOS = [
     {"cmd", "delete"},
     {"cmd", "shift", "delete"},
@@ -44,8 +53,9 @@ SAFE_COMBOS = [
     {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"},
     {"cmd", "space"}, {"cmd", "tab"}, {"cmd", "shift", "t"}, {"cmd", "r"}, {"cmd", "["}, {"cmd", "]"},
     {"cmd", "="}, {"cmd", "+"}, {"cmd", "-"}, {"shift", "tab"}, {"cmd", "shift", "tab"}, {"control", "tab"},
+    {"control", "shift", "tab"},
 ]
-CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"}
+CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
@@ -95,8 +105,13 @@ class SafetyGate:
         self.held: set[str] = set()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
-        if cmd.verb in TEXT_VERBS and DENY_TEXT.search(cmd.args["text"]):
-            return Verdict("deny", "dangerous shell text")
+        if cmd.verb in TEXT_VERBS:
+            text = cmd.args["text"]
+            if DENY_TEXT.search(normalize_for_deny(text)):
+                return Verdict("deny", "dangerous shell text")
+            if "\n" in text or "\r" in text:
+                # Typing this presses Return mid-text in whatever app has focus.
+                return Verdict("confirm", "multiline text presses Return")
         if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
             return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":

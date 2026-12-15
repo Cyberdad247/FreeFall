@@ -133,7 +133,10 @@ class WireSink(Executor):
         if cmd.verb in ("task", "note"):
             await s.publish_tasks()
         if s.local:
-            return await super().execute(cmd, frame)
+            res = await super().execute(cmd, frame)
+            if cmd.verb == "scroll" and res.error is None:
+                s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
+            return res
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
             return ExecResult(cmd, error="stale_target")
@@ -163,6 +166,8 @@ class WireSink(Executor):
             )
         if cmd.verb in MUTATING:
             s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
+        if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
+            s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         return ExecResult(cmd, posted_t=s.clock.now())
 
 

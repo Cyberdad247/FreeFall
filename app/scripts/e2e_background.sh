@@ -16,7 +16,7 @@ FREEFALL_CLIENT="$APP/.build/debug/freefall-client"
 LOG="${E2E_LOG:-$ROOT/.scratch/e2e}"
 mkdir -p "$LOG"
 cleanup() {
-  [ -n "${OSKPID:-}" ] && kill "$OSKPID" 2>/dev/null || true
+  [ -n "${CLIENTPID:-}" ] && kill "$CLIENTPID" 2>/dev/null || true
   [ -n "${BRAINPID:-}" ] && kill "$BRAINPID" 2>/dev/null || true
   pkill -x FixtureApp 2>/dev/null || true
 }
@@ -40,7 +40,7 @@ FRONT_BEFORE="$(osascript -e 'tell application "System Events" to get name of fi
 echo "== freefall-client connect --mode background --target-app FixtureApp"
 "$FREEFALL_CLIENT" connect --brain ws://127.0.0.1:8765 --mode background --target-app FixtureApp --confirm yes --once 40 \
   >"$LOG/freefall-client.log" 2>&1 &
-OSKPID=$!
+CLIENTPID=$!
 sleep 4
 
 echo "== frame guard: frames must show only FixtureApp"

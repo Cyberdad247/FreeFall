@@ -46,7 +46,7 @@ PRESS = re.compile(r"^(click|double|drag) (\d+) (\d+)")
 NUM = {k: re.compile(rf"{k} (\d+) ms") for k in ("step median", "max", "inference median", "setup", "first press")}
 
 
-def freefall-client(*args):
+def freefall_client(*args):
     return subprocess.run([FREEFALL_CLIENT, *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
@@ -57,7 +57,7 @@ def rect(ident):
     # [x, y, w, h], ...}' (crop px) when AX cannot be read, e.g. a locked screen.
     if os.environ.get("BENCH_RECTS"):
         return tuple(json.loads(os.environ["BENCH_RECTS"])[ident])
-    return tuple(int(v) for v in freefall-client("locate", "--app", APP, "--id", ident, "--rect", "--in-app-frame").split())
+    return tuple(int(v) for v in freefall_client("locate", "--app", APP, "--id", ident, "--rect", "--in-app-frame").split())
 
 
 def guard_box():
@@ -91,7 +91,7 @@ def bench_ax(n):
         times, hits = [], 0
         for _ in range(n):
             t0 = time.perf_counter()
-            cx, cy = (int(v) for v in freefall-client("locate", "--app", APP, "--id", ident, "--in-app-frame").split())
+            cx, cy = (int(v) for v in freefall_client("locate", "--app", APP, "--id", ident, "--in-app-frame").split())
             times.append((time.perf_counter() - t0) * 1000)
             hits += x <= cx < x + w and y <= cy < y + h
         print(f"ax {ident:<14} hit {hits}/{n}  lookup {summary(times)} (includes freefall-client process start)")

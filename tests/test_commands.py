@@ -13,6 +13,15 @@ def test_numeric_bounds():
     assert cmd("move 2.5 3.5").args == {"x": 2, "y": 4}
 
 
+def test_cut_off_quoted_text_is_rejected():
+    for line in ('type "rm -rf ~/Doc', 'say "half', "type 'x", 'type "', 'done "all good', 'task add "x'):
+        p = parse_line(line)
+        assert isinstance(p, Rejected) and "unterminated" in p.reason, line
+    assert cmd(r'type "say \"hi\""').args == {"text": 'say "hi"'}
+    assert cmd("say 'it's fine'").args == {"text": "it's fine"}
+    assert cmd("say don't stop").args == {"text": "don't stop"}
+
+
 def test_basic_verbs():
     assert cmd("move 10 20").args == {"x": 10, "y": 20}
     assert cmd("click 5 6").args == {"x": 5, "y": 6, "button": "left", "count": 1}

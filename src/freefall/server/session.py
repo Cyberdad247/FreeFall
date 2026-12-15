@@ -11,8 +11,10 @@ from io import BytesIO
 
 from PIL import Image
 
+from .. import instant
 from ..audio.stt import make_stt
 from ..brain import BrainConfig
+from ..commands import PIXELS
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
 from ..decide import Question, get_decider
@@ -24,6 +26,27 @@ from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
+
+
+class NoModel:
+    """The planner stand-in for instant commands: they never call a model."""
+
+    name = "instant"
+    coordinate_space = PIXELS
+    timing = None
+
+    def stream(self, *args, **kwargs):
+        raise RuntimeError("instant commands never call a model")
+
+
+def _point(value):
+    """A client-sent {x, y} in global points, or None."""
+    if not isinstance(value, dict):
+        return None
+    x, y = value.get("x"), value.get("y")
+    if type(x) not in (int, float) or type(y) not in (int, float) or not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return {"x": float(x), "y": float(y)}
 
 
 class Session:
@@ -67,6 +90,9 @@ class Session:
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
         self.guard_refresh = None
         self.guard_stopped = False
+        self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
+        self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
@@ -142,6 +168,9 @@ class Session:
         self.validate_mode(self.mode)
         if data.get("displays"):
             self.display = data["displays"][0]["id"]
+        self.displays = {
+            d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int
+        }
         self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
         target = data.get("target_app")
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
@@ -257,9 +286,13 @@ class Session:
                     and not self.transcription.done()
                 ):
                     raise ValueError("missing audio or busy")
+                # Where a spoken "click" lands: the pointer when the talk keys
+                # were released (instant commands).
+                self.request_pointer = _point(d.get("pointer"))
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
                 self.audio.clear()
             case "input.text.append":
+                self.request_pointer = _point(d.get("pointer"))
                 await self.start(d["text"])
             case "client.state":
                 held = d.get("held", [])
@@ -341,14 +374,21 @@ class Session:
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False):
-        """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
+    def brain(self, provider=None, decider=None, planning=False, model=None):
+        """planning=True: the provider writes the lines (a task), not the owner (`act`).
+        model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
-        decision = get_decider(decider or cfg.decider, cfg)
+        if model is None:
+            decision = get_decider(decider or cfg.decider, cfg)
+        else:
+            try:
+                decision = get_decider(decider or cfg.decider, cfg)
+            except Exception:
+                decision = None  # no key yet: the gate's offline checker answers
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         b = SessionBrain(
-            provider=get_provider(provider or cfg.provider, cfg),
+            provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -382,6 +422,13 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        # Instant commands ("scroll down", "next tab", ...) run without a model.
+        # A task re-activated from the list or sent to a named provider is
+        # always planned by the model.
+        if key is None and provider is None:
+            intent = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now())
+            if intent is not None:
+                return self.start_instant(text, intent, mode, decider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
         if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
@@ -422,6 +469,70 @@ class Session:
                     code=result.status,
                     message="Task ended without verification",
                 )
+        except TimeoutError:
+            message = "Task exceeded its time limit"
+            self.stopped.add(t.id)
+            self.tasks.note(message, t.id)
+            await self.emit("error", code="timeout", message=message)
+        except Exception:
+            self.stopped.add(t.id)
+            await self.emit("error", code="task", message="Task failed")
+        self.tasks.done(t.id)
+        self.current = None
+        await self.publish_tasks()
+        await self.label("Listening")
+
+    # ------------------------------------------------------- instant commands
+    INSTANT_ERRORS = {
+        "open_not_found": "no app or folder by that name",
+        "off_target_app": "this session only acts in its target app",
+        "stale_target": "the screen changed; try again",
+        "mode_unavailable": "that mode is not available",
+    }
+
+    def start_instant(self, text, intent, mode=None, decider=None):
+        """Run an instant command as a task of its own (src/freefall/instant.py)."""
+        self.mode = mode or self.mode
+        t = self.tasks.add(text, activate=True)
+        if self.telemetry:
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
+        self.stopped.discard(t.id)
+        self.current = t.id
+        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        return self.describe(t)
+
+    def pointer_px(self, frame):
+        """The pointer sent with this request (push to talk), in `frame`
+        pixels, or None: typed text carries none, so its scrolls land at the
+        frame centre and a typed "click" asks the user to point and say it."""
+        p = self.request_pointer
+        return instant.pointer_in_frame(p["x"], p["y"], frame, self.displays) if p else None
+
+    async def run_instant(self, t, intent, decider=None):
+        """The matched lines go through the same safety gate, mode checks and
+        client acknowledgements as a model's lines; no model is called."""
+        try:
+            async with asyncio.timeout(self.cfg.max_seconds):
+                await self.fresh()
+                frame = self.ring.newest() or await self.ring.wait_first()
+                if frame is None:
+                    raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
+                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
+                b = self.brain(decider=decider, model=NoModel())
+                await self.publish_tasks()
+                await b.raw(lines)
+            failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+            self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
+            if failed or len(b.timings) < len(lines):
+                self.stopped.add(t.id)
+                why = failed[0].extra.get("error") if failed and failed[0].extra.get("error") else (
+                    "blocked by the safety gate" if failed else "stopped")
+                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
+                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+        except instant.InstantError as exc:
+            self.stopped.add(t.id)
+            self.tasks.note(str(exc), t.id)
+            await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)

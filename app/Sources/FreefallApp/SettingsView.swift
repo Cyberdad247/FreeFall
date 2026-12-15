@@ -97,6 +97,13 @@ struct SettingsView: View {
                 }
             }
             LabeledContent("Stop") { Text("Esc twice, always on").foregroundStyle(P.ink2) }
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Pointer tolerance", selection: $state.pointerTolerance) {
+                    ForEach(PointerTolerance.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Text(state.pointerTolerance.note + " Used in Drive and Dry-run.").font(T.callout).foregroundStyle(P.ink2)
+            }
         }
     }
 
@@ -212,7 +219,7 @@ struct SettingsView: View {
     var shortcuts: some View {
         Form {
             Section(header: FormHeader("Keys")) {
-                LabeledContent("Push to talk") { Keycap(text: "⌃Space") }
+                LabeledContent("Push to talk") { Keycap(text: Freefall.talkShortcut) }
                 LabeledContent("Stop everything") { Keycap(text: "Esc Esc") }
                 LabeledContent("Confirm / cancel") { HStack { Keycap(text: "Return"); Keycap(text: "Esc") } }
             }

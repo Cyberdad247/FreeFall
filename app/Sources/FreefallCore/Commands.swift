@@ -10,6 +10,7 @@ import Foundation
 ///     task add "..." | task activate ID | task done ID | note "..."
 ///     press #N | click #N    type #N "text"    focus #N   (element N of the
 ///                                                         ax.elements table)
+///     open "Safari" | open "Downloads"   (open an app or a folder, see OpenTarget)
 ///
 /// Lenient like the Python parser: bullets, numbering, backticks, commas,
 /// `click(10, 20)` and smart quotes are accepted; prose returns nil.
@@ -39,6 +40,8 @@ public enum Command: Equatable, Sendable {
     case pressElement(n: Int)
     case typeElement(n: Int, text: String)
     case focusElement(n: Int)
+    /// Open (or bring forward) an app, or open a folder, by name. No OS events.
+    case open(target: String)
 
     /// The element id for element commands.
     public var element: Int? {
@@ -68,11 +71,12 @@ public enum Command: Equatable, Sendable {
         case .pressElement: return "press"
         case .typeElement: return "type"
         case .focusElement: return "focus"
+        case .open: return "open"
         }
     }
 
     /// Commands that change the outside world.
-    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus"].contains(verb) }
+    public var isMutating: Bool { ["click", "double", "drag", "type", "press", "hold", "scroll", "focus", "open"].contains(verb) }
 
     /// The screenshot point a pointer command acts on (first point for drag).
     public var point: (x: Int, y: Int)? {
@@ -102,16 +106,17 @@ public enum CommandParser {
     public static let maxTypeChars = 2_000
     static let verbs: Set<String> = [
         "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-        "wait", "inspect", "say", "done", "task", "note", "focus",
+        "wait", "inspect", "say", "done", "task", "note", "focus", "open",
     ]
     public static let maxElementID = 100_000
+    public static let maxOpenChars = 200
     static let verbAliases: [String: String] = [
         "doubleclick": "double", "double_click": "double", "dblclick": "double",
         "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
         "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
         "finish": "done", "write": "type",
     ]
-    static let stringVerbs: Set<String> = ["type", "say", "done", "note"]
+    static let stringVerbs: Set<String> = ["type", "say", "done", "note", "open"]
 
     static func unquote(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespaces)
@@ -209,6 +214,12 @@ public enum CommandParser {
                 if text.isEmpty { return bad("type needs text") }
                 if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
                 return ok(.type(text: text))
+            case "open":
+                let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= maxOpenChars, printable else {
+                    return bad("open needs an app or folder name (1-\(maxOpenChars) printable chars)")
+                }
+                return ok(.open(target: text))
             case "say": return ok(.say(text: text))
             case "done": return ok(.done(text: text))
             default: return ok(.note(text: text))

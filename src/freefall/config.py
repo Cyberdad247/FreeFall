@@ -1,7 +1,9 @@
 """Typed configuration from TOML + environment + CLI overrides.
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
-./freefall.toml, environment (FREEFALL_*), CLI flags.
+./freefall.toml, environment (FREEFALL_*), CLI flags. The
+working-directory file may not set keys, endpoints or safety settings
+(CWD_CONFIG_UNTRUSTED).
 
 API keys are never stored in config. Config only names the environment
 variable that holds each key, so `secret-run exec --use NAME` style injection
@@ -9,11 +11,14 @@ works without the key touching disk.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
+import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
@@ -47,10 +52,54 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
+CWD_CONFIG = Path("freefall.toml")
 CONFIG_PATHS = [
     Path.home() / ".config" / "freefall" / "config.toml",
-    Path("freefall.toml"),
+    CWD_CONFIG,
 ]
+# A config file in the working directory can ride along with a cloned repo.
+# It may not reroute API traffic or screen frames, pick which env vars are
+# read as keys, or weaken the safety check. The user config and an explicit
+# --config path keep full trust; environment variables still apply.
+CWD_CONFIG_UNTRUSTED = frozenset({
+    "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
+    "pointer", "dexter_url", "dexter_allow_cleartext",
+})
+
+
+def _is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False  # any other name may resolve off this Mac
+
+
+def check_base_url(vendor: str, url: str) -> None:
+    """Raise ValueError for a provider URL that would leak keys or screenshots.
+
+    Keys and frames go to this URL. Credentials in the URL end up in logs, and
+    cleartext http to another host sends both over the network unencrypted.
+    The error never echoes the URL, which may hold a credential.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # raises on a malformed port
+    except ValueError:
+        raise ValueError(f"base URL for {vendor!r} is not a valid URL") from None
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError(f"base URL for {vendor!r} must not contain credentials")
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError(f"base URL for {vendor!r} must be an http:// or https:// URL")
+    if parts.scheme == "http" and not _is_loopback(host) and os.environ.get("FREEFALL_ALLOW_CLEARTEXT_BASE_URL") != "1":
+        raise ValueError(
+            f"base URL for {vendor!r} uses cleartext http:// to {host!r}, which would send keys and screenshots "
+            "unencrypted; use https://, an SSH tunnel to a local port, or set FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1"
+        )
 
 
 @dataclass
@@ -131,7 +180,10 @@ class Config:
 
     def base_url(self, vendor: str) -> str:
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
-        return (env or self.base_urls.get(vendor) or "").rstrip("/")
+        url = (env or self.base_urls.get(vendor) or "").rstrip("/")
+        if url:
+            check_base_url(vendor, url)
+        return url
 
     def set_key_env(self, vendor: str, env_name: str) -> None:
         from .redact import remember_env
@@ -209,6 +261,16 @@ class ConfigError(ValueError):
     """A config file could not be opened or parsed."""
 
 
+def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop keys a working-directory config may not set, and say which."""
+    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
+    if dropped:
+        print(f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
+              "config may not change keys, endpoints or safety checks; use the user config or --config)",
+              file=sys.stderr, flush=True)
+    return {k: v for k, v in data.items() if k not in dropped}
+
+
 def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> Config:
     cfg = Config()
     paths = [Path(path).expanduser()] if path is not None else CONFIG_PATHS
@@ -217,7 +279,10 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             continue
         try:
             with p.open("rb") as fh:
-                _apply(cfg, tomllib.load(fh))
+                data = tomllib.load(fh)
+            if path is None and p == CWD_CONFIG:
+                data = _untrusted(data)
+            _apply(cfg, data)
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc

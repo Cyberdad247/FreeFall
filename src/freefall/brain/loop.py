@@ -489,11 +489,18 @@ class Brain:
         text_parts: list[str] = []
         timing_obj = None
 
+        done_queued = False
+
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds
+            nonlocal n_cmds, done_queued
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
+                if done_queued:
+                    # `done` ends the turn: lines the model wrote after it never run.
+                    self.print(f"ignored after done: {p.raw}")
+                    self._log("after_done", turn=turn, raw=p.raw)
+                    continue
                 if isinstance(p, Rejected):
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
@@ -515,6 +522,8 @@ class Brain:
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))
+                if p.verb == "done":
+                    done_queued = True
 
         try:
             async for chunk in stream:
@@ -667,6 +676,20 @@ class Brain:
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
+        """Run a task. Held keys and buttons are released however it ends,
+        including a cancel (user stop, session closed) or an unexpected error."""
+        try:
+            return await self._run(task)
+        except BaseException:
+            for w in self._watchers:
+                w.cancel()
+            self._watchers = []
+            released = self.executor.release_all()
+            if released:
+                self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+            raise
+
+    async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()
         if self.tasks.active() is None:

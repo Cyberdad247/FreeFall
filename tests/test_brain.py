@@ -49,6 +49,33 @@ def test_commands_dispatch_while_model_is_still_streaming():
     assert [e.kind for e in backend.posted][:3] == ["mouse_move", "mouse_down", "mouse_up"]
 
 
+def test_lines_after_done_never_run():
+    brain, provider, backend, _ = make('click 10 10\ndone "ok"\nclick 20 20\ntype "late"\n')
+    result = asyncio.run(brain.run("test"))
+    assert result.status == "done" and result.commands == 2
+    assert [t.command for t in result.timings] == ["click 10 10", 'done "ok"']
+    assert [e.kind for e in backend.posted].count("mouse_down") == 1
+    assert not any(e.kind == "unicode" for e in backend.posted)
+
+
+def test_cancelled_run_releases_held_input():
+    brain, provider, backend, _ = make("hold shift\n" + "x" * 2000 + "\n", delay=0.01)
+
+    async def go():
+        task = asyncio.create_task(brain.run("t"))
+        for _ in range(200):
+            await asyncio.sleep(0.01)
+            if brain.executor.held.keys:
+                break
+        assert brain.executor.held.keys == ["shift"]
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(go())
+    assert brain.executor.held.keys == []
+    assert [(e.kind, e.key) for e in backend.posted][-1] == ("key_up", "shift")
+
+
 def test_context_carries_held_modifiers_and_confirmed_commands():
     scripts = ["hold shift\nclick 5 5\n", 'release shift\ndone "ok"\n']
     brain, provider, backend, _ = make(scripts)

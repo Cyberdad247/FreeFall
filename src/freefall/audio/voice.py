@@ -154,7 +154,9 @@ class VoicePipeline:
             return
         fired = self._fired
         p, dms = (1.0, 0.0) if fired else await self._addressed(text)
-        kind = "final" if (p is None or p >= 0.5) else "ignored"
+        # p is None only when a configured decider failed or gave no answer:
+        # fail closed, so speech nobody judged as addressed never starts a task.
+        kind = "final" if (p is not None and p >= 0.5) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
         if kind == "final":
             if not self._fired:

@@ -38,8 +38,16 @@ public final class UserInputTap {
         case .scrollWheel: kind = .scroll
         default: return nil
         }
+        let isKey = kind == .keyDown || kind == .keyUp || kind == .flagsChanged
         let code = (kind == .keyDown || kind == .keyUp) ? UInt16(event.getIntegerValueField(.keyboardEventKeycode)) : nil
-        return ObservedInput(kind: kind, keyCode: code, userData: event.getIntegerValueField(.eventSourceUserData), time: time)
+        let p = isKey ? nil : Optional(event.location)
+        return ObservedInput(kind: kind, keyCode: code, userData: event.getIntegerValueField(.eventSourceUserData), time: time,
+                             x: p.map { Double($0.x) }, y: p.map { Double($0.y) })
+    }
+
+    /// How much pointer motion counts as the user taking over.
+    public var tolerance: PointerTolerance = .standard {
+        didSet { arbiter.apply(tolerance) }
     }
 
     /// Feed one event through the arbiter (also used by tests).

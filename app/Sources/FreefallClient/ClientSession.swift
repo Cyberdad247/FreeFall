@@ -19,6 +19,10 @@ public struct SessionConfig {
     /// stops everything).
     public var interruptOnUserInput: Bool? = nil
     public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background) }
+    /// How much pointer motion counts as a takeover (Settings > Safety).
+    /// Applies in Drive and Dry-run; Background keeps Standard.
+    public var pointerTolerance: PointerTolerance = .standard
+    public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
     /// Live mode: play the agent's voice (brain -> client PCM). Off for freefall-client.
     public var speakLive = false
     public init() {}
@@ -106,6 +110,7 @@ public final class ClientSession {
         }
         // Connect only after the takeover tap is installed in drive mode.
         let t = UserInputTap(clock: clock)
+        t.tolerance = config.takeoverTolerance
         let interrupts = config.interruptsOnInput
         t.agentBusy = { [weak self] in
             guard let self, interrupts else { return false }
@@ -235,7 +240,13 @@ public final class ClientSession {
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
     }
 
-    public func endAudio() { connection.send(Envelope(type: EventType.inputAudioEnd, session: sessionID, ts: clock.now(), data: [:])) }
+    /// Push to talk released. Carries the pointer at that moment, so a spoken
+    /// "click" (an instant command) lands where the user points. Typed text
+    /// carries none: the pointer is then on the popover, not on the app.
+    public func endAudio() {
+        let p = Displays.pointer
+        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+    }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 

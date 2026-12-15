@@ -44,12 +44,17 @@ public struct ObservedInput: Equatable, Sendable {
     /// kCGEventSourceUserData of the event; Freefall tags its own events.
     public var userData: Int64
     public var time: Double
+    /// Pointer location (Quartz global points) for mouse events, when known.
+    public var x: Double?
+    public var y: Double?
 
-    public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double) {
+    public init(kind: Kind, keyCode: UInt16? = nil, userData: Int64 = 0, time: Double, x: Double? = nil, y: Double? = nil) {
         self.kind = kind
         self.keyCode = keyCode
         self.userData = userData
         self.time = time
+        self.x = x
+        self.y = y
     }
 
     public var isOurs: Bool { userData == Freefall.eventTag }
@@ -62,17 +67,36 @@ public struct ObservedInput: Equatable, Sendable {
 /// - Any other user key or mouse button/scroll while commands are in flight:
 ///   `.interrupt` (NACK scope "user-input").
 /// - Plain mouse motion interrupts only past `moveThreshold` events inside
-///   `moveWindow` seconds, so a bumped trackpad does not stop a task.
+///   `moveWindow` seconds, so a bumped trackpad does not stop a task, and,
+///   when `minTravel` is above 0, only once that motion covers `minTravel`
+///   points in a straight line (the pointer tolerance, `PointerTolerance`).
 public struct InputArbiter: Sendable {
     public enum Decision: Equatable, Sendable { case ignore, interrupt, killAll }
 
     public var killSwitch = KillSwitch()
     public var moveThreshold = 3
     public var moveWindow = 0.25
-    private var moves: [Double] = []
+    /// Straight-line travel (points) from the oldest motion event inside the
+    /// window to the newest one before motion counts; 0 = any distance.
+    /// Without locations on the events the count alone decides.
+    public var minTravel = 0.0
+    private var moves: [(time: Double, x: Double?, y: Double?)] = []
     public private(set) var lastUserInput: Double?
 
     public init() {}
+
+    public init(tolerance: PointerTolerance) {
+        apply(tolerance)
+    }
+
+    /// Use the motion rule of `t`. `.standard` is the rule above with its
+    /// defaults (3 events in 0.25 s, any distance).
+    public mutating func apply(_ t: PointerTolerance) {
+        moveThreshold = t.moveThreshold
+        moveWindow = t.moveWindow
+        minTravel = t.minTravel
+        moves.removeAll()
+    }
 
     public mutating func observe(_ e: ObservedInput, agentBusy: Bool) -> Decision {
         if e.isOurs { return .ignore }
@@ -87,14 +111,63 @@ public struct InputArbiter: Sendable {
         case .keyDown, .mouseDown, .scroll, .mouseDrag, .flagsChanged:
             return .interrupt
         case .mouseMove:
-            moves = moves.filter { e.time - $0 <= moveWindow } + [e.time]
-            return moves.count >= moveThreshold ? .interrupt : .ignore
+            moves = moves.filter { e.time - $0.time <= moveWindow } + [(e.time, e.x, e.y)]
+            guard moves.count >= moveThreshold else { return .ignore }
+            guard minTravel > 0, let a = moves.first, let ax = a.x, let ay = a.y, let bx = e.x, let by = e.y else {
+                return .interrupt
+            }
+            return hypot(bx - ax, by - ay) >= minTravel ? .interrupt : .ignore
         case .keyUp, .mouseUp:
             return .ignore
         }
     }
 
     public func idleFor(now: Double) -> Double { lastUserInput.map { now - $0 } ?? .infinity }
+}
+
+/// How much pointer motion counts as "you took control" (Settings > Safety).
+/// Gamepad and assistive pointers (head pointers, joysticks, eye trackers)
+/// drift and jitter by themselves, which Standard can read as a takeover.
+///
+/// - `standard` (default): 3 motion events within 0.25 s, any distance:
+///   exactly the rule before this setting existed.
+/// - `sensitive`: 2 motion events within 0.25 s.
+/// - `assistive`: 3 motion events within 0.5 s that also travel at least
+///   48 points in a straight line, so drift and jitter in place never stop a
+///   task while a deliberate move (about 100 points a second or faster) does.
+///
+/// Only motion changes: a click, key, scroll or drag by the user interrupts
+/// in every tolerance, and Esc twice always stops everything. Drive and
+/// Dry-run use the chosen tolerance; Background keeps Standard
+/// (`effective(for:)`).
+public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
+    case sensitive, standard, assistive
+
+    public var moveThreshold: Int { self == .sensitive ? 2 : 3 }
+    public var moveWindow: Double { self == .assistive ? 0.5 : 0.25 }
+    public var minTravel: Double { self == .assistive ? 48 : 0 }
+
+    public var title: String {
+        switch self {
+        case .sensitive: return "Sensitive"
+        case .standard: return "Standard"
+        case .assistive: return "Assistive"
+        }
+    }
+
+    public var note: String {
+        switch self {
+        case .sensitive: return "The smallest pointer move stops a task."
+        case .standard: return "A short pointer move stops a task."
+        case .assistive: return "For gamepad, head and other assistive pointers: drift is ignored, a deliberate move still stops a task."
+        }
+    }
+
+    /// The tolerance takeover detection uses in `mode`: the chosen one in
+    /// Drive and Dry-run, Standard in Background.
+    public func effective(for mode: InputMode) -> PointerTolerance {
+        mode == .background ? .standard : self
+    }
 }
 
 /// Stale-target check (PROTOCOL.md "Ordering and freshness"): drop a command

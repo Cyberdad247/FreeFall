@@ -160,6 +160,7 @@ public final class Executor {
         if cmd.element != nil {  // only executeElement acts on table ids
             return ExecOutcome(ok: false, error: "bad_command: element commands need an element table", via: "none")
         }
+        if case .open(let name) = cmd { return open(name) }
         var planHeld = held
         let planned: [OSEvent]
         do {
@@ -340,10 +341,84 @@ public final class Executor {
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
     }
 
-    // MARK: - Stop
+    // MARK: - open "name"
 
-    /// Release every held key and button. Returns the names released
-    /// (for `computer.input.nack.released`).
+    /// Name -> app or folder on this Mac (OpenTarget), else a running app by
+    /// name or bundle id. Replaceable in tests.
+    public var resolveOpen: (String) -> OpenTarget? = { name in
+        let fm = FileManager.default
+        let isFolder: (String) -> Bool = { p in
+            var dir: ObjCBool = false
+            return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
+        }
+        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
+                                      list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
+            return t
+        }
+        if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
+        return nil
+    }
+
+    /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
+    /// bring it forward (drive); background opens without taking focus.
+    /// Returns an error string or nil. Replaceable in tests.
+    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
+        let ws = NSWorkspace.shared
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = activate
+        let done = DispatchSemaphore(value: 0)
+        var failed = false
+        switch target {
+        case .app(let path):
+            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
+                failed = e != nil
+                done.signal()
+            }
+        case .folder(let path):
+            // Finder, never the folder's default handler: a folder only ever shows in Finder.
+            guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else { return "open_failed" }
+            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg) { _, e in
+                failed = e != nil
+                done.signal()
+            }
+        }
+        if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+        return failed ? "open_failed" : nil
+    }
+
+    /// With a target app, `open` may only bring that app forward.
+    func isTargetApp(_ path: String) -> Bool {
+        guard let t = targetApp?.lowercased() else { return true }
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        if let running = Apps.find(t)?.bundleURL?.standardizedFileURL, running == url { return true }
+        if url.deletingPathExtension().lastPathComponent.lowercased() == t { return true }
+        return Bundle(url: url)?.bundleIdentifier?.lowercased() == t
+    }
+
+    /// `open "name"`: no input events. Dry-run resolves and reports only.
+    /// Background opens without bringing anything forward; drive brings it
+    /// forward. A session with a target app opens only that app. What the
+    /// brain gets back is the kind (app or folder), never another app's name.
+    func open(_ name: String) -> ExecOutcome {
+        func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
+        guard let target = resolveOpen(name) else { return fail("open_not_found") }
+        let kind: String
+        switch target {
+        case .app(let path):
+            kind = "app"
+            if !isTargetApp(path) { return fail("off_target_app") }
+        case .folder:
+            kind = "folder"
+            if targetApp != nil { return fail("off_target_app") }
+        }
+        if mode == .dryRun {
+            return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
+        }
+        let t = clock.now()
+        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: ["open": kind])
+    }
+
     // MARK: element commands (press #N, type #N "...", focus #N)
 
     /// Act on an element of an `ax.elements` table. Refuses an element that
@@ -451,6 +526,10 @@ public final class Executor {
         }
     }
 
+    // MARK: - Stop
+
+    /// Release every held key and button. Returns the names released
+    /// (for `computer.input.nack.released`).
     @discardableResult
     public func releaseAll() -> [String] {
         let names = held.names

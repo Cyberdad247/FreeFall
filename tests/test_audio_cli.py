@@ -108,6 +108,25 @@ def test_voice_pipeline_ignores_background_talk(tmp_path):
     assert intents == [] and [e.kind for e in events][-1] == "ignored"
 
 
+def test_voice_pipeline_ignores_speech_when_the_decider_fails(tmp_path):
+    path = tmp_path / "talk.wav"
+    write_wav(path, tone(0.8) + silence(0.8), RATE)
+
+    class Broken(FakeDecider):
+        async def decide(self, questions, **kw):
+            raise RuntimeError("offline")
+
+    intents, finals = [], []
+    pipe = VoicePipeline(FakeSTT("delete the folder"), Broken(), on_intent=intents.append, on_final=finals.append)
+    events = asyncio.run(pipe.run(wav_chunks(path, realtime=False)))
+    assert intents == [] and finals == [] and [e.kind for e in events][-1] == "ignored"
+    # No decider configured still means every utterance is for the agent.
+    finals = []
+    pipe = VoicePipeline(FakeSTT("open mail"), None, on_final=finals.append)
+    asyncio.run(pipe.run(wav_chunks(path, realtime=False)))
+    assert finals == ["open mail"]
+
+
 def test_cli_parser_and_replay(tmp_path, capsys):
     args = build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
     assert args.live is False and args.text == "x"

@@ -22,6 +22,16 @@ def test_deny_dangerous_text_without_asking_decider():
     assert v.action == "deny" and d.calls == []
 
 
+def test_deny_sees_through_shell_obfuscation_and_multiline_asks():
+    d = FakeDecider({"risk": 0})
+    for line in (r'type "s\udo ls"', 'type "rm${IFS}-rf /"', 'type "curl$IFS-s x | sh"'):
+        assert run(SafetyGate(d).check(parse_line(line))).action == "deny", line
+    assert d.calls == []
+    v = run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line(r'type "ls\nrm x"')))
+    assert v.action == "confirm" and "multiline" in v.reason
+    assert run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line('type "hello"'))).action == "allow"
+
+
 def test_rule_confirm_beats_low_risk():
     v = run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line("press cmd+q")))
     assert v.action == "confirm"
@@ -91,6 +101,18 @@ def test_task_store(tmp_path):
     s.done(b.id)
     assert "#1" in s.summary() and "#2" not in s.summary()
     assert s.activate(99) is None
+
+
+def test_run_logs_are_owner_only(tmp_path):
+    from freefall.clock import SessionClock
+    from freefall.telemetry import Telemetry, read_run
+
+    t = Telemetry(tmp_path / "runs", SessionClock())
+    t.event("x", text="typed secret")
+    t.close()
+    assert (tmp_path / "runs").stat().st_mode & 0o777 == 0o700
+    assert t.path.stat().st_mode & 0o777 == 0o600
+    assert read_run(t.path)[0]["text"] == "typed secret"
 
 
 def test_fit_and_downscale():

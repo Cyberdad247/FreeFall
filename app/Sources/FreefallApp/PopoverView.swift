@@ -16,7 +16,8 @@ struct PopoverView: View {
                 brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
             }
             askField.padding(.horizontal, 14)
-            mode.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 12)
+            talkHint.padding(.horizontal, 14).padding(.top, 6)
+            mode.padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 12)
             if let t = state.current {
                 Divider().overlay(P.hairline)
                 now(t).padding(14)
@@ -89,19 +90,34 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
+            .help("Talk: hold \(Freefall.talkShortcut)")
             TextField("Ask Freefall to do something", text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
                 .foregroundStyle(P.ink)
                 .focused($askFocused)
                 .onSubmit { state.ask(state.draft) }
-            Keycap(text: "⌃Space")
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
         .frame(height: 40)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(askFocused ? P.canopy.opacity(0.6) : P.hairline, lineWidth: askFocused ? 1.5 : 0.5))
+    }
+
+    /// The talk shortcut, in words, right under the field (users asked for a
+    /// shortcut that already existed), plus the instant commands.
+    var talkHint: some View {
+        HStack(spacing: 6) {
+            Text("Hold").font(T.caption).foregroundStyle(P.ink2)
+            Keycap(text: Freefall.talkShortcut)
+            Text("to talk from any app").font(T.caption).foregroundStyle(P.ink2)
+            Spacer(minLength: 4)
+            Text("Instant: \u{201C}scroll down\u{201D}").font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
+                .help("Instant commands need no model: " + Freefall.instantExamples.joined(separator: ", "))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Talk shortcut: \(Freefall.talkShortcutWords), from any app")
     }
 
     /// Live: always-on voice + screen session (README: Live mode).

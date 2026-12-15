@@ -100,7 +100,7 @@ struct OnboardingView: View {
             return Copy(title: "Try a dry run", body: "Freefall looks at your screen and plans its steps. Dry run: it draws where it would act and clicks nothing.",
                         pane: "", waiting: "")
         case .sayHi:
-            return Copy(title: "Say hi", body: "Hold the two keys and say hello. Let go when you are done.", pane: "", waiting: "")
+            return Copy(title: "Say hi", body: "Hold \(Freefall.talkShortcut) and say hello. Let go when you are done.", pane: "", waiting: "")
         }
     }
 
@@ -118,7 +118,15 @@ struct OnboardingView: View {
                 keycap("control", "⌃", lit: state.listening)
                 Text("+").font(T.body).foregroundStyle(P.ink3)
                 keycap(nil, "space", lit: state.listening, wide: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Your talk shortcut").font(T.label).foregroundStyle(P.ink)
+                    Text("Works in any app. Also shown in the menu bar menu and Settings > Shortcuts.")
+                        .font(T.caption).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.leading, 6)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Your talk shortcut: \(Freefall.talkShortcutWords). Works in any app.")
             .padding(.bottom, 16)
             HStack(spacing: 10) {
                 Button(replied ? "Start using Freefall" : "Start using Freefall") {
@@ -209,16 +217,24 @@ struct OnboardingView: View {
         HStack(spacing: 6) {
             switch state.demo {
             case .idle:
-                Image(systemName: "eye").foregroundStyle(P.ink3).font(.system(size: 12))
-                Text("Model: \(state.providerSpec)").font(T.callout).foregroundStyle(P.ink2).lineLimit(1)
+                Image(systemName: hasKey ? "eye" : "bolt").foregroundStyle(P.ink3).font(.system(size: 12))
+                Text(hasKey ? "Model: \(state.providerSpec)"
+                     : "No key yet? Instant commands like \u{201C}scroll down\u{201D} and \u{201C}next tab\u{201D} need no model.")
+                    .font(T.callout).foregroundStyle(P.ink2).lineLimit(2)
             case .running:
                 ProgressView().controlSize(.mini)
                 Text(state.brainNote ?? (state.status == .connected ? "Planning on your screen" : "Connecting"))
                     .font(T.callout).foregroundStyle(P.ink2).lineLimit(1)
             case .done(let n, let said):
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(P.landed).font(.system(size: 12))
-                Text((said.isEmpty ? "" : "\u{201C}\(said)\u{201D}\n") + "Planned \(n) step\(n == 1 ? "" : "s"). Nothing was clicked or typed.")
-                    .font(T.callout).foregroundStyle(P.ink2).lineLimit(3)
+                if state.demoInstant {
+                    Text("\u{201C}\(AppState.instantDemoText)\u{201D} ran instantly: no model, no key, no network. "
+                         + "Dry run, so nothing moved. Try \u{201C}next tab\u{201D} or \u{201C}zoom in\u{201D} any time.")
+                        .font(T.callout).foregroundStyle(P.ink2).lineLimit(3)
+                } else {
+                    Text((said.isEmpty ? "" : "\u{201C}\(said)\u{201D}\n") + "Planned \(n) step\(n == 1 ? "" : "s"). Nothing was clicked or typed.")
+                        .font(T.callout).foregroundStyle(P.ink2).lineLimit(3)
+                }
             case .failed(let why):
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(P.cutaway).font(.system(size: 12))
                 Text(why).font(T.callout).foregroundStyle(P.ink2).lineLimit(2).textSelection(.enabled)
@@ -229,11 +245,20 @@ struct OnboardingView: View {
         HStack(spacing: 10) {
             if case .done = state.demo {
                 Button("Continue") { next() }.buttonStyle(PrimaryButton())
-                Button("Run again") { state.runDemo() }.buttonStyle(SecondaryButton())
+                Button("Run again") { state.demoInstant ? state.runInstantDemo() : state.runDemo() }.buttonStyle(SecondaryButton())
+            } else if !hasKey {
+                // No key yet: the instant command is the first thing that works.
+                Button("Try \u{201C}\(AppState.instantDemoText)\u{201D}") { state.runInstantDemo() }.buttonStyle(PrimaryButton())
+                    .disabled(state.demo == .running)
+                Button("Run a dry run") { state.runDemo() }.buttonStyle(SecondaryButton())
+                    .disabled(state.demo == .running)
+                Button("Skip") { next() }.buttonStyle(LinkButton())
             } else {
                 Button("Run a dry run") { state.runDemo() }.buttonStyle(PrimaryButton())
                     .disabled(state.demo == .running)
-                Button("Skip") { next() }.buttonStyle(SecondaryButton())
+                Button("Try \u{201C}\(AppState.instantDemoText)\u{201D}") { state.runInstantDemo() }.buttonStyle(SecondaryButton())
+                    .disabled(state.demo == .running)
+                Button("Skip") { next() }.buttonStyle(LinkButton())
             }
         }
     }

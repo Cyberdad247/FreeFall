@@ -4,13 +4,12 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from io import BytesIO
-from tempfile import TemporaryDirectory
 
 from PIL import Image
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
 
 import pytest
+
+from ws_test_server import socket_dir, ws_connection
 
 from freefall.cli import (app_selection, build_parser, doctor_fixes, doctor_notes, exit_with_app, main,
                               selected_key_report, serve_notes)
@@ -190,11 +189,8 @@ def test_demo_runs_end_to_end_in_dry_run():
 
     async def run():
         hub = Hub(Config(provider="fake:demo", decider="local"))
-        with TemporaryDirectory(dir="/tmp") as tmp:
-            async with (
-                unix_serve(hub.websocket, tmp + "/ws"),
-                unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-            ):
+        with socket_dir() as tmp:
+            async with ws_connection(hub.websocket, tmp + "/ws") as ws:
                 await _send(ws, "session.create", mode="dry-run", modes=["dry-run"])
                 await ws.send(_frame())
                 await _send(ws, "input.text.append", text="show me a dry run")
@@ -225,11 +221,8 @@ def test_demo_runs_end_to_end_in_dry_run():
 @asynccontextmanager
 async def _session(cfg, mode):
     hub = Hub(cfg)
-    with TemporaryDirectory(dir="/tmp") as tmp:
-        async with (
-            unix_serve(hub.websocket, tmp + "/ws"),
-            unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-        ):
+    with socket_dir() as tmp:
+        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await _send(ws, "session.create", mode=mode, modes=["dry-run", "background", "drive"],
                         drive_consent=True)
             await ws.send(_frame())
@@ -279,6 +272,19 @@ def test_scripted_sink_refuses_each_line_outside_dry_run():
     res = asyncio.run(WireSink(s, scripted=True).execute(parse_line("click 640 360"), None))
     assert res.error == "dry_run_only"
     s.tasks.close()
+
+
+def test_serve_explains_a_busy_port_on_any_platform(monkeypatch, capsys):
+    import errno
+
+    import freefall.server as server
+
+    async def busy(*args, **kwargs):
+        raise OSError(errno.EADDRINUSE, "address already in use")
+
+    monkeypatch.setattr(server, "serve", busy)
+    assert main(["serve", "--port", "8799", "--provider", "fake:demo"]) == 2
+    assert "port 8799 is already in use" in capsys.readouterr().err
 
 
 def test_cli_refuses_live_with_scripted_model(capsys):

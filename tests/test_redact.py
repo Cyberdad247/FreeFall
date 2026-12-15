@@ -1,4 +1,4 @@
-"""Provider failures that echo a credential never show it (freefall-dev #3).
+"""Provider failures that echo a credential never show it.
 
 Every key here is synthetic. Bodies mimic gateways that echo the request back:
 JSON messages, plain-text bodies, query strings and auth headers.

@@ -62,6 +62,13 @@ final class AppState: ObservableObject {
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
 
     @Published var autoStartBrain: Bool { didSet { defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
+    /// How much pointer motion counts as "you took control" in Drive and Dry-run.
+    @Published var pointerTolerance: PointerTolerance {
+        didSet {
+            defaults.set(pointerTolerance.rawValue, forKey: "pointerTolerance")
+            if pointerTolerance != oldValue, session != nil { connect() }  // the input tap reads it at session start
+        }
+    }
 
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
@@ -104,6 +111,7 @@ final class AppState: ObservableObject {
         onboarded = d.bool(forKey: "onboarded")
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
+        pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = HistoryStore.load()
     }
 
@@ -207,6 +215,7 @@ final class AppState: ObservableObject {
         cfg.brainURL = url
         cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
+        cfg.pointerTolerance = pointerTolerance
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.speakLive = true
@@ -268,10 +277,27 @@ final class AppState: ObservableObject {
             return
         }
         demo = .running
+        demoInstant = false
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
         pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
+        connect()
+    }
+
+    /// The first value moment, before any key: an instant command in a dry
+    /// run. The brain matches "scroll down" before any model call, so it
+    /// works with no model key and makes no network call.
+    var demoInstant = false
+    static let instantDemoText = "scroll down"
+
+    func runInstantDemo() {
+        demo = .running
+        demoInstant = true
+        demoSaid = ""
+        demoTaskID = nil
+        forcedMode = .dryRun
+        pendingText = [Self.instantDemoText]
         connect()
     }
 
@@ -411,6 +437,7 @@ extension Step {
         case .pressElement: return "Pressed"
         case .typeElement(_, let t): return "Typed \"\(t)\""
         case .focusElement: return "Focused"
+        case .open(let name): return "Opened \(name)"
         default: return line
         }
     }

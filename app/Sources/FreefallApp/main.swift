@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.target = self
         item.button?.action = #selector(togglePopover)
         item.button?.setAccessibilityLabel("Freefall")
+        item.button?.toolTip = "Freefall: hold \(Freefall.talkShortcut) to talk"
         statusItem = item
 
         popover.behavior = .transient

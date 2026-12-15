@@ -9,6 +9,8 @@ One command per line; a line is executed as soon as its newline arrives.
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
+    open "Safari" | open "Downloads"  (open or bring forward an app, or open a
+                                       folder; the client resolves the name)
     press #N | click #N  type #N "text"  focus #N   (act on element N of the
                                                      accessibility table)
 
@@ -29,7 +31,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note", "point", "focus",
+    "wait", "inspect", "say", "done", "task", "note", "point", "focus", "open",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -41,12 +43,13 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"} | ELEMENT_VERBS
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
-STRING_VERBS = {"type", "say", "done", "note", "point"}
+STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
+MAX_OPEN_CHARS = 200
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
@@ -138,6 +141,22 @@ def _unquote(text: str) -> str:
             i += 1
         return "".join(out)
     return s
+
+
+def _unterminated_quote(text: str) -> bool:
+    """True when `text` opens a quote that never closes (a cut-off line)."""
+    s = text.strip()
+    if not s or s[0] not in "\"'":
+        return False
+    i = 1
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == s[0]:
+            return False
+        i += 1
+    return True
 
 
 def _clean(line: str) -> str:
@@ -252,6 +271,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
+        if _unterminated_quote(rest):
+            return bad("unterminated quoted string")
         text = _unquote(rest)
         if verb in {"type"} and not text:
             return bad("type needs text")
@@ -259,6 +280,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
+        if verb == "open" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+            return bad(f"open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)")
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -352,6 +375,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
         sub, _, tail = rest.partition(" ")
         sub = sub.lower()
         if sub == "add":
+            if _unterminated_quote(tail):
+                return bad("unterminated quoted string")
             text = _unquote(tail)
             if not text:
                 return bad("task add needs text")
