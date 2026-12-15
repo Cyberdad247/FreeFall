@@ -41,6 +41,61 @@ import Testing
         #expect(a.idleFor(now: 6) == 1)
     }
 
+    // Karabiner-Elements posts untagged flagsChanged events that repeat the
+    // current modifier state when the frontmost app changes (#371).
+    @Test func flagsChangedWithoutAStateChangeDoesNotInterrupt() {
+        let shift: UInt64 = 0x20000
+        var a = InputArbiter()
+        let d = run(&a, [
+            (ObservedInput(kind: .flagsChanged, time: 1, flags: 0), true),
+            (ObservedInput(kind: .flagsChanged, time: 1.1, flags: 0), true),
+            (ObservedInput(kind: .flagsChanged, time: 2, flags: shift), false),
+            (ObservedInput(kind: .flagsChanged, time: 3, flags: shift), true),
+        ])
+        #expect(d == [.ignore, .ignore, .ignore, .ignore])
+        #expect(a.idleFor(now: 3) == 1)
+        // A real key still takes over after the noise.
+        #expect(a.observe(ObservedInput(kind: .keyDown, keyCode: 0, time: 4), agentBusy: true) == .interrupt)
+    }
+
+    @Test func realModifierPressOrReleaseStillTakesOver() {
+        let shift: UInt64 = 0x20000, command: UInt64 = 0x100000
+        var a = InputArbiter()
+        let d = run(&a, [
+            (ObservedInput(kind: .flagsChanged, time: 1, flags: shift), true),          // press shift
+            (ObservedInput(kind: .flagsChanged, time: 2, flags: shift | command), true), // add command while holding shift
+            (ObservedInput(kind: .flagsChanged, time: 3, flags: shift), true),          // release command
+            (ObservedInput(kind: .flagsChanged, time: 4, flags: 0), true),              // release shift
+        ])
+        #expect(d == [.interrupt, .interrupt, .interrupt, .interrupt])
+    }
+
+    @Test func modifierHeldBeforeTheRunThenReleasedTakesOver() {
+        let option: UInt64 = 0x80000
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1, flags: option), agentBusy: false) == .ignore)
+        // A remapper repeating the held state mid-run is not a takeover.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: option), agentBusy: true) == .ignore)
+        // Letting go of the key is.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: 0), agentBusy: true) == .interrupt)
+    }
+
+    @Test func ownTaggedModifierEventsDoNotMoveTheKnownState() {
+        let command: UInt64 = 0x100000
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, userData: Freefall.eventTag, time: 1, flags: command), agentBusy: true) == .ignore)
+        #expect(a.lastFlags == 0)
+        // An untagged event that repeats the state before ours is still no change.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: 0), agentBusy: true) == .ignore)
+        // The user pressing command is a change.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: command), agentBusy: true) == .interrupt)
+    }
+
+    @Test func flagsChangedWithoutKnownStateStillInterrupts() {
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1), agentBusy: true) == .interrupt)
+    }
+
     @Test func smallMouseJitterDoesNotInterrupt() {
         var a = InputArbiter()
         let d = run(&a, [

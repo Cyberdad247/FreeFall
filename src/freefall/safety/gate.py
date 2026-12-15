@@ -74,10 +74,53 @@ from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 
+# Running a script straight from the network, however it is spelled:
+# - piped into a shell later on the same line (`curl x | sh`, `| /bin/bash`,
+#   `| tee f | sh`), also behind a wrapper (`| env -i sh`, `| xargs sh`,
+#   `| nohup bash`, `| (sh)`, `| $SHELL`) or through output process
+#   substitution (`curl x > >(sh)`, `curl -o >(bash) x`);
+# - handed to a shell, eval or source through $(...), `...`, <(...) or zsh's
+#   =(...), wherever the fetch sits inside it (`sh -c "$(curl x)"`,
+#   `sh -c "$(echo; curl x)"`, `bash <(exec curl x)`, `zsh =(curl x)`).
+# The shell name ends at a word boundary, so checking a download
+# (`curl x | shasum`) is not denied. The pipe scan stops at a line break, so
+# prose or a Markdown table that mentions curl and bash on different lines is
+# not denied (a trailing `\` continues the line: normalize_for_deny joins it),
+# and an empty pipe segment (`| curl | 8.4 | | bash |`, a one-line table) is
+# not a pipe into bash.
+# Cost: the pipe scan stops at the next curl/wget (whose own match covers the
+# rest), and the substitution scan stops at the next shell word and skips
+# whole $(...) groups, so text is not rescanned from many starts. The slowest
+# input found (`sh$(` repeated, every group left open) takes about 9 ms at
+# the 2,000-character `type` cap.
+_SHELL = r"(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b"
+_FETCH = r"\b(?:curl|wget)\b"
+# Programs that run the command after them: `| env -i sh`, `| xargs -0 sh -c`.
+_WRAP = (
+    r"(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|"
+    r"caffeinate|unbuffer)"
+)
+_PIPE = r"(?<!\|)(?<!\|\s)\|(?!\|)&?"
+_TARGET = (
+    rf"[({{]?\s*(?:(?:[\w./-]*/)?{_WRAP}\b[^|;&()\r\n]*?\s)?"
+    rf"(?:(?:[\w./-]*/)?{_SHELL}|\$\{{?SHELL\b)"
+)
+_OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
+_STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
+# Between the shell word and the substitution: no ; & | or line break outside
+# a $(...) group, and no second shell word (its own match starts there).
+_BETWEEN = (
+    rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
+    r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
+)
+_REMOTE_SCRIPT = (
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*{_TARGET}"
+    rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
+)
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable)",
-    re.I,
+    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
 # of blocking ordinary prose such as "please format the report".
@@ -105,6 +148,12 @@ WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 def normalize_for_deny(text: str) -> str:
     """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
     out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
+    # A backslash before a line break continues the command on the next line.
+    out = re.sub(r"\\\r?\n", " ", out)
+    # Quotes inside or around a bare word vanish in the shell: ba''sh,
+    # b"a"sh, 'sh' and $'curl' run bash, sh and curl.
+    out = re.sub(r"\$'([\w./-]*)'", r"\1", out)
+    out = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", out)
     # The shell drops a backslash before a letter or digit: s\udo runs sudo.
     return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
 
@@ -231,6 +280,10 @@ TEXT_VERBS = {"type", "el_type"}
 # such as Delete, from one typed letter).
 FAST_INPUT_ROLES = {"AXTextField", "AXSearchField"}
 FAST_VERBS = {"el_press", "el_type"}
+# A fast line goes to the client with `ax_only`: if the field refuses AX
+# focus, the client refuses the line with this error instead of clicking or
+# typing at the element's centre, and the brain checks it the normal way.
+AX_FOCUS_FAILED = "ax_focus_failed"
 # Names of fields that take credentials, payment, identity or recovery
 # details. Matched as substrings of every `readings()` copy of every name
 # (normalized, casefolded, marks stripped, lookalike letters as Latin), so a
@@ -267,11 +320,17 @@ _SENSITIVE_LATIN = (
     "number|nummer|numéro|número|numero|numer|"
     # payment
     "credit|crédit|crédito|kredit|debit|débit|billing|payment|zahlung|paiement|pago|pagamento|pagament|płatn|platn|"
-    "auth|2fa|mfa|two-factor|two factor"
+    "auth|2fa|mfa|two-factor|two factor|"
+    # more Latin-script languages: password (es clave, tr şifre, id sandi,
+    # sv lösenord, fi salasana, cs/sk heslo, hu jelszó, vi mật khẩu), card
+    # (tr kart, id kartu, vi thẻ), German bank code (BLZ), security
+    # questions (maiden name, answer, respuesta, Antwort, réponse)
+    "clave|sifre|şifre|sandi|losenord|lösenord|salasana|heslo|jelsz|mat khau|mật khẩu|"
+    "kart|kartu|thẻ|blz|maiden|answer|respuesta|antwort|reponse|réponse"
 )
 _SENSITIVE_OTHER = (
     # ru
-    "карт|код|пароль|парол|пин|пользоват|логин|учетн|учётн|почт|счет|счёт|банк|телефон|адрес|номер|"
+    "карт|код|пароль|парол|пин|пошт|пользоват|логин|учетн|учётн|почт|счет|счёт|банк|телефон|адрес|номер|"
     "подтвержд|провер|безопасн|срок|действ|держател|владел|восстанов|фраз|секрет|ключ|оплат|платеж|платёж|"
     # ar
     "بطاق|رمز|كود|كلمة المرور|كلمة السر|مستخدم|حساب|بريد|هاتف|جوال|عنوان|رقم|تحقق|أمان|امان|انتهاء|"
@@ -594,9 +653,12 @@ class SafetyGate:
         under: str = "",
         targets: Sequence[dict] = (),
         held: Iterable[str] = (),
+        allow_fast: bool = True,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
+        `allow_fast=False`: skip the fast path (a fast line whose AX focus
+        failed is checked again the normal way).
 
         `targets`: the table elements the action lands on as the brain sees
         them (under a pixel click or the pointer, or with keyboard focus for
@@ -608,7 +670,7 @@ class SafetyGate:
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
-            why = self.fast_allow(cmd, held)
+            why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)

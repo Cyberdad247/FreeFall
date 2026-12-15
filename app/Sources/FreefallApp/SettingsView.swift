@@ -21,13 +21,13 @@ struct SettingsView: View {
     }
 
     @ObservedObject var state: AppState
-    @State var pane: Pane? = .general
+    @ViewState var pane: Pane? = .general
     @StateObject var mic = MicrophonePermission()
     @StateObject var appNotes = AppNotesModel()
-    @State var noteApp = ""
-    @State var noteText = ""
+    @ViewState var noteApp = ""
+    @ViewState var noteText = ""
     /// The app whose notes Remove is about to delete (asks first).
-    @State var removeNotesApp: String?
+    @ViewState var removeNotesApp: String?
 
     var body: some View {
         NavigationSplitView {
@@ -201,8 +201,8 @@ struct SettingsView: View {
         }
     }
 
-    @State var keyDraft = KeychainDraft()
-    @State var keyAccount = "OPENAI_API_KEY"
+    @ViewState var keyDraft = KeychainDraft()
+    @ViewState var keyAccount = "OPENAI_API_KEY"
 
     var models: some View {
         Form {
@@ -340,7 +340,7 @@ struct SettingsView: View {
         }
     }
 
-    @State var microphoneList: [AudioInputDevice] = []
+    @ViewState var microphoneList: [AudioInputDevice] = []
 
     var voice: some View {
         Form {
@@ -422,8 +422,8 @@ struct SettingsView: View {
         .onAppear { microphoneList = state.microphones.inputDevices() }
     }
 
-    @State var launchAtLogin = false
-    @State var launchNote: String?
+    @ViewState var launchAtLogin = false
+    @ViewState var launchNote: String?
 
     var startupSection: some View {
         Section(header: FormHeader("Startup")) {
@@ -447,7 +447,7 @@ struct SettingsView: View {
         }
     }
 
-    @State var memoryContents = MemoryStore.Contents()
+    @ViewState var memoryContents = MemoryStore.Contents()
 
     var memorySection: some View {
         Section(header: FormHeader("Memory")) {

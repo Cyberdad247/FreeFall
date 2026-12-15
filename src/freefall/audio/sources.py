@@ -13,7 +13,7 @@ CHUNK_MS = 30
 
 
 def read_wav(path: str | Path) -> tuple[bytes, int]:
-    """Return (mono PCM16LE bytes, sample_rate)."""
+    """Return (mono PCM16LE bytes, sample_rate). Reject incomplete frames before transcription."""
     with wave.open(str(path), "rb") as w:
         if w.getsampwidth() != 2:
             raise ValueError("only 16-bit PCM WAV is supported")
@@ -23,6 +23,9 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
         data = w.readframes(frames)
         if len(data) != frames * ch * 2:
             raise ValueError("truncated PCM WAV: audio ends before the declared frame count")
+        # getnframes() rounds down. A further read stays inside the WAV data chunk.
+        if w.readframes(1):
+            raise ValueError("truncated PCM WAV: incomplete final frame")
     if ch == 1:
         return data, rate
     samples = array.array("h")

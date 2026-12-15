@@ -129,6 +129,9 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                // Live sends no request that would reconnect: without a new
+                // session its open mic would stream to nothing.
+                if live { connect() }
             }
         }
     }
@@ -565,6 +568,7 @@ final class AppState: ObservableObject {
             status = .unreachable(why)
             brainNote = why
             failPending(why)
+            endLiveWithoutSession()
             return
         }
         status = .connecting
@@ -574,10 +578,7 @@ final class AppState: ObservableObject {
             return
         }
         brainNote = brain.running ? nil : "Starting the brain"
-        let accounts = keyAccountsForBrain
-        let read = brainKeys
-        brain.ensure(brainURL: url.absoluteString, providerSpec: providerSpec, arguments: brainArguments,
-                     keys: { read(accounts) }) { [weak self] outcome in
+        ensureBrain(url.absoluteString) { [weak self] outcome in
             // A newer connect() owns the session now; this completion is stale.
             guard let self, self.connectionAttempt == attempt else { return }
             if case .failed = outcome { self.brainHealth(false) } else if outcome == .started { self.brainHealth(true) }
@@ -592,8 +593,27 @@ final class AppState: ObservableObject {
                 self.brainNote = why
                 self.status = .unreachable(why)
                 self.failPending(why)
+                self.endLiveWithoutSession()
             }
         }
+    }
+
+    /// Starts the brain we own (or finds one running), then calls `done` on
+    /// the main queue; replaced in tests so no real brain starts.
+    lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
+        let accounts = self.keyAccountsForBrain
+        let read = self.brainKeys
+        self.brain.ensure(brainURL: url, providerSpec: self.providerSpec, arguments: self.brainArguments,
+                          keys: { read(accounts) }, done: done)
+    }
+
+    /// No session can open (the brain did not start, for example after a
+    /// mode change reconnected Live): Live turns off and closes the mic
+    /// instead of showing Listening with audio going nowhere.
+    private func endLiveWithoutSession() {
+        guard live else { return }
+        endLive(notify: false)
+        overlay.model.showError("No brain to talk to: Live is off")
     }
 
     /// A key or the model changed: restart the brain we started so it picks them up.

@@ -5,8 +5,8 @@ import SwiftUI
 /// (See, Send, Think, Act, App, Check). 780 x 520.
 struct HistoryView: View {
     @ObservedObject var state: AppState
-    @State var selection: String?
-    @State var query = ""
+    @ViewState var selection: String?
+    @ViewState var query = ""
 
     var filtered: [TaskRecord] {
         Self.filter(state.tasks, matching: query)

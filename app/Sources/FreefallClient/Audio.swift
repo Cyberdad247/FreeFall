@@ -154,7 +154,14 @@ public final class MicStreamer {
         let fmt = input.outputFormat(forBus: 0)
         converter = PCMConverter(from: fmt)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            // Left in place, this tap makes the next start install a second
+            // one on bus 0, and AVAudioEngine raises an uncaught exception.
+            input.removeTap(onBus: 0)
+            throw error
+        }
         running = true
     }
 

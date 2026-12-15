@@ -61,7 +61,7 @@ private func lines(_ widths: [CGFloat]) -> some View {
 
 struct WelcomeArt: View {
     let reduceMotion: Bool
-    @State private var float = false
+    @ViewState private var float = false
     var body: some View {
         ZStack {
             ForEach(0..<3) { i in

@@ -96,3 +96,42 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         reason = WINDOWS_KNOWN_FAILURES.get(item.nodeid.split("[", 1)[0].replace("\\", "/"))
         if reason:
             item.add_marker(pytest.mark.skip(reason=f"Windows: {reason} ({ISSUE})"))
+
+
+# Gate and hold tests may not depend on the OS that runs them. Every SafetyGate
+# they build (directly, as a WireGate, or through session.create) names its
+# platform, and the brain reads key names like that platform's brain
+# (brain_host.as_brain_host). Otherwise a macOS shortcut test passes on a Mac
+# and fails on Windows, or the other way round, without anyone noticing.
+# They run as a Mac brain on every runner unless a test names another host.
+GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_capture.py")
+
+
+@pytest.fixture(autouse=True)
+def _gate_tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
+    if not request.node.nodeid.replace("\\", "/").startswith(GATE_TESTS):
+        yield
+        return
+    from brain_host import as_brain_host, reads_windows_keys
+
+    from freefall.safety.gate import SafetyGate
+
+    as_brain_host(monkeypatch, "macos")
+    problems: list[str] = []
+    original = SafetyGate.__init__
+
+    def checked(self, *args, platform=None, **kw):
+        if platform is None:
+            problems.append("a SafetyGate without a platform: pass platform=, or platform in session.create")
+        elif (platform == "windows") != reads_windows_keys():
+            host = "a Windows brain" if reads_windows_keys() else "a Mac or Linux brain"
+            problems.append(
+                f"a {platform} gate while the brain reads key names like {host}: "
+                f"call brain_host.as_brain_host(monkeypatch, {platform!r})"
+            )
+        original(self, *args, platform=platform, **kw)
+
+    monkeypatch.setattr(SafetyGate, "__init__", checked)
+    yield
+    if problems:
+        pytest.fail("this gate test depends on the OS it runs on:\n  " + "\n  ".join(sorted(set(problems))))

@@ -160,7 +160,7 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
         .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
               note: "Recommended. Accurate and quick, 25 European languages."),
         .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
-              note: "Fastest, but misses more words. Uses your Mac's language: French, English, German or Spanish."),
+              note: "Fastest, but misses more words. English, French, German or Spanish. Uses your Mac's language by default."),
         .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
               note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
         .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
@@ -196,6 +196,17 @@ public enum SpeechModelState: Equatable, Sendable {
         case "error": self = .failed(parts.count == 2 ? parts[1] : "The speech model could not be installed.")
         default: return nil
         }
+    }
+
+    /// Why `freefall speech-model remove` failed, or nil when it removed the
+    /// model (exit status 0). The tool prints `error <reason>` and exits 1
+    /// when files stay behind; without such a line the reason is a general one.
+    public static func removalError(succeeded: Bool, output: [String]) -> String? {
+        if succeeded { return nil }
+        for line in output.reversed() where line.hasPrefix("error ") {
+            if case .failed(let why)? = SpeechModelState(line: line), !why.isEmpty { return why }
+        }
+        return "The speech model could not be removed."
     }
 }
 
@@ -507,12 +518,18 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// Newest frame seq the model had seen when it wrote this line.
     public var frame_seq: UInt32?
     public var element: ElementRef?
-    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil) {
+    /// The line took the brain's fast safety path: act through AX only, and
+    /// refuse with `ax_focus_failed` rather than click or type at the
+    /// element's centre when AX focus fails.
+    public var ax_only: Bool?
+    public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
+                axOnly: Bool? = nil) {
         self.cmd_id = cmdID
         self.line = line
         self.frame_seq = frameSeq
         self.mode = mode
         self.element = element
+        self.ax_only = axOnly
     }
 }
 
@@ -615,6 +632,11 @@ public struct ClockReport: Codable, Equatable, Sendable {
 public struct ErrorEvent: Codable, Equatable, Sendable {
     public var code: String
     public var message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
 }
 
 public enum Freefall {

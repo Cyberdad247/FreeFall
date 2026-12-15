@@ -20,6 +20,7 @@ from freefall.elements import parse_table
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate, fast_name_ok, plain_line
 
+from brain_host import as_brain_host
 from test_elements import FIELD, SEARCH, SEND, client, payload
 from test_server import send
 
@@ -34,7 +35,7 @@ def risk_calls(d: FakeDecider) -> int:
 
 async def assess(line, *els, gate=None, decider=None, **kw):
     d = decider or FakeDecider({"risk": 0})
-    g = gate or SafetyGate(d)
+    g = gate or SafetyGate(d, platform="macos")
     t = parse_table(payload(*els)) if els else None
     v = await g.assess(parse_line(line, elements=t), None, "Task: x", **kw)
     return v, d
@@ -47,7 +48,7 @@ def element_verdict(element, line):
     if not hasattr(p, "verb"):
         return None
     d = FakeDecider({"risk": 0})
-    return asyncio.run(SafetyGate(d).assess(p, None, "Task: x")), risk_calls(d)
+    return asyncio.run(SafetyGate(d, platform="macos").assess(p, None, "Task: x")), risk_calls(d)
 
 
 # ---------------------------------------------------------------- the gate
@@ -209,7 +210,32 @@ LANGUAGE_NAMES = {
     ],
     "ko": ["카드", "코드", "사용자 이름", "비밀번호", "핀 번호", "보안 코드", "일회용 비밀번호", "인증 코드"],
 }
-SENSITIVE_NAMES = REVIEW_NAMES + [n for names in LANGUAGE_NAMES.values() for n in names]
+# Code-keeper's second review: one field name per stem it found missing.
+SECOND_REVIEW_NAMES = [
+    "Clave",  # es password
+    "Sifre",  # tr password, without and with the cedilla
+    "Şifre",
+    "Kata sandi",  # id password
+    "Losenord",  # sv password, without and with the umlaut
+    "Lösenord",
+    "Salasana",  # fi password
+    "Heslo",  # cs/sk password
+    "Jelszó",  # hu password
+    "Mat khau",  # vi password, without and with marks
+    "Mật khẩu",
+    "Kart numarası",  # tr card
+    "Nomor kartu",  # id card
+    "Số thẻ",  # vi card
+    "BLZ",  # de bank code
+    "Mother's maiden name",
+    "Security answer",
+    "Respuesta secreta",
+    "Antwort",
+    "Reponse",
+    "Réponse",
+    "Електронна пошта",  # uk email
+]
+SENSITIVE_NAMES = REVIEW_NAMES + SECOND_REVIEW_NAMES + [n for names in LANGUAGE_NAMES.values() for n in names]
 
 
 @pytest.mark.parametrize("name", SENSITIVE_NAMES)
@@ -263,7 +289,7 @@ def test_names_it_does_not_understand_fail_closed(name):
 
 def test_a_secure_subrole_is_never_fast():
     field = el(3, "AXTextField", "Notes", subrole="AXSecureTextField")
-    assert not SafetyGate(None).fast_field(field)
+    assert not SafetyGate(None, platform="macos").fast_field(field)
 
 
 @pytest.mark.parametrize(
@@ -276,7 +302,7 @@ def test_line_breaks_and_control_characters_never_take_the_fast_path(text):
     assert not plain_line(text)
     p = parse_line('type #1 "x"', elements=parse_table(payload(FIELD)))
     p.args["text"] = text
-    v = asyncio.run(SafetyGate(FakeDecider({"risk": 0})).assess(p, None, "Task: x"))
+    v = asyncio.run(SafetyGate(FakeDecider({"risk": 0}), platform="macos").assess(p, None, "Task: x"))
     assert not v.fast
 
 
@@ -285,10 +311,17 @@ def test_line_breaks_still_ask_by_rule():
     assert v.action == "confirm" and not v.fast and risk_calls(d) == 0  # rule 2, no decider needed
 
 
-def test_held_keys_turn_typing_into_chords_and_are_never_fast():
+def test_held_keys_turn_typing_into_chords_and_are_never_fast(monkeypatch):
     # hold cmd, type "d" with shift held is Mail's Send: the chord rule asks.
     v, _ = asyncio.run(assess('type #1 "d"', FIELD, held={"cmd", "shift"}))
     assert v.action == "confirm" and not v.fast
+    # On Windows, alt held and "s" typed is Send in many mail apps: it asks too.
+    as_brain_host(monkeypatch, "windows")
+    d = FakeDecider({"risk": 0})
+    win = SafetyGate(d, platform="windows")
+    v, _ = asyncio.run(assess('type #1 "s"', FIELD, gate=win, decider=d, held={"option"}))
+    assert v.action == "confirm" and not v.fast
+    as_brain_host(monkeypatch, "macos")
     v, d = asyncio.run(assess('type #1 "x"', FIELD, held={"shift"}))  # no chord, but still no fast path
     assert not v.fast and risk_calls(d) == 1
     v, d = asyncio.run(assess("press #1", FIELD, held={"mouse"}))
@@ -351,7 +384,7 @@ def test_nothing_held_keeps_the_fast_path_on_the_app_client():
 @pytest.mark.parametrize("held", [{"cmd"}, {"mouse"}])
 def test_a_key_held_after_the_fast_check_withdraws_it_at_dispatch(held):
     # Assessed with nothing held; a hold ran before this line was dispatched.
-    g = SafetyGate(FakeDecider({"risk": 0}))
+    g = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
     p = parse_line('type #1 "x"', elements=parse_table(payload(FIELD)))
     v = asyncio.run(g.assess(p, None, "Task: x"))
     assert v.fast and v.action == "allow"
@@ -370,9 +403,9 @@ def test_rules_run_before_the_fast_path():
 
 def test_fast_path_off_and_risk_check_off():
     d = FakeDecider({"risk": 0})
-    v, _ = asyncio.run(assess("press #1", FIELD, gate=SafetyGate(d, fast_path=False), decider=d))
+    v, _ = asyncio.run(assess("press #1", FIELD, gate=SafetyGate(d, fast_path=False, platform="macos"), decider=d))
     assert not v.fast and risk_calls(d) == 1
-    v, _ = asyncio.run(assess("press #1", FIELD, gate=SafetyGate(None, mode="off")))
+    v, _ = asyncio.run(assess("press #1", FIELD, gate=SafetyGate(None, mode="off", platform="macos")))
     assert v.action == "allow" and not v.fast  # off means no check at all, not a fast one
 
 
@@ -384,15 +417,18 @@ def test_config_default_and_untrusted_cwd_config():
 
 
 # ---------------------------------------------- brain and server, no model
-async def run_task(monkeypatch, script):
+async def run_task(monkeypatch, script, platform="macos", reply=None, sent=None, risk_score=0):
     """Fake planner writes `script` against FIELD/SEARCH/SEND; returns
-    (lines the client ran, first line of each risk question)."""
-    decider = FakeDecider({"risk": 0, "step_done": 1.0})
+    (lines the client ran, first line of each risk question). `reply(cmd)`
+    gives the client's result fields for a command (default ok); `sent`
+    collects every command dict the client got."""
+    decider = FakeDecider({"risk": risk_score, "step_done": 1.0})
     monkeypatch.setattr("freefall.decide.fake.create", lambda *_: decider)
     planner = FakeProvider(script=[script, 'done "stopped"\n'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran = []
-    async with client(decider="fake") as (ws, s):
+    as_brain_host(monkeypatch, platform)
+    async with client(decider="fake", platform=platform) as (ws, s):
         await send(ws, "ax.elements", **payload(FIELD, SEARCH, SEND))
         await asyncio.sleep(0.05)
         await send(ws, "input.text.append", text="Search for Jev")
@@ -402,14 +438,58 @@ async def run_task(monkeypatch, script):
                 kind, data = event["type"], event["data"]
                 if kind == "computer.commands":
                     for c in data["cmds"]:
-                        ran.append(c["line"])
-                        await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                        if sent is not None:
+                            sent.append(c)
+                        result = dict(cmd_id=c["cmd_id"], at=1, ok=True)
+                        if reply is not None:
+                            result.update(reply(c))
+                        if result["ok"]:
+                            ran.append(c["line"])
+                        await send(ws, "computer.command.results", results=[result])
                 elif kind == "confirm.request":
                     await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=False)
                 elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
                     break
     risk = [c["text"].split("\n")[0] for c in decider.calls if "risk" in c["questions"]]
     return ran, risk
+
+
+def test_a_fast_line_whose_ax_focus_fails_is_checked_again_and_resent(monkeypatch):
+    # The client refuses an `ax_only` line when the field refuses AX focus
+    # (it would otherwise click its centre); the brain asks the decider and
+    # sends the same line again without the flag.
+    sent = []
+
+    def reply(c):
+        return dict(ok=False, error="ax_focus_failed") if c.get("ax_only") else {}
+
+    ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent))
+    typed = [c for c in sent if c["line"] == 'type #1 "Jev"']
+    assert [c.get("ax_only") for c in typed] == [True, None]
+    assert risk == ['Proposed action: type #1 "Jev"']
+    assert ran[0] == 'type #1 "Jev"'
+
+
+def test_a_fast_line_whose_recheck_asks_is_not_resent_when_declined(monkeypatch):
+    # The decider now scores it risky; the test declines the confirmation.
+    sent = []
+
+    def reply(c):
+        return dict(ok=False, error="ax_focus_failed") if c.get("ax_only") else {}
+
+    ran, risk = asyncio.run(
+        run_task(monkeypatch, 'type #1 "Jev"\ndone "typed"\n', reply=reply, sent=sent, risk_score=4)
+    )
+    typed = [c for c in sent if c["line"] == 'type #1 "Jev"']
+    assert [c.get("ax_only") for c in typed] == [True]  # declined: never sent again
+    assert risk == ['Proposed action: type #1 "Jev"'] and ran == []
+
+
+def test_ordinary_fast_lines_carry_ax_only_and_other_lines_do_not(monkeypatch):
+    sent = []
+    asyncio.run(run_task(monkeypatch, 'type #1 "Jev"\npress #2\ndone "searched"\n', sent=sent))
+    flags = {c["line"]: c.get("ax_only") for c in sent}
+    assert flags['type #1 "Jev"'] is True and flags["press #2"] is None
 
 
 def test_brain_skips_the_decider_only_for_element_typing(monkeypatch):

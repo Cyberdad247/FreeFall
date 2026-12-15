@@ -54,6 +54,16 @@ import Testing
         #expect(SpeechModelState(line: "Traceback") == nil && SpeechModelState(line: "progress x") == nil)
     }
 
+    @Test func aFailedSpeechModelRemovalShowsTheToolsReason() {
+        #expect(SpeechModelState.removalError(succeeded: true, output: ["missing"]) == nil)
+        let why = "Cannot remove the speech model: Permission denied"
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error " + why]) == why)
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["Traceback", "error " + why, "noise"]) == why)
+        // An older brain, or a crash, prints no reason: still say it failed.
+        #expect(SpeechModelState.removalError(succeeded: false, output: []) == "The speech model could not be removed.")
+        #expect(SpeechModelState.removalError(succeeded: false, output: ["error"]) == "The speech model could not be removed.")
+    }
+
     @Test func sessionCreateAdvertisesLiveCapabilities() throws {
         let c = SessionCreate(displays: [], mode: .background, inputBackend: "pid-events")
         #expect(c.capabilities == ["ax.query", "ax.elements", "live", "voice.out"])

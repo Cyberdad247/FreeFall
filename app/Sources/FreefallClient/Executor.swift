@@ -595,7 +595,12 @@ public final class Executor {
     /// Dry-run only re-reads it. Otherwise the AX action comes first; when the
     /// element has none, the command falls back to a click or typed keys at
     /// the element (the same path, and checks, as pixel commands).
-    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?) -> ExecOutcome {
+    /// `axOnly` (the brain's fast safety path): never fall back to a click or
+    /// typed keys at the element's centre when AX focus or press fails;
+    /// refuse with `ax_focus_failed` instead, so the brain checks the line
+    /// the normal way before it is sent again.
+    public func executeElement(_ cmd: Command, node: AXNode, expected: ElementSnapshot, mapping: Mapping?,
+                               axOnly: Bool = false) -> ExecOutcome {
         func fail(_ why: String, _ detail: String? = nil) -> ExecOutcome {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
@@ -631,6 +636,7 @@ public final class Executor {
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
+            if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
             }
@@ -652,7 +658,7 @@ public final class Executor {
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
-            var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus,
+            var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
                                       axInsert: { self.axType(text, app: app, planned: []) },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
@@ -670,10 +676,16 @@ public final class Executor {
     /// path, with its window checks) and the target must then be frontmost,
     /// otherwise nothing is typed (`off_target_element`). Background mode
     /// posts keys to the target's pid, so it needs no such check.
-    func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool,
+    /// `axOnly`: no click at the centre; a field that refuses AX focus, or a
+    /// drive-mode target that is not frontmost, refuses with `ax_focus_failed`.
+    static let axFocusFailed = ExecOutcome(ok: false, error: "ax_focus_failed", via: "none",
+                                           observed: ["detail": "the field refused AX focus; nothing was clicked or typed"])
+
+    func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
                          axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
         var clicked = false
         if !focus() {
+            if axOnly { return Self.axFocusFailed }
             let c = clickCenter()
             guard c.ok else { return c }
             clicked = true
@@ -681,6 +693,7 @@ public final class Executor {
         if let out = axInsert() { return out }
         if mode == .drive && frontmostPID() != pid {
             if !clicked {
+                if axOnly { return Self.axFocusFailed }
                 let c = clickCenter()
                 guard c.ok else { return c }
             }

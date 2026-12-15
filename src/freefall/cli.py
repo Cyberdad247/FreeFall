@@ -1489,7 +1489,11 @@ def cmd_speech_model(args):
     from .audio import local_speech
 
     if args.action == "remove":
-        local_speech.remove(args.model)
+        try:
+            local_speech.remove(args.model)
+        except local_speech.LocalSpeechError as exc:
+            print(f"error {exc}", flush=True)
+            return 1
         print("missing", flush=True)
         return 0
     runtime = local_speech.runtime_available()

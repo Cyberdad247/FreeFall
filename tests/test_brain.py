@@ -27,7 +27,7 @@ def make(script, decider=None, delay=0.0, **cfg):
         decider=decider,
         ring=ring,
         executor=Executor(backend, clock, ks),
-        gate=SafetyGate(decider),
+        gate=SafetyGate(decider, platform=cfg.get("platform")),  # the brain's platform, if the test names one
         clock=clock,
         killswitch=ks,
         config=BrainConfig(**{"max_turns": 3, **cfg}),

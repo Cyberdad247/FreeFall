@@ -64,7 +64,7 @@ def test_a_refused_turn_does_not_leave_its_planned_focus(monkeypatch, platform, 
 def test_a_repeat_skipped_line_does_not_leave_its_planned_focus():
     # The server stops the task on a skipped line; the CLI brain goes on, so
     # the focus planned for the skipped line must not outlive it.
-    brain, _, backend, _ = make('done "x"\n')
+    brain, _, backend, _ = make('done "x"\n', platform="macos")
     brain.table = parse_table(payload(SEARCH))
     line = parse_line('type #3 "x"', elements=brain.table)
     brain._plan(line)

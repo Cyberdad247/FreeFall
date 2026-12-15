@@ -18,6 +18,7 @@ import asyncio
 import pytest
 
 from freefall.brain.prompt import BACKGROUND_HINT, system_prompt
+from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.server.dispatch import CLIPBOARD_NOTICE, MAX_RECOVERIES, RECOVERY_HINTS, recoverable
 from freefall.server.session import HISTORY_END, HISTORY_START, HISTORY_TTL_S, history_hint
@@ -75,6 +76,38 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     # The second turn was told what happened and what to do instead.
     feedback = seen[1][1]
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
+
+
+@pytest.mark.parametrize(
+    ("first", "sent"),
+    [
+        (['open "Missing"'], ['open "Missing"']),
+        (["click 10 10", 'open "Missing"'], ["click 10 10", 'open "Missing"']),
+        (["click 10 10", "press cmd+space"], ["click 10 10"]),
+    ],
+)
+def test_refusal_gets_a_retry_even_if_early_step_done_would_pass(monkeypatch, first, sent):
+    # The verifier sees only the screen. Even a confident guess cannot undo a
+    # known refusal, including one after a successful click in the same turn.
+    seen, lines = [], []
+    planner(monkeypatch, [first, ['open "Safari"', 'done "opened Safari"']], seen)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"step_done": 0.95}))
+
+    async def request(key, kind, timeout, *, cmds):
+        line = cmds[0]["line"]
+        lines.append(line)
+        return {"ok": False, "error": "open_not_found"} if line == 'open "Missing"' else {"ok": True}
+
+    async def run():
+        async with client("background", platform="macos") as (_, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            monkeypatch.setattr(s, "request", request)
+            return await s.brain(planning=True).run("open Safari")
+
+    result = asyncio.run(run())
+    assert lines == [*sent, 'open "Safari"', 'done "opened Safari"']
+    assert result.status == "done" and result.summary == "opened Safari"
 
 
 def test_refusals_in_a_row_are_capped(monkeypatch):

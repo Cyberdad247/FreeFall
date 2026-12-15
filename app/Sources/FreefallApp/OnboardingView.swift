@@ -15,13 +15,13 @@ struct OnboardingView: View {
     @ObservedObject var state: AppState
     @StateObject var perms = PermissionsModel()
     @StateObject var mic = MicrophonePermission()
-    @State var flow: OnboardingFlow
-    @State var keyDraft = KeychainDraft()
-    @State var apps: [String] = []
-    @State var guide: GuidePhase
-    @State var guideTask: Task<Void, Never>?
-    @State var launchAtLogin = false
-    @State var launchNote: String?
+    @ViewState var flow: OnboardingFlow
+    @ViewState var keyDraft = KeychainDraft()
+    @ViewState var apps: [String] = []
+    @ViewState var guide: GuidePhase
+    @ViewState var guideTask: Task<Void, Never>?
+    @ViewState var launchAtLogin = false
+    @ViewState var launchNote: String?
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.colorScheme) var scheme
     @Environment(\.onboardingStatic) var isStatic

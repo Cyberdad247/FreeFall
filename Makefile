@@ -163,7 +163,7 @@ PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
 # The public tree's leak scan; the dev repo runs the export check instead (end of file).
 LEAK_SCAN = $(TPY)/python scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-types ci-schema ci-python ci-rust ci-swift ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
+.PHONY: ci tools fmt ci-lint ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
 ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
@@ -207,7 +207,15 @@ ci-rust: venv
 	$(CARGO) clippy --locked --manifest-path $(CLIENTS) --workspace --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 	FREEFALL_PYTHON=$(abspath $(PY)) $(CARGO) test --locked --manifest-path $(CLIENTS)
 
-ci-swift:
+# A bare @State attribute fails to build with the macOS 27 SDK under Command
+# Line Tools (it is a macro there whose plugin ships only with Xcode, #386).
+# Views use @ViewState (app/Sources/*/ViewState.swift) instead. Catches
+# @State, @SwiftUI.State and @State<...>; comment lines are skipped.
+ci-swift-lint:
+	@if grep -rnE '@(SwiftUI\.)?State([^A-Za-z0-9_]|$$)' app/Sources app/Tests | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then \
+		echo "bare @State found: use @ViewState instead (#386)"; exit 1; fi
+
+ci-swift: ci-swift-lint
 	@if [ "$$(uname -s)" = Darwin ]; then \
 		swift build --package-path app && app/scripts/test.sh; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi

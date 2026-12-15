@@ -311,12 +311,35 @@ public final class ClientSession {
         Task {
             do { try await c.start() } catch {
                 await MainActor.run {
-                    self.capturing = false
-                    self.events.log("capture failed: \(error.localizedDescription)")
+                    self.captureStartFailed(c, error: error, permitted: ScreenCapturer.hasPermission)
                 }
             }
         }
         watchTargetApp()
+    }
+
+    private var lastCaptureFailure: String?
+
+    /// The socket can be healthy even when capture never produced a frame.
+    /// Keep system error text and private app names out of the overlay.
+    func captureStartFailed(_ source: ScreenCapturer, error: Error, permitted: Bool) {
+        guard capturer === source, !source.stopped else { return }
+        capturing = false
+        let cause = error as NSError
+        let message: String
+        if !permitted {
+            message = "Check Screen Recording permission"
+        } else if cause.domain == "Freefall", cause.code == 2 {
+            message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
+        } else {
+            message = "Screen capture failed. Try reconnecting."
+        }
+        events.log("capture failed: \(cause.domain) (\(cause.code))")
+        // Launching any app can trigger a retry in Private mode.
+        guard lastCaptureFailure != message else { return }
+        lastCaptureFailure = message
+        overlay?.model.showError(message)
+        events.error(ErrorEvent(code: "capture_start", message: message))
     }
 
     /// False when target-app capture refused (app not on screen yet) or the
@@ -492,6 +515,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen else { return }
+        lastCaptureFailure = nil
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
@@ -970,7 +994,8 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping)
+            let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
+                                             axOnly: cmd.ax_only == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {

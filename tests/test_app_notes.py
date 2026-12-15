@@ -347,6 +347,14 @@ def test_cli_json_is_ascii_and_works_under_a_latin1_locale(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHONIOENCODING", "PYTHONUTF8"))}
     env.update(LC_ALL="en_US.ISO8859-1", LANG="en_US.ISO8859-1", PYTHONUTF8="0")
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    # The app passes the note as UTF-8 argv. macOS (and Windows) Python reads
+    # argv as UTF-8 whatever the locale; on Linux the locale decodes argv
+    # (Latin-1, or ASCII when the locale is not installed), and a Latin-1
+    # terminal there sends Latin-1 bytes, which that decodes right.
+    probe = [sys.executable, "-c", "import sys; print(sys.getfilesystemencoding())"]
+    argv_encoding = subprocess.run(probe, capture_output=True, env=env, text=True, timeout=60).stdout.strip()
+    if argv_encoding.lower().replace("-", "") != "utf8":
+        pytest.skip(f"argv is decoded as {argv_encoding} under this locale here, not as UTF-8 like the app sends it")
     cmd = [
         sys.executable,
         "-m",
@@ -413,3 +421,101 @@ def test_shown_name_hint_matches_the_bundle_name_only():
     assert shown_name_hint("Courrier", running) is None
     assert shown_name_hint("Notes", running) is None
     assert shown_name_hint("Mailspring", running) is None
+
+
+class FakeMsvcrt:
+    """msvcrt.locking as Windows behaves: a byte lock held per file handle,
+    so two handles in one process exclude each other like two processes."""
+
+    LK_UNLCK, LK_LOCK, LK_NBLCK = 0, 1, 2
+
+    def __init__(self):
+        import threading
+
+        self.guard = threading.Lock()
+        self.owner = None
+        self.calls = []
+
+    def locking(self, fd, mode, nbytes):
+        self.calls.append(mode)
+        assert nbytes == 1
+        with self.guard:
+            if mode == self.LK_UNLCK:
+                assert self.owner == fd, "unlocked by a handle that does not hold the lock"
+                self.owner = None
+                return
+            if self.owner is not None:
+                raise OSError(36, "Resource deadlock avoided")
+            self.owner = fd
+
+
+def test_parallel_writers_on_windows_wait_for_the_lock(tmp_path, monkeypatch):
+    import freefall.app_notes as module
+    from concurrent.futures import ThreadPoolExecutor
+
+    fake = FakeMsvcrt()
+    monkeypatch.setattr(module, "fcntl", None)
+    monkeypatch.setattr(module, "msvcrt", fake)
+    path = tmp_path / "data"
+    apps = [f"App{i}" for i in range(MAX_APPS)]
+
+    def write(i):
+        AppNotes.in_data_dir(path).add(apps[i % MAX_APPS], f"note {i}")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(MAX_APPS * 3)))
+    notes = json.loads((path / "app-notes.json").read_text(encoding="utf-8"))["apps"]
+    assert sum(len(lines) for lines in notes.values()) == MAX_APPS * 3  # no change lost
+    assert fake.owner is None and fake.calls.count(fake.LK_UNLCK) == MAX_APPS * 3
+    assert not list(path.glob("*.tmp"))
+
+
+def test_a_windows_lock_held_too_long_is_a_plain_error(tmp_path, monkeypatch):
+    import freefall.app_notes as module
+
+    fake = FakeMsvcrt()
+    fake.owner = -1  # another program holds it and never lets go
+    monkeypatch.setattr(module, "fcntl", None)
+    monkeypatch.setattr(module, "msvcrt", fake)
+    monkeypatch.setattr(module, "LOCK_WAIT_S", 0.05)
+    with pytest.raises(AppNotesError, match="kept the per-app notes locked"):
+        AppNotes.in_data_dir(tmp_path).add("Mail", "Sign with Sam")
+
+
+def _sharing_error(code):
+    exc = PermissionError(13, "The process cannot access the file")
+    exc.winerror = code
+    return exc
+
+
+@pytest.mark.parametrize("code", [5, 32])
+def test_a_notes_file_another_program_has_open_is_replaced_after_a_retry(tmp_path, monkeypatch, code):
+    import freefall.app_notes as module
+
+    real, failures = module.os.replace, [_sharing_error(code), _sharing_error(code)]
+
+    def busy_then_free(src, dst):
+        if failures:
+            raise failures.pop()
+        return real(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", busy_then_free)
+    monkeypatch.setattr(module, "SHARING_RETRY_S", (0.0, 0.0, 0.0))
+    notes = AppNotes.in_data_dir(tmp_path)
+    notes.add("Mail", "Sign with Sam")
+    assert failures == [] and notes.all() == {"Mail": ["Sign with Sam"]}
+
+
+def test_other_permission_errors_are_not_retried(tmp_path, monkeypatch):
+    import freefall.app_notes as module
+
+    calls = []
+
+    def denied(src, dst):
+        calls.append(src)
+        raise PermissionError(13, "Permission denied")  # no winerror: not a sharing violation
+
+    monkeypatch.setattr(module.os, "replace", denied)
+    with pytest.raises(PermissionError):
+        AppNotes.in_data_dir(tmp_path).add("Mail", "Sign with Sam")
+    assert len(calls) == 1 and not list(tmp_path.glob("*.tmp"))

@@ -81,6 +81,36 @@ import Testing
         #expect(typed.ok && poster.log.contains { $0.0.kind == .unicode && $0.0.text == "Jev" })
     }
 
+    @Test func fastPathLineNeverFallsBackToAClickAtTheCentre() {
+        // `ax_only` (the brain's fast safety path): a field that refuses AX
+        // focus is refused, with nothing clicked or typed, in every mode.
+        for mode in [InputMode.background, .drive] {
+            let poster = RecordingPoster()
+            let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
+            e.frontmostPID = { 42 }
+            let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axOnly: true, axInsert: { nil },
+                                        clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
+            #expect(!out.ok && out.error == "ax_focus_failed")
+            #expect(poster.log.isEmpty && e.postedCount == 0)
+        }
+        // Drive mode with the target not frontmost would need a click to bring it forward: refused too.
+        let poster = RecordingPoster()
+        let e = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        e.frontmostPID = { 999 }
+        let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axOnly: true, axInsert: { nil },
+                                    clickCenter: { Issue.record("no click on a fast line"); return ExecOutcome(ok: true, via: "x") })
+        #expect(!out.ok && out.error == "ax_focus_failed" && poster.log.isEmpty)
+        // Without the flag (the normal path) the click fallback is unchanged.
+        var clicks = 0
+        let normal = Executor(mode: .background, targetApp: "FixtureApp", poster: RecordingPoster())
+        _ = normal.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
+                                   clickCenter: { clicks += 1; return ExecOutcome(ok: false, error: "stub", via: "none") })
+        #expect(clicks == 1)
+        // The wire field decodes.
+        let wire = try? JSONDecoder().decode(WireCommand.self, from: Data(#"{"cmd_id":"c","line":"press #1","ax_only":true}"#.utf8))
+        #expect(wire?.ax_only == true)
+    }
+
     @Test func backgroundTypeIntoElementKeepsItsKeyFallback() {
         // Background mode posts keys to the target's pid, so frontmost does not matter.
         let poster = RecordingPoster()
@@ -450,6 +480,29 @@ import Testing
         tap.handle(UserInputTap.observe(.keyDown, event(.keyDown, key: 53), time: 2.0)!)
         tap.handle(UserInputTap.observe(.keyDown, event(.keyDown, key: 53), time: 2.5)!)
         #expect(seen == [.interrupt, .killAll])
+    }
+
+    func flagsEvent(_ flags: CGEventFlags) -> CGEvent {
+        let ev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: true)!
+        ev.type = .flagsChanged
+        ev.flags = flags
+        return ev
+    }
+
+    @Test func tapIgnoresRepeatedModifierStateButNotARealPress() {
+        let tap = UserInputTap(clock: SessionClock())
+        tap.agentBusy = { true }
+        var seen: [InputArbiter.Decision] = []
+        tap.onDecision = { d, _ in seen.append(d) }
+        // Karabiner-style sync with nothing held (#371), side and
+        // non-coalesced bits set: not a change.
+        let noise = flagsEvent(CGEventFlags(rawValue: CGEventFlags.maskNonCoalesced.rawValue | 0x2))
+        #expect(UserInputTap.observe(.flagsChanged, noise, time: 1)?.flags == 0)
+        tap.handle(UserInputTap.observe(.flagsChanged, noise, time: 1)!)
+        #expect(seen.isEmpty)
+        // The user presses shift during the run: takes over.
+        tap.handle(UserInputTap.observe(.flagsChanged, flagsEvent(.maskShift), time: 2)!)
+        #expect(seen == [.interrupt])
     }
 
     @Test @MainActor func firstMicrophoneClickRequestsAccessAndUpdatesStatus() async {

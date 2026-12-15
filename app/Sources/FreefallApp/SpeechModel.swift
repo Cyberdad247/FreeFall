@@ -10,6 +10,7 @@ final class SpeechModels: ObservableObject {
     @Published var available = true
     @Published var needsRuntime = false  // this brain has no local-stt extra: nothing to download into
     @Published private(set) var working: String?  // the model being downloaded or removed
+    @Published private(set) var removalErrors: [String: String] = [:]  // why the last remove failed, by model
     private var process: Process?
 
     func state(_ id: String) -> SpeechModelState { states[id] ?? .checking }
@@ -26,6 +27,7 @@ final class SpeechModels: ObservableObject {
     func install(_ id: String, then done: @escaping () -> Void) {
         guard process == nil else { return }
         working = id
+        removalErrors[id] = nil
         states[id] = .downloading(0)
         run(["install", id]) { [weak self] line in
             guard let s = SpeechModelState(line: line) else { return }
@@ -44,9 +46,17 @@ final class SpeechModels: ObservableObject {
     func remove(_ id: String) {
         guard process == nil else { return }
         working = id
-        run(["remove", id]) { _ in } end: { [weak self] ok in
+        removalErrors[id] = nil
+        var output: [String] = []
+        run(["remove", id]) { output.append($0) } end: { [weak self] ok in
             self?.working = nil
-            if ok { self?.states[id] = .missing }
+            if let why = SpeechModelState.removalError(succeeded: ok, output: output) {
+                // Files may remain: show why, and re-read what is really on disk.
+                self?.removalErrors[id] = why
+                self?.refresh()
+            } else {
+                self?.states[id] = .missing
+            }
         }
     }
 
@@ -155,6 +165,7 @@ struct SpeechRecognitionSection: View {
             }
             Text(m.note).font(T.callout).foregroundStyle(P.ink2)
             if case .failed(let why) = models.state(m.id) { Text(why).font(T.callout).foregroundStyle(.red) }
+            if let why = models.removalErrors[m.id] { Text(why).font(T.callout).foregroundStyle(.red) }
         }
     }
 
