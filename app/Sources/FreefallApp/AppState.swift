@@ -452,6 +452,11 @@ final class AppState: ObservableObject {
                                         configText: try? String(contentsOf: config, encoding: .utf8))
     }
 
+    /// Who receives per-app notes (the planner only), named like the disclosure.
+    var notesRecipient: String? {
+        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+    }
+
     var disclosureText: String {
         Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
     }

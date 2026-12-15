@@ -82,5 +82,25 @@ def test_done_is_not_an_error():
     assert errors == [] and notes == ["opened Mail"]
 
 
+FAKE_PASS = "-".join(["synthetic", "proxy", "pass"])  # built at runtime, not a literal credential
+
+
+@pytest.mark.parametrize("sep", ["/", "@", "/c@x:"])
+def test_planner_proxy_error_hides_the_password(monkeypatch, capsys, sep):
+    # --provider openai-realtime behind a SOCKS proxy: a malformed proxy URL
+    # comes back in the task error and must not reach the client, History or
+    # brain.log, even where the error quotes the password outside the URL.
+    from urllib.parse import quote
+
+    password = "ab" + sep + FAKE_PASS
+    monkeypatch.setenv("SOCKS_PROXY", "socks5h://user:" + quote(password, safe="") + "@127.0.0.1:9")
+    error = f"InvalidProxy: socks5h://user:{password}@127.0.0.1:9 (password {password} rejected)"
+    errors, notes, _ = finish(RunResult("error", error=error))
+    shown = errors[0]["message"]
+    assert shown.startswith("Task failed: InvalidProxy: socks5h://[redacted]@127.0.0.1:9")
+    for text in (shown, notes[0], capsys.readouterr().err):
+        assert FAKE_PASS not in text, text
+
+
 def test_message_is_bounded():
     assert len(failure_message(RunResult("error", error="x" * 2000))) == 300

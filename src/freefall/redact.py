@@ -26,6 +26,28 @@ _AUTH_SCHEMES = (
     r"(?:Token|ApiKey|API-Key|OAuth|Digest|Negotiate|Hawk|Mutual|HOBA"
     r"|MAC|HMAC|AWS4-HMAC-SHA256|SCRAM-SHA-[0-9]+)"
 )
+# redact() looks at this much of a text and drops the rest: errors are cut to
+# a few hundred characters by every caller, and a provider's whole error body
+# must not cost the brain seconds.
+MAX_SCAN = 64 * 1024
+_TOKEN = re.compile(r"\S+")
+
+
+def _scrub_url_credentials(match: re.Match[str]) -> str:
+    """user:password@ in a URL (a proxy URL in a connection error). The
+    password may hold "/" or "@", so scrub from the first :// to the last "@"
+    of the whitespace-free token; the host and port after it stay readable.
+    find/rfind keep this linear (the regex ://\\S*@ was quadratic)."""
+    token = match.group(0)
+    start = token.find("://")
+    if start < 0:
+        return token
+    at = token.rfind("@")
+    if at < start + 3:
+        return token
+    return token[:start] + "://" + MARK + token[at:]
+
+
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Authorization: Bearer <token>, Basic <token>
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
@@ -108,17 +130,22 @@ def proxy_passwords() -> list[str]:
 
 
 def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
-    """`text` with configured key values, `extra` values and token shapes scrubbed."""
+    """`text` with configured key values, the passwords of the proxies in use,
+    `extra` values, URL credentials and token shapes scrubbed."""
     if not text:
         return text
-    # Longest first across BOTH sources: replacing a short prefix value first
+    text = text[:MAX_SCAN]
+    # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible.
+    candidates = (*proxy_passwords(), *extra)
     values = sorted(
-        {*configured_secrets(), *(v for v in extra if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
+        {*configured_secrets(), *(v for v in candidates if v and len(v) >= _MIN_SECRET_LEN)}, key=len, reverse=True
     )
     for value in values:
         if value in text:
             text = text.replace(value, MARK)
+    if "://" in text:
+        text = _TOKEN.sub(_scrub_url_credentials, text)
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
     return text

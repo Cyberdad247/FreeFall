@@ -40,11 +40,29 @@ else
   echo "   Gatekeeper: not accepted (expected for an ad-hoc or un-notarized build)"
 fi
 
-echo "== no build paths inside the app (the build root and the home folder)"
+echo "== no build paths inside the app (the build root anywhere, the home folder in our files)"
 [ -n "${HOME:-}" ] || fail "HOME is not set"
 HOME_P="$(cd "$HOME" && pwd -P)"
-LEAKS="$(grep -r -l -a -F -e "$ROOT" -e "$HOME" -e "$HOME_P" "$APP" 2>/dev/null | head -5 || true)"
-[ -z "$LEAKS" ] || fail "build paths inside the app (strip or rebuild): $LEAKS"
+LEAKS="$(grep -r -l -a -F -e "$ROOT" "$APP" 2>/dev/null | head -5 || true)"
+[ -z "$LEAKS" ] || fail "the build root inside the app (strip or rebuild): $LEAKS"
+# The home folder is checked in the files we build, as dmg_brain.py does: not
+# in the bundled runtime's prebuilt PyPI wheels, built on their makers'
+# machines (on GitHub's macOS runners every build has the same home folder,
+# theirs and ours). The brain's own package and dist-info inside it are checked on
+# their own, and must be there. find -prune: grep's --exclude-dir matches
+# folder names anywhere, not this one path.
+RUNTIME="$APP/Contents/Resources/brain/python"
+OWN_PKG=""
+OWN_DIST=""
+for d in "$RUNTIME"/lib/python3*/site-packages/freefall; do [ -d "$d" ] && OWN_PKG="$d"; done
+for d in "$RUNTIME"/lib/python3*/site-packages/freefall-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
+[ -n "$OWN_PKG" ] || fail "no brain package (site-packages/freefall) inside the app"
+[ -n "$OWN_DIST" ] || fail "no freefall dist-info in the app's site-packages"
+LEAKS="$({
+  find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +
+  grep -r -l -a -F -e "$HOME" -e "$HOME_P" "$OWN_PKG" "$OWN_DIST"
+} 2>/dev/null | head -5 || true)"
+[ -z "$LEAKS" ] || fail "the home folder inside our own files (strip or rebuild): $LEAKS"
 echo "   none"
 
 echo "== no outside Python on the self-test PATH ($CLEAN_PATH)"

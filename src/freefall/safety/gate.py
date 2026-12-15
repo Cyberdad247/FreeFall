@@ -21,6 +21,21 @@ Order of checks:
    score and the client-reported focus apply.
 A low risk score never overrides rules 1-2 or the floor.
 
+Fast path (`fast_path=True`, the default): a first tier that answers in
+only for what cannot send, delete, pay or sign in. It applies after rules 1-2
+and only to element commands on an ordinary named text field (text field or
+search field) of the accessibility table:
+- `press #N` on it, which only moves focus;
+- `type #N "..."` of one plain line into it.
+Pixel clicks and pixel typing never take it. Never with a key or mouse
+button held (chords), never for text with a line break, control or format
+character, never for text areas (documents, terminals, editors), combo
+boxes, password fields, unnamed elements, elements in a dialog, or a name,
+label, placeholder, help or id that `fast_name_ok` does not clear (a risk
+word, a credential, payment, identity or recovery stem in any language of
+the lists, digits, or a script it does not cover). The name floor must be
+empty too. Everything else takes the normal path.
+
 `confirmations=False` (the user turned confirmations off) turns every
 `confirm` into `allow`; deny rules still apply.
 
@@ -55,7 +70,7 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider
-from ..decide.local import BACKS_OUT, LocalDecider, risky
+from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
 
@@ -205,6 +220,110 @@ CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"
 # keyboard focus inside the target app, like a move: no risk check.
 TEXT_VERBS = {"type", "el_type"}
 
+# Fast path (first tier). Pressing an ordinary text field by its element id
+# only moves focus, and one line typed into it by id cannot send, delete or
+# pay: Return, a send shortcut or a button press does that, and those are
+# checked on their own. Element commands only: the client re-reads the
+# element before acting, while a pixel click can land on an unnamed button
+# inside a field, a truncated table can mislead the hit test, and a page can
+# fake a text role. AXTextArea is left out (documents, terminals, code
+# editors), and so is AXComboBox (a select-style combo box picks an option,
+# such as Delete, from one typed letter).
+FAST_INPUT_ROLES = {"AXTextField", "AXSearchField"}
+FAST_VERBS = {"el_press", "el_type"}
+# Names of fields that take credentials, payment, identity or recovery
+# details. Matched as substrings of every `readings()` copy of every name
+# (normalized, casefolded, marks stripped, lookalike letters as Latin), so a
+# compound like Kartennummer or Bestätigungscode matches its stem. Broad on
+# purpose: a false match only costs one decider call.
+_SENSITIVE_LATIN = (
+    # password, user name, sign-in, email, account
+    "pass|pwd|kennw|wachtw|hasł|hasl|contrase|senha|mot de passe|mdp|parola|"
+    "user|benutzer|utilisateur|usuari|utilizador|utente|gebruiker|użytkown|uzytkown|nutzer|"
+    "login|log in|logon|sign in|signin|anmeld|einlogg|identifiant|connexion|inloggen|accedi|"
+    "mail|courriel|correo|account|konto|compte|cuenta|conta|conto|rekening|"
+    # card, card security code, bank
+    "card|karte|karten|carte|tarjeta|cartão|cartao|carta|kaart|karta|karty|"
+    "cvv|cvc|csc|cvn|cid|cryptogramme|prüfziffer|pruefziffer|iban|swift|routing|sort code|bank|"
+    # codes: OTP, verification, security
+    "code|codice|código|codigo|kod|otp|one-time|one time|einmal|"
+    "verif|bestätig|bestatig|vérif|weryfik|controll|"
+    "secur|sécur|segur|sicher|sicur|beveilig|bezpiecz|"
+    "token|secret|geheim|segredo|secreto|private|privat|privé|privad|"
+    # crypto wallet recovery
+    "seed|recover|recuper|récupér|wiederherst|herstel|odzysk|ripristin|phrase|mnemonic|wallet|"
+    # card expiry and holder
+    "expir|ablauf|gültig|gultig|verval|vencim|caducid|validade|scadenz|ważno|wazno|"
+    "valid thru|valid until|mm/yy|mm / yy|mm/aa|mm/jj|"
+    "holder|inhaber|titulaire|titular|titolare|kaarthouder|posiadacz|"
+    # digit and OTP-style boxes
+    "digit|ziffer|chiffre|dígito|digito|cifra|cijfer|cyfr|"
+    # phone, address, identity, numbers
+    "phone|telefon|téléphone|teléfono|telefone|telefoon|mobil|handy|cell|"
+    "address|adress|adresse|direcci|endereç|endereco|indirizz|adres|"
+    "birth|geburt|naissance|nacimiento|nascimento|urodz|"
+    "passport|passeport|pasaporte|reisepass|paszport|"
+    "social security|ssn|steuer|fiscal|tax|nif|cpf|dni|pesel|"
+    "number|nummer|numéro|número|numero|numer|"
+    # payment
+    "credit|crédit|crédito|kredit|debit|débit|billing|payment|zahlung|paiement|pago|pagamento|pagament|płatn|platn|"
+    "auth|2fa|mfa|two-factor|two factor"
+)
+_SENSITIVE_OTHER = (
+    # ru
+    "карт|код|пароль|парол|пин|пользоват|логин|учетн|учётн|почт|счет|счёт|банк|телефон|адрес|номер|"
+    "подтвержд|провер|безопасн|срок|действ|держател|владел|восстанов|фраз|секрет|ключ|оплат|платеж|платёж|"
+    # ar
+    "بطاق|رمز|كود|كلمة المرور|كلمة السر|مستخدم|حساب|بريد|هاتف|جوال|عنوان|رقم|تحقق|أمان|امان|انتهاء|"
+    "صلاحية|حامل|سري|استرداد|استعادة|عبارة|مفتاح|دفع|"
+    # hi
+    "कार्ड|कोड|पासवर्ड|उपयोगकर्ता|यूज़र|यूजर|पिन|खाता|ईमेल|फ़ोन|फोन|मोबाइल|पता|नंबर|संख्या|सत्यापन|"
+    "सुरक्षा|समाप्ति|धारक|ओटीपी|पुनर्प्राप्ति|वाक्यांश|"
+    # zh (simplified, traditional)
+    "卡|码|碼|密|用户|用戶|帐|账|帳|户|戶|邮|郵|电话|電話|手机|手機|地址|号|號|验证|驗證|安全|"
+    "有效期|持卡|助记|助記|恢复|恢復|私钥|私鑰|支付|"
+    # ja
+    "カード|コード|パスワード|ユーザ|暗証|口座|メール|携帯|住所|番号|認証|確認|セキュリティ|有効期限|"
+    "名義|秘密|復元|リカバリ|シード|フレーズ|"
+    # ko
+    "카드|코드|비밀번호|암호|사용자|아이디|계좌|이메일|메일|전화|휴대|주소|번호|인증|확인|보안|유효|만료|"
+    "소유자|명의|복구|시드|문구|비밀"
+)
+SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
+# Scripts of the languages the word lists cover. A name in any other script
+# (Greek, Thai, Hebrew ...) is not understood, so it takes the normal path.
+_KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
+
+
+def fast_name_ok(text: str) -> bool:
+    """True only for a field name the fast path understands and that names
+    nothing sensitive. Fails closed: digits (OTP boxes such as "Digit 1"),
+    fewer than two letters, letters from a script the lists do not cover,
+    Latin mixed with Cyrillic or Greek (Сard with a Cyrillic С), a risk word
+    or a sensitive stem in any reading."""
+    n = normalize(text)
+    letters = [ch for ch in n if ch.isalpha()]
+    if len(letters) < 2 or any(unicodedata.category(ch) == "Nd" for ch in n):
+        return False
+    scripts = set()
+    for ch in letters:
+        name = unicodedata.name(ch, "")
+        script = next((s for s in _KNOWN_SCRIPTS if name.startswith(s)), None)
+        if script is None:
+            return False
+        scripts.add(script)
+    if "LATIN" in scripts and "CYRILLIC" in scripts:
+        return False
+    if risky(text):
+        return False
+    return not any(SENSITIVE_FIELD.search(r) for r in readings(text))
+
+
+def plain_line(text: str) -> bool:
+    """One line of plain text: no line break, no control character (Tab,
+    Escape, backtab ...) and no format character (zero-width, bidi)."""
+    return not has_line_break(text) and not any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+
 
 @dataclass
 class Verdict:
@@ -213,14 +332,16 @@ class Verdict:
     risk: float | None = None  # normalized 0..1
     decision_ms: float | None = None
     backend: str = ""
+    fast: bool = False  # allowed by the fast path, without a decider call
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
     """The answer's score on 0..1, or None when it is unusable: missing, a
-    boolean, not a number, not finite (NaN, infinity) or outside 0..levels-1.
-    Never clamped: a decider that answers -1 or 7 is broken, and the gate
-    asks rather than reading it as "no risk" or "full risk"."""
-    if a.score is None or isinstance(a.score, bool):
+    boolean, a string (even "2"), not a number, not finite (NaN, infinity)
+    or outside 0..levels-1. Never clamped: a decider that answers -1 or 7 is
+    broken, and the gate asks rather than reading it as "no risk" or "full
+    risk"."""
+    if a.score is None or isinstance(a.score, (bool, str, bytes)):
         return None
     try:
         s = float(a.score)
@@ -256,7 +377,9 @@ class SafetyGate:
         live: bool = False,
         confirmations: bool = True,
         platform: str | None = None,
+        fast_path: bool = True,
     ):
+        self.fast_path = fast_path
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -322,9 +445,10 @@ class SafetyGate:
                     if v is not None:
                         return v
         keys = self.keys_down(cmd, held)
-        if keys and (cmd.verb == "press" or not cmd.args.get("modifier")):
-            # Only a non-modifier key going down fires a combo; holding cmd
-            # alone does nothing yet.
+        if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
+            # A combo fires once a non-modifier key is down with it: holding
+            # cmd alone does nothing yet, but cmd joining a held delete
+            # repeats as Cmd+Delete.
             return self._combo(keys)
         return None
 
@@ -337,6 +461,10 @@ class SafetyGate:
             return True  # `release all` lets go of the held mouse button too
         if self.mode != "off" and is_focus_key(cmd):
             return True  # `hold return` presses the focused button like `press return`
+        if self.mode != "off" and cmd.verb == "hold" and cmd.args.get("key") != "mouse":
+            # A held key goes down like a press (public #332); a modifier or a
+            # navigation key alone does nothing.
+            return not cmd.args.get("modifier") and cmd.args.get("key") not in SAFE_KEYS
         if self.mode == "off" or cmd.verb not in CHECK_VERBS:
             return False
         if cmd.verb == "press":
@@ -377,6 +505,34 @@ class SafetyGate:
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
         return ""
+
+    @staticmethod
+    def fast_field(el: object) -> bool:
+        """An ordinary named text field the fast path may act on."""
+        if not isinstance(el, dict):
+            return False
+        role = str(el.get("role") or "")
+        if role not in FAST_INPUT_ROLES or "secure" in f"{role} {el.get('subrole') or ''}".lower():
+            return False
+        if not element_name(el) or element_dialog(el):
+            return False  # unnamed, or in a dialog: the screen decides
+        names = element_names(el)
+        return bool(names) and all(fast_name_ok(n) for n in names)
+
+    def fast_allow(self, cmd: Command, held: Iterable[str] = ()) -> str | None:
+        """First tier: why this command needs no decider call, or None. Only
+        `press #N` on, and `type #N` into, an ordinary named text field."""
+        if not self.fast_path or self.mode == "off" or cmd.verb not in FAST_VERBS:
+            return None
+        if self.held_keys(held) or self.mouse_held(held):
+            return None  # a held key turns typing and presses into chords
+        if cmd.verb == "el_type" and not plain_line(cmd.args["text"]):
+            return None
+        el = command_element(cmd)
+        if not self.fast_field(el) or self.floor(cmd, "", [el]):
+            return None
+        what = element_describe(el)
+        return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
     async def risk(
         self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
@@ -452,6 +608,9 @@ class SafetyGate:
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
+            why = self.fast_allow(cmd, held)
+            if why is not None:
+                return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
@@ -481,10 +640,22 @@ class SafetyGate:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
-        # Assessments run concurrently; this runs in command order. Held keys
-        # and buttons no longer need a confirmation (they are not
-        # irreversible, and Esc twice releases them). With confirmations off,
+        # Assessments run concurrently; this runs in command order. A line
+        # assessed before earlier holds ran is checked again against the keys
+        # held now, so `hold cmd` then `press delete` asks like `press
+        # cmd+delete` even when both were assessed at once (public #332).
+        # Holding a key does not ask by itself. With confirmations off,
         # nothing asks; deny rules still hold.
+        if v.action == "allow":
+            again = self.rule_check(cmd)
+            if again is not None and again.action != "allow":
+                v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
+        if v.action == "allow" and v.fast and (self.held_keys() or self.mouse_held()):
+            # The fast path was granted with nothing held. A key or button
+            # the line into a chord the decider never saw: fail closed.
+            v = Verdict(
+                "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
+            )
         if v.action == "confirm" and not self.confirmations:
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v

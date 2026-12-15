@@ -4,6 +4,7 @@
     python3 scripts/ci/gate.py pins [--out FILE]   every Python dependency is pinned exactly;
                                                    writes them (markers dropped) for pip-audit
     python3 scripts/ci/gate.py leaks               no machine paths or personal emails in tracked text files
+    python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
     python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
                                                    pinned by commit, read-only token by default,
                                                    a timeout on every job, no continue-on-error
@@ -61,11 +62,11 @@ EMAIL_OK = re.compile(r"@(example\.(com|org|net)|users\.noreply\.github\.com)$")
 SKIP_DIRS = ("docs/",)  # the website: generated from a template the export already scanned
 
 
-def tracked_text_files() -> list[Path]:
+def tracked_text_files(skip: tuple[str, ...] = SKIP_DIRS) -> list[Path]:
     res = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True)
     files = []
     for rel in res.stdout.decode().split("\0"):
-        if not rel or rel.startswith(SKIP_DIRS):
+        if not rel or (skip and rel.startswith(skip)):
             continue
         p = ROOT / rel
         if p.is_file() and not p.is_symlink():
@@ -87,6 +88,34 @@ def leaks() -> list[str]:
             for m in EMAIL.finditer(line):
                 if not EMAIL_OK.search(m.group(0)):
                     problems.append(f"{rel}:{i}: email: {line.strip()[:160]}")
+    return problems
+
+
+# ---------------------------------------------------------------- conflicts
+# The lines git writes around a conflict: `<<<<<<< ours`, `||||||| base`
+# (diff3) and `>>>>>>> theirs`, at the start of a line. A bare `=======` is
+# not flagged on its own: Markdown and reStructuredText underline headings
+# with it, and it never appears without the other two.
+CONFLICT_MARKER = re.compile(r"^(<{7}|\|{7}|>{7})(?: |$)")
+
+
+def conflict_problems(text: str, rel: str) -> list[str]:
+    return [
+        f"{rel}:{i}: merge conflict marker: {line.strip()[:80]}"
+        for i, line in enumerate(text.splitlines(), start=1)
+        if CONFLICT_MARKER.match(line)
+    ]
+
+
+def conflicts() -> list[str]:
+    """Every tracked text file, the website under docs/ included."""
+    problems = []
+    for p in tracked_text_files(skip=()):
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            continue  # binary
+        problems += conflict_problems(text, str(p.relative_to(ROOT)))
     return problems
 
 
@@ -159,12 +188,15 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("pins")
     p.add_argument("--out", type=Path)
     sub.add_parser("leaks")
+    sub.add_parser("conflicts")
     sub.add_parser("workflows")
     args = ap.parse_args(argv)
     if args.cmd == "pins":
         problems = pins(args.out)
     elif args.cmd == "leaks":
         problems = leaks()
+    elif args.cmd == "conflicts":
+        problems = conflicts()
     else:
         problems = workflows()
     for line in problems:

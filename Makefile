@@ -163,7 +163,7 @@ PYTEST_ARGS := -p no:cacheprovider --basetemp .scratch/pytest-tmp
 # The public tree's leak scan; the dev repo runs the export check instead (end of file).
 LEAK_SCAN = $(TPY)/python scripts/ci/gate.py leaks
 
-.PHONY: ci tools fmt ci-lint ci-types ci-schema ci-python ci-rust ci-swift ci-security ci-secrets ci-deps ci-workflows ci-leaks
+.PHONY: ci tools fmt ci-lint ci-types ci-schema ci-python ci-rust ci-swift ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
 ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
@@ -212,7 +212,7 @@ ci-swift:
 		swift build --package-path app && app/scripts/test.sh; \
 	else echo "swift: macOS only, skipped on $$(uname -s)"; fi
 
-ci-security: ci-secrets ci-deps ci-workflows ci-leaks
+ci-security: ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
 # Secrets anywhere in the git history (.gitleaksignore lists the one reviewed false positive).
 ci-secrets: tools
@@ -239,4 +239,8 @@ ci-workflows: tools
 
 ci-leaks: tools venv
 	$(LEAK_SCAN)
+
+# Merge conflict markers in any tracked text file, docs/ included (stdlib only).
+ci-conflicts: venv
+	$(PY) scripts/ci/gate.py conflicts
 

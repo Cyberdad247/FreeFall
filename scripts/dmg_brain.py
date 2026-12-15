@@ -427,26 +427,78 @@ def _project_version(root: Path) -> str:
     return tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
 
 
-def leak_needles(root: Path = ROOT, home: str | None = None) -> list[bytes]:
-    """The build root and the home folder, both as given and resolved: none of
-    them may appear in a shipped file."""
-    home = home if home is not None else os.environ.get("HOME", "")
+def _path_needles(*paths: str) -> list[bytes]:
+    """Each path as given and resolved; never "" or "/", which match everything."""
     out: list[bytes] = []
-    for p in (str(root), os.path.realpath(root), home, os.path.realpath(home) if home else ""):
-        b = p.rstrip("/").encode()
-        if len(b) > 1 and b not in out:  # never "" or "/", which match everything
-            out.append(b)
+    for path in paths:
+        for p in (path, os.path.realpath(path) if path else ""):
+            b = p.rstrip("/").encode()
+            if len(b) > 1 and b not in out:
+                out.append(b)
     return out
 
 
-def leaks(app: Path, needles: list[bytes]) -> list[str]:
-    """Files under `app` that contain any needle (relative paths)."""
+def root_needles(root: Path = ROOT) -> list[bytes]:
+    """The build root: it may not appear in any shipped file."""
+    return _path_needles(str(root))
+
+
+def home_needles(home: str | None = None) -> list[bytes]:
+    """The home folder: it may not appear in any file we build (own_files)."""
+    return _path_needles(home if home is not None else os.environ.get("HOME", ""))
+
+
+def leak_needles(root: Path = ROOT, home: str | None = None) -> list[bytes]:
+    """The build root and the home folder, both as given and resolved."""
+    return root_needles(root) + [n for n in home_needles(home) if n not in root_needles(root)]
+
+
+# The brain's own import package inside the bundled runtime's site-packages.
+PACKAGE = "freefall"
+
+
+def _files(top: Path) -> list[Path]:
+    return [p for p in top.rglob("*") if p.is_file() and not p.is_symlink()] if top.is_dir() else []
+
+
+def own_files(app: Path) -> list[Path]:
+    """The files we build: everything in the app outside the bundled Python
+    runtime (the app binaries, resources, the brain manifest), plus the brain's
+    own package and its dist-info inside it. Not the runtime or the prebuilt
+    PyPI wheels: those are built on their makers' machines, and on GitHub's
+    macOS runners every build has the same home folder, theirs and ours.
+    Stops when a group is missing, so a renamed folder cannot empty the check."""
+    contents = app / "Contents"
+    runtime = app / BRAIN_DIR / "python"
+    outside = [p for p in _files(contents) if runtime not in p.parents]
+    binaries = [p for p in outside if contents / "MacOS" in p.parents]
+    sites = sorted(runtime.glob("lib/python*/site-packages"))
+    package = [p for s in sites for p in _files(s / PACKAGE)]
+    dist = [p for s in sites for d in sorted(s.glob("freefall-*.dist-info")) for p in _files(d)]
+    missing = [
+        name
+        for name, group in (
+            ("app binaries in Contents/MacOS", binaries),
+            (f"the brain package {PACKAGE}", package),
+            ("its dist-info", dist),
+        )
+        if not group
+    ]
+    if missing:
+        raise SystemExit(f"error: leak check cannot find our own files in {app}: " + ", ".join(missing))
+    return outside + package + dist
+
+
+def leaks(app: Path, needles: list[bytes], own_needles: list[bytes] | None = None) -> list[str]:
+    """Files under `app` that contain any of `needles`, and with `own_needles`,
+    files we build (own_files) that contain one of those (relative paths)."""
+    own = set(own_files(app)) if own_needles else set()
     found = []
     for p in sorted(app.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
         data = p.read_bytes()
-        if any(n in data for n in needles):
+        if any(n in data for n in needles) or (p in own and any(n in data for n in own_needles or [])):
             found.append(str(p.relative_to(app)))
     return found
 
@@ -635,12 +687,13 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "lock":
         write_lock()
     elif a.cmd == "leaks":
-        found = leaks(a.app, leak_needles())
+        found = leaks(a.app, root_needles(), home_needles())
         if found:
             raise SystemExit(
-                "error: build paths (the build root or the home folder) inside the app:\n  " + "\n  ".join(found[:20])
+                "error: build paths (the build root, or the home folder in our own files) inside the app:\n  "
+                + "\n  ".join(found[:20])
             )
-        log("no build paths inside the app (build root and home folder, as given and resolved)")
+        log("no build paths inside the app (build root in every file, home folder in ours; as given and resolved)")
     else:
         pl = plan(dict(os.environ))
         if a.field == "notary":

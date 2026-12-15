@@ -48,6 +48,10 @@ class TranscriptionFailed(RuntimeError):
     or speech meant for someone else (public issue #166)."""
 
 
+class VoiceDecisionFailed(RuntimeError):
+    """The decider could not judge a final transcript and no request was accepted."""
+
+
 def stt_failure_reason(exc: BaseException) -> str:
     """A short reason for a failed transcription: a status code or the kind of
     failure, never the provider's response text."""
@@ -77,6 +81,7 @@ class VoicePipeline:
     events: list[VoiceEvent] = field(default_factory=list)
     # Reasons of the final transcriptions that failed (stt_failure_reason).
     stt_failures: list[str] = field(default_factory=list)
+    had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
 
@@ -108,6 +113,7 @@ class VoicePipeline:
         start = time.monotonic()
         vad: EnergyVAD | None = None
         last_partial = 0.0
+        self.had_final_decision_failure = False
         self._fired = False
         pending: asyncio.Task | None = None
         pending_fired = False
@@ -196,6 +202,8 @@ class VoicePipeline:
         p, dms = (1.0, 0.0) if fired else await self._addressed(text)
         # p is None only when a configured decider failed or gave no answer:
         # fail closed, so speech nobody judged as addressed never starts a task.
+        if p is None:
+            self.had_final_decision_failure = True
         kind = "final" if (p is not None and p >= 0.5) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
         if kind == "final":

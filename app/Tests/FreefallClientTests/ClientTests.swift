@@ -363,6 +363,40 @@ import Testing
         #expect(ex.releaseAll().isEmpty)
     }
 
+    @Test func aStopLetsGoWhereTheButtonWentDown() {
+        // Esc twice, a takeover or a closed connection mid-drag: letting go
+        // over whatever the pointer was dragged onto would fire it.
+        let rec = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: rec)
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        #expect(ex.execute(.move(x: 10, y: 72), mapping: m).ok)
+        let down = rec.log.last!.0  // where the pointer was when the button went down
+        #expect(ex.execute(.holdMouse(button: .left), mapping: m).ok)
+        #expect(ex.execute(.move(x: 70, y: 74), mapping: m).ok)
+        #expect(rec.log.last!.0.x != down.x)  // dragged away from it
+        #expect(ex.releaseAll() == ["mouse_left"])
+        let tail = rec.log.suffix(2).map(\.0)
+        #expect(tail.map(\.kind) == [.mouseDrag, .mouseUp])
+        #expect(tail.allSatisfy { $0.x == down.x && $0.y == down.y })
+        #expect(ex.held.isEmpty && ex.pressedAt == nil)
+    }
+
+    @Test func aReleaseLineStillLetsGoWhereThePointerIs() {
+        // `release mouse` and `release all` from the brain end a drag where
+        // it was taken: only a stop goes back.
+        let rec = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: rec)
+        let m = Mapping(shotW: 100, shotH: 100, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 100, heightPt: 100, scale: 1))
+        _ = ex.execute(.move(x: 10, y: 72), mapping: m)
+        _ = ex.execute(.holdMouse(button: .left), mapping: m)
+        _ = ex.execute(.move(x: 70, y: 74), mapping: m)
+        #expect(ex.execute(.release(key: "all"), mapping: m).ok)
+        let last = rec.log.last?.0
+        #expect(last?.kind == .mouseUp && last?.x == nil)
+        #expect(ex.held.isEmpty && ex.pressedAt == nil)
+        #expect(ex.releaseAll().isEmpty)
+    }
+
     @Test func pointerCommandWithoutFrameFails() {
         let ex = Executor(mode: .dryRun, poster: RecordingPoster())
         let out = ex.execute(.click(x: 1, y: 1, button: .left, count: 1), mapping: nil)

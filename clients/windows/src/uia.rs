@@ -254,7 +254,10 @@ pub fn plan_act(e: &UiaElement, action: &AxAction, current: Option<&str>) -> Res
         // Only when no modern pattern is there: one action, chosen here, never a try-and-fall-through.
         AxAction::Press if p.default_action => UiaAct::DefaultAction,
         AxAction::Press => return Err("bad_command: element has no press action".into()),
-        AxAction::Insert(text) if p.value => UiaAct::SetValue(format!("{}{text}", current.unwrap_or_default())),
+        AxAction::Insert(text) if p.value => {
+            let current = current.ok_or("bad_command: could not read the current field value")?;
+            UiaAct::SetValue(format!("{current}{text}"))
+        }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
     })
 }
@@ -406,8 +409,12 @@ mod tests {
         assert_eq!(plan_act(button, &AxAction::Focus, None).unwrap().via(), "ax-focus");
         assert!(plan_act(button, &AxAction::Insert("x".into()), None).is_err());
         assert_eq!(plan_act(field, &AxAction::Press, None).unwrap(), UiaAct::Focus);
-        let set = plan_act(field, &AxAction::Insert("lo".into()), Some("hel")).unwrap();
+        let insert = AxAction::Insert("lo".into());
+        let set = plan_act(field, &insert, Some("hel")).unwrap();
         assert_eq!((set.via(), set), ("ax-value", UiaAct::SetValue("hello".into())));
+        let empty = plan_act(field, &insert, Some("")).unwrap();
+        assert_eq!(empty, UiaAct::SetValue("lo".into()));
+        assert!(plan_act(field, &insert, None).is_err());
         assert!(plan_act(pw, &AxAction::Insert("secret".into()), None).is_err());
         assert!(plan_act(pw, &AxAction::Press, None).is_err());
         let mut check = UiaElement {

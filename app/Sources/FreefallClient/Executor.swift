@@ -60,6 +60,11 @@ public final class Executor {
     public let poster: EventPoster
     public let clock: SessionClock
     public private(set) var held = HeldState()
+    /// Where the last posted pointer event went, and where the held mouse
+    /// button went down (global points). A stop lets go there, not over
+    /// whatever the pointer was dragged onto.
+    var lastPoint: CGPoint?
+    public private(set) var pressedAt: CGPoint?
     /// Our own pid, never targeted.
     let ownPID = ProcessInfo.processInfo.processIdentifier
     /// Where the last pid-targeted command went (keyboard follows the last click).
@@ -238,15 +243,21 @@ public final class Executor {
             for e in evs {
                 try poster.post(e, to: target)
                 if e.kind != .sleep { postedCount += 1 }
+                let at = e.x.flatMap { x in e.y.map { CGPoint(x: x, y: $0) } }
                 // Track only events actually posted, including partial chords and drags.
                 switch e.kind {
                 case .keyDown:
                     if let key = e.key, !held.keys.contains(key) { held.keys.append(key) }
                 case .keyUp: held.keys.removeAll { $0 == e.key }
-                case .mouseDown: held.button = e.button
-                case .mouseUp: held.button = nil
+                case .mouseDown:
+                    held.button = e.button
+                    pressedAt = at ?? lastPoint  // `hold mouse` goes down where the last move left the pointer
+                case .mouseUp:
+                    held.button = nil
+                    pressedAt = nil
                 default: break
                 }
+                if let at { lastPoint = at }
             }
         } catch {
             releaseAll()
@@ -701,7 +712,10 @@ public final class Executor {
     public func releaseAll() -> [String] {
         let names = held.names
         guard !names.isEmpty else { return [] }
-        let evs = EventPlanner.releaseAll(&held)
+        // Esc twice, a takeover, a closed connection or a crash: the button
+        // goes back to where it went down before it is let go.
+        let evs = EventPlanner.releaseAll(&held, at: pressedAt.map { (x: Double($0.x), y: Double($0.y)) })
+        pressedAt = nil
         switch mode {
         case .dryRun, .guide: break
         case .drive: for e in evs { try? poster.post(e, to: .system) }

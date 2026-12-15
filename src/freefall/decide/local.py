@@ -181,6 +181,14 @@ def strip_marks(text: str) -> str:
 _MARKED_SAFE = re.compile(r"\bpagó\b")
 
 
+def readings(text: str) -> list[str]:
+    """`text` the four ways `risky` reads it: normalized, without combining
+    marks, and both with Cyrillic and Greek lookalike letters taken as Latin."""
+    n = normalize(text)
+    s = strip_marks(n)
+    return [n, s, n.translate(_LOOKALIKES), s.translate(_LOOKALIKES)]
+
+
 def _match(text: str) -> bool:
     return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
 

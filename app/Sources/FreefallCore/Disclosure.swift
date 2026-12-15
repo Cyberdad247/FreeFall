@@ -134,6 +134,22 @@ public enum Disclosure {
 
     static let voiceStays = "; your voice stays on this Mac"
 
+    /// Who receives per-app notes: the planner only (they go into its prompt),
+    /// named as in `recipients`; for the Local model, its server when that is
+    /// not on this Mac. nil: they stay on this Mac.
+    public static func notesRecipient(provider: String, model: String?, localBaseURL: String?) -> String? {
+        if BrainLaunch.provider(named: provider).vendor == "ollama" { return localServer(baseURL: localBaseURL) }
+        return plannerName(provider: provider, model: model)
+    }
+
+    /// Per-app notes (Settings > Privacy), in "What leaves your Mac" and the notes section.
+    public static func appNotesLine(recipient: String?) -> String {
+        guard let recipient else {
+            return "Notes for one app stay on this Mac: the model you picked runs here."
+        }
+        return "Notes for one app go to \(recipient) with requests while that app is the one Freefall works in or the one in front."
+    }
+
     /// Memory (Settings > Privacy), when the model is remote.
     public static let memorySent = "Memory is on: your requests also carry a short list of your recent tasks and stated preferences, kept only on this Mac in ~/.freefall."
     /// Memory with a model on this Mac: nothing leaves it.

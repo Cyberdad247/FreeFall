@@ -69,6 +69,13 @@ pub trait Input {
     fn release_all(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
+    /// Let go as a stop does (Esc twice, takeover, a failed post, exit): a
+    /// held mouse button first goes back to where it went down
+    /// (`Held::let_go_events`), so the control it was dragged onto does not
+    /// fire. Backends that hold a button override it.
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_all()
+    }
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

@@ -374,6 +374,45 @@ fn escape_twice_releases_what_the_agent_holds() {
 }
 
 #[test]
+fn a_stop_mid_drag_lets_go_where_the_button_went_down() {
+    // Esc twice, a takeover or exit while the agent drags: letting go over
+    // whatever the pointer was dragged onto would fire it.
+    let lines = ["move 10 72", "hold mouse", "move 640 360"];
+    for stop in ["esc", "exit"] {
+        let (mut c, mut brain, h) = drive_session();
+        let batch: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| cmd(&format!("c{i}"), l))
+            .collect();
+        let r = command(&mut brain, &mut c, json!(batch));
+        assert!(r.iter().all(|r| r["ok"] == json!(true)), "{r:?}");
+        let down = h.posted.borrow()[0].1.to_string(); // the move before the button went down
+        if stop == "esc" {
+            c.on_user_event(esc(1.0)).unwrap();
+        } else {
+            drop(c);
+        }
+        let posted = h.posted.borrow();
+        let tail: Vec<String> = posted.iter().rev().take(2).rev().map(|(_, e)| e.to_string()).collect();
+        assert_eq!(tail, [down.as_str(), "mouse_up left"], "{stop}");
+        assert!(h.held.borrow().is_empty());
+    }
+    // The brain's own `release all` ends the drag where the pointer is.
+    let (mut c, mut brain, h) = drive_session();
+    let mut batch: Vec<Value> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| cmd(&format!("c{i}"), l))
+        .collect();
+    batch.push(cmd("c9", "release all"));
+    command(&mut brain, &mut c, json!(batch));
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    assert_eq!(posted.len(), 4, "{posted:?}"); // no move back
+    assert_eq!(posted[3], "mouse_up left");
+}
+
+#[test]
 fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
     let (mut c, mut brain, h) = drive_session();
     // Nothing before c1; the user clicks before c2.

@@ -278,12 +278,24 @@ impl Input for WinInput {
     }
 
     fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(keys::release_records)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.release_with(keys::let_go_records)
+    }
+}
+
+type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
+
+impl WinInput {
+    fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         if self.held.is_empty() {
             return Ok(Vec::new());
         }
         let names = self.held.names();
         let (screen, layout) = screen_and_layout();
-        let records = keys::release_records(&self.held, screen, &layout_fn(layout));
+        let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
         if send(&records) < records.len() {

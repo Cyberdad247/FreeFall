@@ -12,7 +12,14 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows: no flock; the atomic replace still keeps the file whole
+    fcntl = None
 
 FILE_NAME = "app-notes.json"
 MAX_APPS = 10
@@ -33,6 +40,19 @@ def app_key(name: str) -> str:
     for suffix in (".app", ".exe"):
         key = key.removesuffix(suffix)
     return key.strip()
+
+
+def shown_name_hint(app: str, running) -> str | None:
+    """The name macOS shows for a running app that `app` names only by its
+    bundle ("Mail" typed, "Mail.app" running, shown as "Courrier" on a
+    French Mac), or None. Notes match the name the client reports, which is
+    the shown one, so notes under the bundle name would never be used.
+    `running`: (bundle file name, shown name) pairs."""
+    key = app_key(app)
+    for bundle, shown in running:
+        if key and app_key(bundle) == key and app_key(shown) != key:
+            return shown
+    return None
 
 
 def _check_app(name: str) -> str:
@@ -113,48 +133,82 @@ class AppNotes:
         return None
 
     # ----------------------------------------------------------------- write
-    def _write(self, notes: dict[str, list[str]]) -> None:
-        if not notes:
-            self.clear()
-            return
+    @contextmanager
+    def _locked(self):
+        """One writer at a time (the app and a terminal can both change notes):
+        an exclusive flock on a lock file next to the notes for the whole
+        read-modify-write. Where flock is missing (Windows) writes still go
+        through a unique temp file and an atomic replace, so the file stays
+        whole; only a simultaneous change could be lost there."""
         # Private like the rest of the data folder (tasks, control endpoint).
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "apps": notes}, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing releases the lock
+
+    def _write(self, notes: dict[str, list[str]]) -> None:
+        """Replace the file atomically. Call with the lock held."""
+        if not notes:
+            self._unlink()
+            return
+        # A unique temp name in the same folder: two writers never share one.
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:  # mkstemp makes it 0600
+                json.dump({"version": 1, "apps": notes}, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+    def _unlink(self) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
 
     def add(self, app: str, line: str) -> tuple[str, list[str]]:
         """Append one note for `app`; returns the app's stored name (as first
         added, so "mail.app" adds to "Mail") and its notes."""
         app, line = _check_app(app), _check_line(line)
-        notes = self._read()
-        stored = next((a for a in notes if app_key(a) == app_key(app)), None)
-        if stored is None:
-            if len(notes) >= MAX_APPS:
-                raise AppNotesError(f"notes are kept for at most {MAX_APPS} apps; remove one first")
-            stored, notes[app] = app, []
-        if len(notes[stored]) >= MAX_LINES:
-            raise AppNotesError(f"{stored} already has {MAX_LINES} notes; remove some first")
-        notes[stored].append(line)
-        self._write(notes)
+        with self._locked():
+            notes = self._read()
+            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if stored is None:
+                if len(notes) >= MAX_APPS:
+                    raise AppNotesError(f"notes are kept for at most {MAX_APPS} apps; remove one first")
+                stored, notes[app] = app, []
+            if line in notes[stored]:
+                # Exact text only (case counts). Two equal notes add nothing,
+                # and a list that names one note twice confuses the screen.
+                raise AppNotesError(f"{stored} already has that note")
+            if len(notes[stored]) >= MAX_LINES:
+                raise AppNotesError(f"{stored} already has {MAX_LINES} notes; remove some first")
+            notes[stored].append(line)
+            self._write(notes)
         return stored, notes[stored]
 
     def remove(self, app: str) -> str | None:
         """Forget every note for `app`; returns its stored name, or None when
         it had none."""
-        notes = self._read()
-        stored = next((a for a in notes if app_key(a) == app_key(app)), None) if app_key(app) else None
-        if stored is None:
+        if not app_key(app):
             return None
-        del notes[stored]
-        self._write(notes)
+        with self._locked():
+            notes = self._read()
+            stored = next((a for a in notes if app_key(a) == app_key(app)), None)
+            if stored is None:
+                return None
+            del notes[stored]
+            self._write(notes)
         return stored
 
     def clear(self) -> None:
         """Delete the notes file (all apps)."""
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
+        with self._locked():
+            self._unlink()

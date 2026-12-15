@@ -63,6 +63,9 @@ def test_non_finite_score_is_rejected():
     assert normalized_score(risk(float("nan")), 5) is None
     assert normalized_score(risk(float("inf")), 5) is None
     assert normalized_score(risk(True), 5) is None  # a boolean is not a score
+    for text in ("2", "0", " 1 ", b"3"):  # nor is a string, even one float() reads
+        assert normalized_score(risk(text), 5) is None, text
+    assert check([risk("0")]).action == "confirm"
     # #245 let this fall back to the offline check, which ran it on a neutral
     # task; hole 5 asks.
     v = check([risk(float("nan"))])

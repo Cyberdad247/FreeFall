@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-import re
 import struct
 import sys
 import time
@@ -31,7 +30,7 @@ from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..providers import get_provider
-from ..redact import proxy_passwords, redact
+from ..redact import redact
 from ..tasks import TaskStore
 from ..elements import ElementStore
 from ..types import Frame
@@ -941,11 +940,8 @@ class Session:
             await agent.start()
         except Exception as exc:
             # Say why (no key, a dead proxy) instead of a bare "cannot start".
-            # Proxy URLs in connection errors can carry user:password, and the
-            # password may hold "/" or "@": scrub up to the last "@" of the URL,
-            # and the configured proxy passwords wherever they appear.
-            detail = re.sub(r"://\S*@", "://[redacted]@", str(exc))
-            reason = " ".join(redact(f"{type(exc).__name__}: {detail}", extra=proxy_passwords()).split())[:300]
+            # redact() scrubs URL credentials and the proxy passwords in use.
+            reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
             print(f"Live startup failed: {reason}", file=sys.stderr, flush=True)
             if backend is not None:
                 with suppress(Exception):  # keep the original startup error

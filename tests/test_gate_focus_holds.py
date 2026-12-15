@@ -1,4 +1,4 @@
-"""Second review of the name floor (code-keeper on #73 at 21d6dbe), each
+"""Second review of the name floor (on #73 at 21d6dbe), each
 replayed with the fake planner and, where it matters, a decider that fails
 so the offline check answers. No real model is called.
 

@@ -280,7 +280,17 @@ pub fn drive(
 
 /// Records that let go of everything in `held`.
 pub fn release_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
-    held.release_events()
+    records_each(&held.release_events(), screen, layout)
+}
+
+/// Records a stop lets go with: a held button moves back to where it went
+/// down first (`Held::let_go_events`).
+pub fn let_go_records(held: &Held, screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
+    records_each(&held.let_go_events(), screen, layout)
+}
+
+fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(char) -> Option<i16>) -> Vec<Record> {
+    events
         .iter()
         .filter_map(|e| records_with(std::slice::from_ref(e), screen, layout).ok())
         .flatten()
