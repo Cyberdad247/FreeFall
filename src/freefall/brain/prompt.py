@@ -5,9 +5,11 @@ import sys
 
 from ..types import Frame
 
-_MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
+_MAC_SHORTCUTS = """- To launch or switch to an app, write open "App Name" (it works in every mode); never use Spotlight (cmd+space) or cmd+tab for that.
+- Prefer keyboard shortcuts: cmd+l focuses a browser address bar, cmd+t opens a new tab.
 - Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return."""
-_WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
+_WINDOWS_SHORTCUTS = """- To launch or switch to an app, write open "App Name".
+- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
 
@@ -26,6 +28,7 @@ press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifie
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
+open "App Name"           (launch or bring forward an app, or open a folder)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (spoken/printed to the user, keep it brief)
 note "text"               (remember something for later turns)
@@ -138,6 +141,7 @@ def build_context(
     elements: list[str] | None = None,
     elements_truncated: bool = False,
     guide: bool = False,
+    background: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -176,6 +180,11 @@ def build_context(
         lines.append(
             "Mode: guide. Nothing you write is executed in the app: answer, point and draw, then stop. "
             "The user does the steps."
+        )
+    elif background:
+        lines.append(
+            "Mode: background. Your keys and clicks reach only the app in front, never the system: "
+            'Spotlight, cmd+tab and other system shortcuts are refused. Use open "App Name" to launch or switch apps.'
         )
     elif dry_run:
         lines.append(

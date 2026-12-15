@@ -428,6 +428,7 @@ class Session:
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 guide=guide,
+                background=self.mode == "background",
             ),
         )
         if self.state:

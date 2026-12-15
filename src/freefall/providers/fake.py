@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, StreamTiming, ToolSpec
 
-DEFAULT_SCRIPT = 'press cmd+space\ntype "Safari"\npress return\nwait 500\ndone "opened Safari (scripted)"\n'
+DEFAULT_SCRIPT = 'open "Safari"\nwait 500\ndone "opened Safari (scripted)"\n'
 # `fake:demo`: the app's first-run dry run. No key, no network, and in dry-run
 # mode the client only plans these events and draws the Drop.
 DEMO_SCRIPT = (

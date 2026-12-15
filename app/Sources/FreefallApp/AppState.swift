@@ -20,7 +20,12 @@ struct Step: Identifiable, Codable, Equatable {
 }
 
 struct TaskRecord: Identifiable, Codable, Equatable {
+    /// A UUID the app assigns when it first sees the task. Older history.json
+    /// records kept the brain's task id here; they still load.
     var id: String
+    /// "<brain session>/<task id>": the brain numbers tasks from 1 in every
+    /// session, so the raw task id is not unique. Nil in older records.
+    var run: String?
     var title: String
     var state: String  // active | queued | done | stopped
     var started: Date
@@ -30,6 +35,50 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var steps: [Step] = []
     var duration: Double { (ended ?? Date()).timeIntervalSince(started) }
     var landed: Bool { state == "done" }
+}
+
+/// History bookkeeping: brain events land on the record of their own run.
+enum TaskBook {
+    static func run(session: String?, task: String) -> String { "\(session ?? "")/\(task)" }
+
+    /// Applies a task update; a task first seen gets a new record (fresh
+    /// UUID, start time and mode) even when an older run had the same task id.
+    static func update(_ t: TaskUpdated, session: String?, mode: String, in tasks: inout [TaskRecord], now: Date = Date()) {
+        let key = run(session: session, task: t.task_id)
+        if let i = tasks.firstIndex(where: { $0.run == key }) {
+            tasks[i].state = t.state
+            tasks[i].title = t.title
+            if let n = t.notes { tasks[i].notes = n }
+            if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? now }
+        } else {
+            let ended: Date? = t.state == "done" || t.state == "stopped" ? now : nil
+            tasks.insert(TaskRecord(id: UUID().uuidString, run: key, title: t.title, state: t.state, started: now, ended: ended,
+                                    mode: mode, notes: t.notes ?? []), at: 0)
+        }
+    }
+
+    /// The active task of this session (never a stale record from history).
+    static func activeIndex(session: String?, in tasks: [TaskRecord]) -> Int? {
+        let prefix = run(session: session, task: "")
+        return tasks.firstIndex { $0.state == "active" && ($0.run?.hasPrefix(prefix) ?? false) }
+    }
+
+    /// Records a finished command as a step of the active task, matching
+    /// command ids within that record only.
+    static func record(_ step: Step, session: String?, in tasks: inout [TaskRecord]) {
+        guard let i = activeIndex(session: session, in: tasks) else { return }
+        if let j = tasks[i].steps.firstIndex(where: { $0.id == step.id }) { tasks[i].steps[j] = step } else { tasks[i].steps.append(step) }
+    }
+
+    /// The step a clock report belongs to: command ids restart with each
+    /// brain session, so only this session's records are searched.
+    static func stepIndex(cmd: String, session: String?, in tasks: [TaskRecord]) -> (Int, Int)? {
+        let prefix = run(session: session, task: "")
+        for i in tasks.indices where tasks[i].run?.hasPrefix(prefix) ?? false {
+            if let j = tasks[i].steps.firstIndex(where: { $0.id == cmd }) { return (i, j) }
+        }
+        return nil
+    }
 }
 
 enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
@@ -136,6 +185,8 @@ final class AppState: ObservableObject {
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
     var confirmStarted: [String: Date] = [:]
+    /// The brain session task and command ids belong to (set on connect).
+    var brainSession: String?
 
     init() {
         let d = UserDefaults.standard
@@ -364,9 +415,10 @@ final class AppState: ObservableObject {
         // Read only when the cloud voice is picked; it stays in this process.
         cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
         let s = ClientSession(config: cfg, overlay: overlay)
-        s.events.connected = { [weak self, weak s] _ in
+        s.events.connected = { [weak self, weak s] c in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
+            self.brainSession = c.session
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
@@ -450,7 +502,8 @@ final class AppState: ObservableObject {
         guard demo == .running else { return }
         if demoTaskID == nil { demoTaskID = t.task_id }
         guard t.task_id == demoTaskID, t.state == "done" || t.state == "stopped" else { return }
-        let planned = tasks.first { $0.id == t.task_id }?.steps.count ?? 0
+        let key = TaskBook.run(session: brainSession, task: t.task_id)
+        let planned = tasks.first { $0.run == key }?.steps.count ?? 0
         demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
             : .failed(t.notes?.last ?? "The dry run stopped before it finished.")
         forcedMode = nil
@@ -537,38 +590,26 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
-        if let i = tasks.firstIndex(where: { $0.id == t.task_id }) {
-            tasks[i].state = t.state
-            tasks[i].title = t.title
-            if let n = t.notes { tasks[i].notes = n }
-            if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? Date() }
-        } else {
-            tasks.insert(TaskRecord(id: t.task_id, title: t.title, state: t.state, started: Date(), mode: effectiveMode.rawValue, notes: t.notes ?? []), at: 0)
-        }
+        TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         HistoryStore.save(tasks)
         demoProgress(t)
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        guard let i = tasks.firstIndex(where: { $0.state == "active" }) else { return }
         var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
-        if let j = tasks[i].steps.firstIndex(where: { $0.id == c.cmd_id }) { tasks[i].steps[j] = s } else { tasks[i].steps.append(s) }
+        TaskBook.record(s, session: brainSession, in: &tasks)
     }
 
     func clock(_ c: ClockReport) {
-        for i in tasks.indices {
-            if let j = tasks[i].steps.firstIndex(where: { $0.id == c.cmd_id }) {
-                tasks[i].steps[j].see = c.obs
-                tasks[i].steps[j].send = c.net
-                tasks[i].steps[j].think = c.inf
-                tasks[i].steps[j].act = c.disp
-                tasks[i].steps[j].app = c.app
-                tasks[i].steps[j].check = c.fb
-                HistoryStore.save(tasks)
-                return
-            }
-        }
+        guard let (i, j) = TaskBook.stepIndex(cmd: c.cmd_id, session: brainSession, in: tasks) else { return }
+        tasks[i].steps[j].see = c.obs
+        tasks[i].steps[j].send = c.net
+        tasks[i].steps[j].think = c.inf
+        tasks[i].steps[j].act = c.disp
+        tasks[i].steps[j].app = c.app
+        tasks[i].steps[j].check = c.fb
+        HistoryStore.save(tasks)
     }
 }
 

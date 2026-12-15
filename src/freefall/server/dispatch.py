@@ -177,6 +177,12 @@ class WireSink(Executor):
 
 
 class SessionBrain(Brain):
+    def frontmost_app(self):
+        """The client's last report (client.state); None in Private mode when
+        another app is in front, or before the first report."""
+        name = self.executor.s.state.get("frontmost_app")
+        return name if isinstance(name, str) else None
+
     async def _dispatch(self, cmd, timing, frame, assessment=None):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each

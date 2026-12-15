@@ -60,6 +60,34 @@ class BrainConfig:
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
     guide: bool = False
+    # Background mode: input goes to one app's pid, so global shortcuts
+    # (Spotlight, the app switcher) never reach the system. They are refused
+    # here with feedback to use `open "App"`, and the rest of that turn is
+    # skipped: its typing would land in the target app instead.
+    background: bool = False
+
+
+# Shortcuts the system handles, not the app in front (macOS names).
+GLOBAL_COMBOS = [
+    {"cmd", "space"}, {"cmd", "option", "space"}, {"control", "space"},
+    {"cmd", "tab"}, {"cmd", "shift", "tab"},
+]
+
+
+def global_shortcut(cmd: Command) -> bool:
+    """True for a `press` of a system-wide shortcut such as cmd+space."""
+    if cmd.verb != "press":
+        return False
+    keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in cmd.args["keys"]}
+    return keys in GLOBAL_COMBOS
+
+
+def same_app(opened: str, front: str) -> bool:
+    """Is `front` (the frontmost app's name) what `open "opened"` asked for?
+    Loose: "Chrome" matches "Google Chrome"; a folder opens in Finder."""
+    a = opened.strip().lower().removesuffix(".app").strip()
+    b = front.strip().lower().removesuffix(".app").strip()
+    return bool(a and b) and (a in b or b in a or b == "finder")
 
 
 @dataclass
@@ -163,6 +191,8 @@ class Brain:
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
+        self._refused_turn = False  # background: a global shortcut was refused, skip the rest of the turn
+        self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
 
     # ------------------------------------------------------------------ utils
@@ -248,7 +278,10 @@ class Brain:
 
     # ---------------------------------------------------------------- dispatch
     def refuses(self, cmd: Command) -> bool:
-        """Guide mode never acts: True for every line it does not allow."""
+        """Guide mode never acts: True for every line it does not allow.
+        Background mode: True for global shortcuts and the rest of their turn."""
+        if self.cfg.background and (self._refused_turn or global_shortcut(cmd)):
+            return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
 
     def _refuse(self, cmd: Command, timing: ActionTiming, assessment: asyncio.Task | None) -> None:
@@ -256,6 +289,21 @@ class Brain:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "deny"
+        if not self.cfg.guide:
+            # Background: never a `done` from a turn whose plan could not run.
+            if self._refused_turn:
+                self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was refused)")
+            else:
+                self._refused_turn = True
+                self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
+                self.feedback.append(
+                    f"{cmd.as_written} refused: in Background mode keys reach only the app in front, so system "
+                    "shortcuts like Spotlight (cmd+space) and the app switcher (cmd+tab) do nothing. "
+                    'To launch or switch to an app write open "App Name". The rest of that turn was skipped.')
+                self.print(f"  REFUSED {cmd.raw}: background mode")
+                self._log("background_refused", line=cmd.raw)
+            self._finish_timing(timing)
+            return
         self.confirmed.append(f"{cmd.as_written} (refused: guide mode never acts)")
         self.feedback.append(f"{cmd.as_written} refused: Guide mode never acts. Show it with point, circle or arrow "
                              "and let the user do it.")
@@ -338,6 +386,8 @@ class Brain:
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
+        if cmd.verb == "open" and res.error is None:
+            self._opened = cmd.args["text"]
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
@@ -498,6 +548,7 @@ class Brain:
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
+            background=self.cfg.background,
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -699,11 +750,27 @@ class Brain:
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
+    def frontmost_app(self) -> str | None:
+        """The frontmost app's name, when the client reports it (None: unknown)."""
+        return None
+
+    def _app_check(self) -> str | None:
+        """After `open "X"`: why the screen does not show X in front, or None.
+        Unknown (no report, dry run) is None: step_done still judges the frame."""
+        if self._opened is None or self.cfg.dry_run:
+            return None
+        front = self.frontmost_app()
+        if not front or same_app(self._opened, front):
+            return None
+        return f'"{self._opened}" is not in front (the frontmost app is "{front}")'
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         frame = self.ring.newest()
         if frame is None:
             return None
+        if self._app_check():
+            return 0.0
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
@@ -717,6 +784,11 @@ class Brain:
 
     async def _verify_done(self, summary: str) -> float | None:
         await self._settle()  # the done turn may have acted: judge the frame that shows it
+        if why := self._app_check():
+            self.print(f"done refused: {why}")
+            self._log("done_check", ok=False, reason=why)
+            self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
+            return 0.0
         frame = self.ring.newest()
         if frame is None:
             return None
@@ -789,7 +861,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
-            self._inspected = self._showed = False
+            self._inspected = self._showed = self._refused_turn = False
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
