@@ -127,7 +127,7 @@ Live mode keeps one realtime multimodal model connected: it hears you continuous
 - **Tools.** `act` runs command lines, `find` resolves a described target from the target app's accessibility tree first and falls back to a grounding model, `check` asks the decision model whether something is done, `say` shows text in the speech bubble, and `task` hands longer multi-step work to the regular planner.
 - **Same safety.** Every action goes through the same gate as the rest of Freefall: risk check, confirmation for sends and deletes, dry-run, Background and Drive modes, and Esc twice. Raw coordinates are only accepted near something `find` returned.
 - **Privacy.** With a target app set, only that app is captured and read: accessibility lookups read the target app only, password field values are never read, and anything outside the target app's windows is masked out of the frames.
-- **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `fake:fixture` runs offline for tests.
+- **Providers.** `live_provider` in `freefall.toml`: `gemini-live:<model>` (default) or `openai-realtime:<model>`. `qwen:<model>` (Qwen Omni realtime) is experimental and untested: the CLI can use it, the app never offers it. `fake:fixture` runs offline for tests.
 
 Turn it on with **Live** in the app's popover, or headless with `app/build/freefall-client connect --target-app FixtureApp --mode background --live`. `freefall bench live` compares Live mode with the planner loop on `FixtureApp`.
 
@@ -242,6 +242,7 @@ Tools:
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
 | `freefall_act` | Send command lines, validated and passed through the safety gate |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |
+| `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
 | `freefall_stop` | Stop the planner and cancel pending commands |
 | `freefall_set_mode` | Switch between `dry-run`, `background` and `drive` while idle |
 
@@ -263,6 +264,8 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `local` (offline heuristics, used when no key is set).
 
 Keys are read from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, ...) at call time and never written to disk. Use another variable name with `--key-env anthropic=MY_CLAUDE_KEY`. See `.env.example`.
+
+Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL=ws://host:port/ws` pointing at a running Dexter-1 server, the planner can write `point "Click the \"Apply\" button"` and a small pointer model finds the target. The clicks, scrolls and drags it returns go through the same safety gate and modes. It only sees frames of the one app the client targets. On an M1 Pro (MLX) a step takes about 0.95 s; a 4090-class GPU is built for about 0.13 s. `freefall doctor` checks the connection. The instruction text and the app's frames go to that server: for a remote one use `wss://` or an SSH tunnel and set `DEXTER_SERVER_KEY` (server) and `FREEFALL_DEXTER_KEY` (Freefall); `ws://` to another host is refused unless `FREEFALL_DEXTER_ALLOW_CLEARTEXT=1`.
 
 ## Why it feels fast
 
@@ -295,6 +298,7 @@ press KEY[+KEY]     hold KEY | release KEY                  wait MS
 hold mouse [left|right|middle] | release mouse
 inspect X Y W H     say "short spoken reply"                done "summary"
 task add "..." | task activate ID | task done ID | note "..."
+point "Click the \"Apply\" button"   (pointer lane, when configured)
 ```
 
 Coordinates are screenshot pixels; the executor maps them to screen points.
@@ -346,3 +350,5 @@ make test                     # Python tests, then Swift tests (CI runs the same
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The optional pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs, whose model and [server code](https://github.com/Steelman-Labs/dexter) are licensed under Apache 2.0. Neither is bundled; you run the server yourself.

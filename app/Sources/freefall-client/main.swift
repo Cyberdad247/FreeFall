@@ -9,7 +9,7 @@ import FreefallCore
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
 //   freefall-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
 //   freefall-client ax --app NAME [--depth N]                         print the AX tree
-//   freefall-client locate --app NAME --id IDENT [--in-app-frame]     element center in frame pixels
+//   freefall-client locate --app NAME --id IDENT [--in-app-frame] [--rect]   element center (or x y w h) in frame pixels
 //   freefall-client read --app NAME --id IDENT                        element value or title
 //   freefall-client overlay-demo [--seconds N] [--state all|...]      show the overlay states
 //   freefall-client doctor                                            permissions and displays
@@ -21,7 +21,7 @@ struct Args {
 
     init(_ argv: [String]) {
         var i = 0
-        let flagNames: Set<String> = ["overlay", "drive-consent", "json", "no-capture", "help", "no-ax", "sheet", "in-app-frame", "full-display", "live", "speak"]
+        let flagNames: Set<String> = ["overlay", "drive-consent", "json", "no-capture", "help", "no-ax", "sheet", "in-app-frame", "full-display", "live", "speak", "rect"]
         while i < argv.count {
             let a = argv[i]
             if a.hasPrefix("--") {
@@ -77,8 +77,14 @@ case "ax":
     Probe.dump(app: app, depth: Int(args.options["depth"] ?? "12") ?? 12)
 case "locate":
     guard let app = args.app, let id = args.options["id"] else { fail("locate needs --app and --id") }
-    let r = Probe.locate(app: app, id: id, appFrame: args.flags.contains("in-app-frame"))
-    print("\(r.x) \(r.y)")
+    let appFrame = args.flags.contains("in-app-frame")
+    if args.flags.contains("rect") {
+        let r = Probe.locateRect(app: app, id: id, appFrame: appFrame)
+        print("\(r.x) \(r.y) \(r.w) \(r.h)")
+    } else {
+        let r = Probe.locate(app: app, id: id, appFrame: appFrame)
+        print("\(r.x) \(r.y)")
+    }
 case "read":
     guard let app = args.app, let id = args.options["id"] else { fail("read needs --app and --id") }
     print(Probe.read(app: app, id: id))

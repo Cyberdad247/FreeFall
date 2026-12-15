@@ -50,6 +50,8 @@ dependencies = [
   "idna==3.20",
   "typing-extensions==4.16.0",
   "websockets==15.0.1",
+  # Dexter pointer lane: the dexter-server wire format is msgpack.
+  "msgpack==1.2.4",
   "pillow==13.0.0",
   "mss==10.2.0",
   "pyobjc-core==13.1; sys_platform == 'darwin'",

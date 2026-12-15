@@ -52,6 +52,18 @@ enum Probe {
         return (s.x, s.y, m)
     }
 
+    /// Element bounds in frame pixels: x y w h (for click-accuracy benches).
+    /// appFrame: in the cropped target-app frame, like `locate --in-app-frame`.
+    static func locateRect(app name: String, id: String, appFrame: Bool = false) -> (x: Int, y: Int, w: Int, h: Int) {
+        let n = node(app: name, id: id)
+        guard let f = n.frame else { fail("element '\(id)' has no frame") }
+        var d = Displays.containing(CGPoint(x: f.midX, y: f.midY)) ?? Displays.main
+        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
+        let m = Displays.mapping(for: d)
+        guard let a = m.toShot(f.minX, f.minY), let b = m.toShot(f.maxX, f.maxY) else { fail("element is off screen") }
+        return (a.x, a.y, b.x - a.x, b.y - a.y)
+    }
+
     static func read(app name: String, id: String) -> String {
         let n = node(app: name, id: id)
         return n.value ?? n.title

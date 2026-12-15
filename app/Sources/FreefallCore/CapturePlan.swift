@@ -82,12 +82,21 @@ public enum CaptureSource: String, Equatable, Sendable {
         offWindow(planned, stack: windows.map { StackedWindow(x: $0.x, y: $0.y, w: $0.w, h: $0.h, isTarget: true) }, pointer: pointer)
     }
 
-    /// Same, with stacking order: `stack` is every on-screen layer-0 window,
+    /// Same, with stacking order: `stack` is every on-screen window on every layer,
     /// front to back (CGWindowListCopyWindowInfo order). A point passes only
     /// when the frontmost window under it is the target's, so a point on the
     /// target's window but covered by another app's window is refused.
     public static func offWindow(_ planned: [OSEvent], stack: [StackedWindow],
                                  pointer: (x: Double, y: Double)) -> (x: Double, y: Double)? {
+        offTarget(planned, stack: stack, pointer: pointer)?.point
+    }
+
+    /// Same, plus the window that would take the event instead: another
+    /// app's window on top, or nil for a point no window covers (a gap, the
+    /// padding, the desktop).
+    public static func offTarget(_ planned: [OSEvent], stack: [StackedWindow], pointer: (x: Double, y: Double))
+        -> (point: (x: Double, y: Double), blocker: StackedWindow?)?
+    {
         for e in planned {
             let p: (x: Double, y: Double)
             switch e.kind {
@@ -96,22 +105,26 @@ public enum CaptureSource: String, Equatable, Sendable {
             default:
                 continue
             }
-            if stack.first(where: { $0.contains(p.x, p.y) })?.isTarget != true { return p }
+            let top = stack.first(where: { $0.contains(p.x, p.y) })
+            if top?.isTarget != true { return (p, top) }
         }
         return nil
     }
 }
 
-/// One on-screen window (Quartz global points) and whether the target owns it.
+/// One on-screen window (Quartz global points), whether the target owns it,
+/// and its owning app's name (kCGWindowOwnerName) when known.
 public struct StackedWindow: Equatable, Sendable {
     public var x, y, w, h: Double
     public var isTarget: Bool
-    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool) {
+    public var owner: String?
+    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool, owner: String? = nil) {
         self.x = x
         self.y = y
         self.w = w
         self.h = h
         self.isTarget = isTarget
+        self.owner = owner
     }
 
     public func contains(_ px: Double, _ py: Double) -> Bool { px >= x && px < x + w && py >= y && py < y + h }

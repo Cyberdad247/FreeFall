@@ -8,6 +8,7 @@ One command per line; a line is executed as soon as its newline arrives.
     hold mouse [left|right|middle] | release mouse
     inspect X Y W H     say "short spoken reply"                done "summary"
     task add "..." | task activate ID | task done ID | note "..."
+    point "Click the Apply button"   (hand one mouse step to the pointer lane)
 
 Coordinates are screenshot pixels. The parser is lenient with what models
 actually write: bullets, numbering, backticks, code fences, commas between
@@ -24,7 +25,7 @@ from .act.keys import MODIFIERS, normalize_key, parse_combo
 
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
-    "wait", "inspect", "say", "done", "task", "note",
+    "wait", "inspect", "say", "done", "task", "note", "point",
 }
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
@@ -35,9 +36,10 @@ VERB_ALIASES = {
 # Commands that change the outside world (used by safety and timing).
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll"}
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
-STRING_VERBS = {"type", "say", "done", "note"}
+STRING_VERBS = {"type", "say", "done", "note", "point"}
 MAX_WAIT_MS = 10_000
 MAX_TYPE_CHARS = 2_000
+MAX_POINT_CHARS = 200
 
 
 @dataclass
@@ -150,6 +152,8 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad("type needs text")
         if verb == "type" and len(text) > MAX_TYPE_CHARS:
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
+        if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
+            return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]

@@ -37,6 +37,7 @@ def _config_from_args(args) -> Config:
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
         "runs_dir": getattr(args, "runs_dir", None),
+        "pointer": getattr(args, "pointer", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
@@ -188,6 +189,31 @@ def doctor_notes(cfg: Config) -> list[str]:
     return notes
 
 
+def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
+    """(status line, fix or None) for the pointer lane. Sends no frames."""
+    if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
+        return "off (optional: FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)", None
+    from .point import PointerError, pointer_url
+    from .point.dexter import cleartext_remote
+    from .point.dexter import probe as dexter_probe
+
+    try:
+        url = pointer_url(cfg.pointer, cfg)
+    except PointerError as exc:
+        return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
+    try:
+        status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
+    except PointerError as exc:
+        return f"NOT REACHABLE: {exc}", (
+            f"The pointer lane is on but no dexter-server answers at {url}. Start one (on a Mac: "
+            "dexter-server serve --host 127.0.0.1 --port 8770 --device mlx), fix FREEFALL_DEXTER_URL, "
+            "or unset FREEFALL_POINTER.")
+    line = f"{url} ok, {status}"
+    if cleartext_remote(url):
+        line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
+    return line + ". Frames flow only from a client with a target app.", None
+
+
 def _port_open(host: str, port: int) -> bool:
     import socket
 
@@ -232,9 +258,13 @@ def cmd_doctor(args) -> int:
         specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
         for spec in specs:
             print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
+    point_line, point_fix = pointer_check(cfg)
+    print(f"Pointer lane: {point_line}")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = {v for v, s in local if s.startswith("reachable")}
     fixes = doctor_fixes(perms, keys, up, cfg, _host_app())
+    if point_fix:
+        fixes.append(point_fix)
     for note in doctor_notes(cfg):
         print(f"\nNote: {note}")
     if not fixes:
@@ -573,6 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     for key in ("provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
+    serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
@@ -602,6 +633,15 @@ def cmd_serve(args):
         cfg.log_sessions = True
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
+    if cfg.pointer:
+        from .point import PointerError, pointer_url
+
+        try:
+            print(f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
+                  "(used only by clients with a target app)", flush=True)
+        except PointerError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     print(f"brain listening on ws://{args.host}:{args.port}/v1/session "
           f"(provider={cfg.provider} decider={cfg.decider})", flush=True)
     try:

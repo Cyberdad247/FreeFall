@@ -18,6 +18,9 @@ public struct ExecOutcome: Sendable {
     public var planned: [OSEvent]
     /// Global point the companion should fly to, if any.
     public var cursor: CGPoint?
+    /// For the user only (client log, pill), never sent to the brain: may
+    /// name other apps, e.g. "Blocked by Slack".
+    public var localNote: String?
 
     public init(ok: Bool, error: String? = nil, via: String, postedAt: Double? = nil, observed: [String: String] = [:],
                 planned: [OSEvent] = [], cursor: CGPoint? = nil)
@@ -64,26 +67,55 @@ public final class Executor {
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
     var lastFocused: AXNode?
-    /// Drive mode with a target app: every on-screen layer-0 window now, front
-    /// to back, marked when the target owns it; nil when the target is not
-    /// running. Replaceable in tests.
+    /// Drive mode with a target app: every on-screen window that can take the
+    /// click now, front to back, marked when the target owns it; nil when the
+    /// target is not running. Replaceable in tests.
     public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
         guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
-        return Self.layer0Stack(target: pid)
-    }
-
-    /// On-screen layer-0 windows in CGWindowListCopyWindowInfo order (front
-    /// to back), Quartz global points.
-    static func layer0Stack(target pid: pid_t) -> [StackedWindow] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
-        return info.compactMap { w in
-            guard (w[kCGWindowLayer as String] as? Int) == 0, let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
-            return StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
-                                 isTarget: (w[kCGWindowOwnerPID as String] as? pid_t) == pid)
-        }
+        let own = OwnWindows.snapshot()
+        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
     }
+
+    /// The windows a HID click can land on, front to back, from
+    /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
+    /// floating panels, banners, the Dock, menus and popovers count like any
+    /// window, so another app's on top of the target blocks the point. Rows
+    /// with alpha 0 are dropped. Freefall's own windows are dropped only when
+    /// they ignore mouse events (`ownClickThrough`, by window number), and
+    /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
+    /// global points) go on top as blocking.
+    static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
+                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
+        var out = ownTakingClicks.map {
+            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Freefall")
+        }
+        for w in info {
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
+            let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
+            out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
+                                     isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
+        }
+        return out
+    }
+    /// The `off_target_window` error line for the brain, plus a note for the
+    /// user only. Another app's name never goes to the brain or a model: the
+    /// error says just "blocked by another app's window", and the owner's name
+    /// (kCGWindowOwnerName; "Window Server" for the menu bar) goes into the
+    /// local note for the client log and the pill.
+    static func offTarget(app: String, blocker: StackedWindow?) -> (error: String, localNote: String?) {
+        guard let blocker else {
+            return ("off_target_window: that point is not on a visible part of \(app)'s windows (a gap or the border "
+                + "around them); aim inside a visible part of the app", nil)
+        }
+        let name = blocker.owner.flatMap { $0.isEmpty ? nil : $0 }
+        return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
+    }
+
     /// The real pointer (Quartz points), where a press without a point lands.
     public var pointerLocation: () -> (x: Double, y: Double) = {
         let p = CGEvent(source: nil)?.location ?? .zero
@@ -144,11 +176,11 @@ public final class Executor {
                 guard let stack = windowStack() else {
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                 }
-                if CaptureSource.offWindow(planned, stack: stack, pointer: pointerLocation()) != nil {
-                    return ExecOutcome(ok: false, error: "off_target_window: that point is not on a visible part of "
-                                       + "\(targetApp ?? "the target app")'s windows (a gap, the border around them, or "
-                                       + "another window on top); aim inside a visible part of the app", via: "none",
-                                       planned: planned, cursor: cursor)
+                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
+                    let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
+                    var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
+                    out.localNote = msg.localNote
+                    return out
                 }
             }
             let t = clock.now()

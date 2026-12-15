@@ -1,9 +1,12 @@
 """Qwen Omni realtime backend (Alibaba Model Studio, qwen3.8-omni-flash-realtime).
 
-UNTESTED against the live API: no DashScope key was available when this was
-written. The DashScope realtime endpoint follows the OpenAI Realtime event
-shape (session.update, input_audio_buffer.append, response.*), with two
-documented differences handled here:
+EXPERIMENTAL and UNTESTED against the live API: no DashScope key was
+available when this was written. The app never offers or starts it; only the
+CLI can select it with `live_provider = "qwen:..."`.
+
+The DashScope realtime endpoint follows the OpenAI Realtime event shape
+(session.update, input_audio_buffer.append, response.*), with two documented
+differences handled here:
 
 - images go in with `input_image_buffer.append` (raw base64 JPEG, at most
   2 per second, only after some audio has been appended), not as

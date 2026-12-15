@@ -153,6 +153,10 @@ class WireSink(Executor):
 
 class SessionBrain(Brain):
     async def _dispatch(self, cmd, timing, frame, assessment=None):
+        if cmd.verb == "point":
+            # Not sent to the client: the pointer lane returns lines, and each
+            # one comes back through this method (cmd id, gate, client ack).
+            return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
         if self.interrupted.is_set() or self.killswitch.stopped:
             if assessment:

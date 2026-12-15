@@ -459,17 +459,29 @@ public final class ClientSession {
         }
     }
 
-    func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
-        guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
-        inFlight = nil
-        busy = !queue.isEmpty
+    /// What the brain gets for one command: `error` and `observed` only,
+    /// never `localNote`.
+    func commandResult(_ cmd: WireCommand, _ out: ExecOutcome) -> CommandResult {
         var obs = out.observedJSON
         if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {
             o["planned"] = .array(out.planned.prefix(12).map { .string($0.describe) })
             obs = .object(o)
         }
-        let r = CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
-        send(EventType.commandResults, CommandResults(results: [r]))
+        return CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
+    }
+
+    func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
+        guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
+        inFlight = nil
+        busy = !queue.isEmpty
+        send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        // The local note may name another app: log and show it, never send it.
+        // While the model may see Freefall the pill can land in a frame, so
+        // it then shows the error without the name.
+        if let note = out.localNote {
+            events.log("cmd \(cmd.cmd_id): \(note)")
+            if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+        }
         events.commandDone(cmd, out)
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }

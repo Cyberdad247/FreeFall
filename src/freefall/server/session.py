@@ -51,7 +51,10 @@ class Session:
         self.transcription = None
         self.display = 0
         self.live = None
-        self.target_app = None  # set from session.create when the client limits itself to one app
+        # Set from session.create when the client limits itself to one app
+        # (frames masked and cropped to its windows). The pointer lane needs
+        # it: it must never see the whole display.
+        self.target_app = None
         self.last_error = None
         self.capabilities = set()
         self.acted = []  # (t, verb, line) for every acknowledged mutating command
@@ -138,6 +141,8 @@ class Session:
             self.display = data["displays"][0]["id"]
         self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
         target = data.get("target_app")
+        if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
+            raise ValueError("invalid target_app")
         self.target_app = target if isinstance(target, str) and target.strip() else None
         await self.emit(
             "session.created",
@@ -316,6 +321,17 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
+    def pointer(self):
+        """The pointer lane, only for a remote client capturing one target app.
+
+        A local session captures the whole display, so it never gets one.
+        """
+        if not self.cfg.pointer or self.local or not self.target_app:
+            return None
+        from ..point import get_pointer
+
+        return get_pointer(self.cfg.pointer, self.cfg)
+
     def brain(self, provider=None, decider=None, planning=False):
         """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
@@ -331,6 +347,7 @@ class Session:
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda _: None,
+            pointer=self.pointer(),
             telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",

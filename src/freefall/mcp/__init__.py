@@ -139,6 +139,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("act", lines=lines)
 
     @m.tool()
+    async def freefall_point(instruction: str) -> list[str]:
+        """Hand one short mouse step, e.g. 'Click the "Apply" button', to the pointer lane (Dexter).
+        Its clicks, moves and scrolls run through safety in the current mode. Needs FREEFALL_POINTER
+        and a client capturing one target app."""
+        quoted = instruction.replace("\\", "\\\\").replace('"', '\\"')
+        return await bridge.call("act", lines=[f'point "{quoted}"'])
+
+    @m.tool()
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
         return await bridge.call(

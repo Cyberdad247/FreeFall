@@ -29,6 +29,7 @@ How to work:
 - Emit only the next few commands you are confident about (at most 6), then stop. You will get a fresh screenshot showing the result.
 - End the turn after anything that changes the screen a lot (opening an app, loading a page, a dialog).
 - Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
+- Use app menus by keyboard, never by clicking the menu bar (in drive mode that click is refused): press the item's shortcut (cmd+o, cmd+s, cmd+,), or press cmd+shift+/ to search the Help menu, type the item name, then press down and return.
 - Click the center of targets. Never guess coordinates outside the screenshot.
 - Never send, delete, buy, post or submit anything the user did not clearly ask for.
 - When the task is complete, write done "summary". If you need the user, use say "...".
@@ -37,12 +38,23 @@ How to work:
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
+POINT_PROMPT = """
+Pointer lane (available in this session):
+point "Click the \\"Apply\\" button"   (one short mouse step: click, double click, right click, drag or scroll; a fast pointer model finds the target and acts)
+- Prefer point over guessing coordinates for small or hard-to-find targets. One target per point line. Type and press keys yourself.
+"""
 
-def system_prompt(space: str = "pixels") -> str:
-    """The planner prompt in the coordinate space the model writes."""
+
+def system_prompt(space: str = "pixels", *, pointer: bool = False) -> str:
+    """The planner prompt in the coordinate space the model writes.
+
+    pointer: add the `point "..."` line. Its instruction carries no
+    coordinates, so it reads the same in every space.
+    """
+    prompt = SYSTEM_PROMPT
     if space == "norm1000":
-        return SYSTEM_PROMPT.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
-    return SYSTEM_PROMPT
+        prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+    return prompt + (POINT_PROMPT if pointer else "")
 
 
 def build_context(

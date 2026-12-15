@@ -24,6 +24,9 @@ import Testing
         #expect(cmd(#"type "Jev""#) == .type(text: "Jev"))
         #expect(cmd("press cmd+shift+t") == .press(keys: ["cmd", "shift", "t"]))
         #expect(cmd("press Enter") == .press(keys: ["return"]))
+        // Menu routes the planner prompt teaches: Help-menu search, settings.
+        #expect(cmd("press cmd+shift+/") == .press(keys: ["cmd", "shift", "/"]))
+        #expect(cmd("press cmd+,") == .press(keys: ["cmd", ","]))
         #expect(cmd("hold shift") == .hold(key: "shift"))
         #expect(cmd("release all") == .release(key: "all"))
         #expect(cmd("hold mouse right") == .holdMouse(button: .right))

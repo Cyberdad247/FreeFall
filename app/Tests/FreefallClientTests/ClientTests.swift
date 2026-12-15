@@ -69,7 +69,7 @@ import Testing
                             StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)] }
         poster.clear()
         let covered = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
-        #expect(!covered.ok && covered.error!.contains("another window on top"))
+        #expect(!covered.ok && covered.error == "off_target_window: blocked by another app's window")
         #expect(poster.log.isEmpty)
         #expect(ex.execute(.click(x: 250, y: 150, button: .left, count: 1), mapping: m).ok)
 
@@ -80,6 +80,123 @@ import Testing
         let free = Executor(mode: .drive, poster: RecordingPoster())
         free.windowStack = { [] }
         #expect(free.execute(.click(x: 350, y: 150, button: .left, count: 1), mapping: m).ok)
+    }
+
+    /// One CGWindowListCopyWindowInfo row.
+    func row(_ pid: Int32, layer: Int, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat,
+             alpha: Double = 1, number: Int = 0, name: String? = nil) -> [String: Any] {
+        var r: [String: Any] = [kCGWindowOwnerPID as String: NSNumber(value: pid), kCGWindowLayer as String: NSNumber(value: layer),
+         kCGWindowAlpha as String: NSNumber(value: alpha), kCGWindowNumber as String: NSNumber(value: number),
+         kCGWindowBounds as String: ["X": x, "Y": y, "Width": w, "Height": h] as [String: CGFloat]]
+        if let name { r[kCGWindowOwnerName as String] = name }
+        return r
+    }
+
+    /// Every layer counts: a floating panel, banner, Dock or menu from
+    /// another app over the target takes the click, so the point is refused.
+    @Test func clickStackCountsWindowsOnEveryLayer() {
+        let target: Int32 = 500, other: Int32 = 600, own: Int32 = 700
+        func refused(_ info: [[String: Any]], _ x: Double, _ y: Double,
+                     clickThrough: Set<Int> = [], takingClicks: [CGRect] = []) -> Bool {
+            let stack = Executor.clickStack(info, target: target, own: own, ownClickThrough: clickThrough, ownTakingClicks: takingClicks)
+            return CaptureSource.offWindow([OSEvent(.mouseDown, x: x, y: y)], stack: stack, pointer: (0, 0)) != nil
+        }
+        let base = row(target, layer: 0, 100, 100, 400, 300)
+
+        // Floating panel (layer 3) from another pid over the target.
+        let panel = [row(other, layer: 3, 150, 150, 100, 80), base]
+        #expect(refused(panel, 200, 200))
+        #expect(!refused(panel, 400, 300))
+        // Notification banner (layer 23), Dock (layer 20), another app's menu (layer 101).
+        #expect(refused([row(other, layer: 23, 300, 100, 200, 60), base], 350, 120))
+        #expect(refused([row(other, layer: 20, 0, 350, 800, 80), base], 200, 380))
+        #expect(refused([row(other, layer: 101, 120, 120, 150, 200), base], 130, 130))
+        // A transparent (alpha 0) window from another app does not block.
+        #expect(!refused([row(other, layer: 3, 150, 150, 100, 80, alpha: 0), base], 200, 200))
+
+        // The target's own menu or popover above its window passes, and so
+        // does the part of it that hangs off the window.
+        let menu = [row(target, layer: 101, 450, 150, 150, 200), base]
+        #expect(!refused(menu, 470, 200))
+        #expect(!refused(menu, 550, 300))
+        // Below the target's menu, another app's window still refuses outside it.
+        #expect(refused([row(target, layer: 101, 450, 150, 150, 200), row(other, layer: 0, 0, 0, 800, 600), base], 300, 300))
+
+        // Freefall's own windows: skipped only when they ignore mouse events.
+        let overlay = [row(own, layer: 1000, 0, 0, 800, 600, number: 42), base]
+        #expect(!refused(overlay, 200, 200, clickThrough: [42]))
+        #expect(refused(overlay, 200, 200))
+        #expect(refused(overlay, 200, 200, clickThrough: [41]))
+        // The pill on a click-through overlay still blocks.
+        #expect(refused(overlay, 200, 200, clickThrough: [42], takingClicks: [CGRect(x: 180, y: 180, width: 60, height: 40)]))
+        #expect(!refused(overlay, 300, 300, clickThrough: [42], takingClicks: [CGRect(x: 180, y: 180, width: 60, height: 40)]))
+        // A window number in the click-through set but owned by another app still blocks.
+        #expect(refused([row(other, layer: 3, 150, 150, 100, 80, number: 42), base], 200, 200, clickThrough: [42]))
+        // Nothing under the point (desktop): refused.
+        #expect(refused([base], 50, 50))
+    }
+
+    /// End to end through the executor: a floating panel from another pid
+    /// on layer 3 over the target posts nothing.
+    @Test func driveRefusesClicksUnderAnotherAppsFloatingPanel() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        let info = [row(600, layer: 3, 150, 150, 100, 80, name: "Slack"), row(0, layer: 24, 0, 0, 1000, 24, name: "Window Server"),
+                    row(500, layer: 0, 100, 100, 400, 300, name: "FixtureApp")]
+        ex.windowStack = { Executor.clickStack(info, target: 500, own: 700, ownClickThrough: [], ownTakingClicks: []) }
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+
+        // The brain gets a fixed line; only the local note names the app on top.
+        let covered = ex.execute(.click(x: 200, y: 200, button: .left, count: 1), mapping: m)
+        #expect(!covered.ok && covered.error == "off_target_window: blocked by another app's window")
+        #expect(covered.localNote == "Blocked by Slack")
+        #expect(!"\(covered.observedJSON)".contains("Slack"))
+        // The menu bar belongs to the Window Server, not the target.
+        let menuBar = ex.execute(.click(x: 40, y: 10, button: .left, count: 1), mapping: m)
+        #expect(menuBar.error == "off_target_window: blocked by another app's window")
+        #expect(menuBar.localNote == "Blocked by Window Server")
+        // A gap (no window under the point) has no blocker and no note.
+        let gap = ex.execute(.click(x: 700, y: 500, button: .left, count: 1), mapping: m)
+        #expect(gap.error?.hasPrefix("off_target_window: ") == true && !gap.error!.contains("blocked by"))
+        #expect(gap.localNote == nil)
+        #expect(poster.log.isEmpty && ex.held.isEmpty)
+        #expect(ex.execute(.click(x: 400, y: 300, button: .left, count: 1), mapping: m).ok)
+    }
+
+    /// The blocker is the first window under the point, including
+    /// Freefall's own pill, and a window without an owner name still reads.
+    @Test func offTargetNamesTheFirstWindowUnderThePoint() {
+        let info = [row(600, layer: 3, 150, 150, 100, 80, name: "Slack"), row(601, layer: 0, 120, 120, 300, 200, name: "Mail"),
+                    row(602, layer: 0, 400, 380, 50, 50), row(500, layer: 0, 100, 100, 400, 300, name: "FixtureApp")]
+        func blocker(_ x: Double, _ y: Double, pill: [CGRect] = []) -> String? {
+            let stack = Executor.clickStack(info, target: 500, own: 700, ownClickThrough: [], ownTakingClicks: pill)
+            return CaptureSource.offTarget([OSEvent(.mouseDown, x: x, y: y)], stack: stack, pointer: (0, 0))?.blocker?.owner
+        }
+        #expect(blocker(200, 200) == "Slack")  // Slack's panel is above Mail
+        #expect(blocker(300, 300) == "Mail")
+        #expect(blocker(200, 200, pill: [CGRect(x: 190, y: 190, width: 20, height: 20)]) == "Freefall")
+        #expect(blocker(410, 390) == nil)  // a window with no owner name
+        for owner in [nil, ""] as [String?] {
+            let msg = Executor.offTarget(app: "FixtureApp", blocker: StackedWindow(x: 0, y: 0, w: 1, h: 1, isTarget: false, owner: owner))
+            #expect(msg.error == "off_target_window: blocked by another app's window")
+            #expect(msg.localNote == "Blocked by another window")
+        }
+    }
+
+    /// The session logs the local note and never puts it in the result it
+    /// sends: the result carries only `error` and `observed`.
+    @MainActor @Test func localNoteIsLoggedNotSent() {
+        let s = ClientSession(config: SessionConfig())
+        var logged = [String]()
+        s.events.log = { logged.append($0) }
+        let cmd = WireCommand(cmdID: "c1", line: "click 1 1", frameSeq: nil, mode: "drive")
+        var out = ExecOutcome(ok: false, error: "off_target_window: blocked by another app's window", via: "none")
+        out.localNote = "Blocked by Slack"
+        let wire = String(decoding: try! JSONEncoder().encode(s.commandResult(cmd, out)), as: UTF8.self)
+        #expect(wire.contains("blocked by another app") && !wire.contains("Slack"))
+        s.inFlight = cmd
+        s.finish(cmd, out)
+        #expect(logged.contains("cmd c1: Blocked by Slack"))
     }
 
     @Test func keychainInsertOnlyWhenMissing() {

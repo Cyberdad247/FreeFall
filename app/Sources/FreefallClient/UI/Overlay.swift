@@ -24,6 +24,10 @@ final class OverlayPanel: NSPanel {
         sharingType = .none
         setFrame(screen.frame, display: false)
     }
+    /// Drive mode lets clicks through this window only while it ignores mouse events.
+    override var ignoresMouseEvents: Bool {
+        didSet { OwnWindows.set(windowNumber, ignoresMouseEvents: ignoresMouseEvents) }
+    }
     override var canBecomeKey: Bool { true }  // Return / Esc on the confirmation pill
     override var canBecomeMain: Bool { false }
 }
@@ -174,18 +178,27 @@ public final class OverlayController {
         timer?.invalidate()
         timer = nil
         panels.forEach { $0.orderOut(nil) }
+        OwnWindows.setTakingClicks([])
     }
 
     /// Let the model see Freefall: include the overlay in screen capture.
     public func setVisibleToCapture(_ on: Bool) {
+        visibleToCapture = on
         panels.forEach { $0.sharingType = on ? .readOnly : .none }
     }
+
+    /// True when the user lets the model see Freefall: then anything on the
+    /// pill can reach the model through a frame.
+    public private(set) var visibleToCapture = false
 
     /// Window numbers to exclude from capture by id (belt and braces).
     public var windowNumbers: [Int] { panels.map(\.windowNumber) }
 
     func rebuild() {
-        panels.forEach { $0.orderOut(nil) }
+        for p in panels {
+            p.orderOut(nil)
+            OwnWindows.set(p.windowNumber, ignoresMouseEvents: false)  // the number may go to another window of ours
+        }
         panels = NSScreen.screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
             let p = OverlayPanel(screen: screen, displayID: id)
@@ -193,6 +206,7 @@ public final class OverlayController {
             let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size))
             p.contentView = host
             p.orderFrontRegardless()
+            OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
             return p
         }
     }
@@ -201,7 +215,11 @@ public final class OverlayController {
         let pointer = Displays.pointer
         model.advance(pointer: pointer)
         // Clicks pass through except over a pill.
-        let overPill = model.pillRect.map { $0.insetBy(dx: -2, dy: -2).contains(pointer) } ?? false
+        let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
+        // The pill takes clicks once the pointer reaches it, so drive mode
+        // treats it as a window on top even while the panel lets clicks through.
+        OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
+        let overPill = pill?.contains(pointer) ?? false
         for p in panels where p.ignoresMouseEvents == overPill {
             p.ignoresMouseEvents = !overPill
         }

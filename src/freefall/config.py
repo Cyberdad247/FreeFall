@@ -25,6 +25,8 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
+    # Bearer key of a dexter-server started with DEXTER_SERVER_KEY (optional).
+    "dexter": ["FREEFALL_DEXTER_KEY"],
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
@@ -36,6 +38,13 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
     "openai-compatible": "http://localhost:8000/v1",
+}
+
+FREEFALL_ENVS = {
+    "FREEFALL_POINTER": "pointer",
+    "FREEFALL_DEXTER_URL": "dexter_url",
+    "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
+    "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
 }
 
 CONFIG_PATHS = [
@@ -72,6 +81,21 @@ class Config:
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
     risk_timeout_s: float = 2.5
     risk_check: str = "mutating"  # "mutating" | "off"
+
+    # pointer lane: the planner writes `point "Click the Apply button"` and a
+    # pointer model does the mouse work. Off unless set. FREEFALL_POINTER and
+    # FREEFALL_DEXTER_URL set these from the environment.
+    pointer: str = ""  # "" | "dexter" | "dexter:ws://host:port/ws"
+    dexter_url: str = ""
+    pointer_max_seconds: float = 20.0
+    # When the screen does not show the effect, Dexter presses again. Cap it.
+    pointer_max_presses: int = 2
+    # "x0,y0,x1,y1" in frame pixels (with a target app the frame is the app
+    # crop, so these are crop-relative): refuse any frame lit outside this box
+    # (privacy.check). For benches and tests against one fixture app.
+    pointer_guard_box: str = ""
+    # ws:// to a host that is not this Mac is refused unless this is set.
+    dexter_allow_cleartext: bool = False
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"
@@ -156,6 +180,9 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
+    for env, name in FREEFALL_ENVS.items():
+        if os.environ.get(env):
+            setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     return cfg
