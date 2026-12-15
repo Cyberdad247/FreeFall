@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -19,6 +20,9 @@ from freefall.server import Hub
 from freefall.server.session import HEADER, Session
 from freefall.server.dispatch import WireGate, stale
 from freefall.commands import parse_line
+
+# Use a shortcut that triggers the real platform's confirmation rule.
+DELETE = "press shift+delete" if sys.platform == "win32" else "press cmd+delete"
 
 
 def frame(seq=17, color="white"):
@@ -139,7 +143,7 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks():
             assert all("denied" not in r for r in await work)
             assert not s.held
             # Deleting still asks, and a no is a no.
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await work)[-1]
@@ -151,11 +155,11 @@ def test_confirmations_off_never_asks():
     async def run():
         async with client("background", confirmations=False) as (ws, s):
             assert s.confirmations is False and s.capture_mode == "screen"
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
             command = (await until(ws, "computer.commands"))["cmds"][0]
-            assert command["line"] == "press cmd+delete"
+            assert command["line"] == DELETE
             await ack(ws, command)
-            assert (await work) == ["press cmd+delete (ok)"]
+            assert (await work) == [f"{DELETE} (ok)"]
 
     asyncio.run(run())
 
@@ -169,11 +173,11 @@ def test_consent_confirmation_and_revocation():
             await send(ws, "bad")
             await until(ws, "error")
             await s.call("set_mode", mode="drive")
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await work)[0]
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
             await until(ws, "confirm.request")
             await send(ws, "client.state", drive_consent=False)
             with pytest.raises(ValueError):
@@ -451,13 +455,13 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     async def run():
         async with client("background") as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
-            work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+            work = asyncio.create_task(s.call("act", lines=[DELETE]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "background" and c["frame_seq"] == 17
             await ack(ws, c)
-            assert (await work) == ["press cmd+delete (ok)"]
+            assert (await work) == [f"{DELETE} (ok)"]
             task = s.tasks.add("one")
             await send(ws, "task.dismiss", task_id=task.id)
             await until(ws, "task.updated", state="stopped")
