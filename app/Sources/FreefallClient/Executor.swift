@@ -112,13 +112,9 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
-            held = planHeld
             let t = clock.now()
             do {
-                for e in planned {
-                    try poster.post(e, to: .system)
-                    if e.kind != .sleep { postedCount += 1 }
-                }
+                try postAll(planned, to: .system)
             } catch {
                 return ExecOutcome(ok: false, error: "\(error)", via: "hid-events", planned: planned, cursor: cursor)
             }
@@ -128,10 +124,24 @@ public final class Executor {
         }
     }
 
-    func postAll(_ evs: [OSEvent], pid: pid_t) throws {
-        for e in evs {
-            try poster.post(e, to: .process(pid))
-            if e.kind != .sleep { postedCount += 1 }
+    func postAll(_ evs: [OSEvent], to target: PostTarget) throws {
+        do {
+            for e in evs {
+                try poster.post(e, to: target)
+                if e.kind != .sleep { postedCount += 1 }
+                // Track only events actually posted, including partial chords and drags.
+                switch e.kind {
+                case .keyDown:
+                    if let key = e.key, !held.keys.contains(key) { held.keys.append(key) }
+                case .keyUp: held.keys.removeAll { $0 == e.key }
+                case .mouseDown: held.button = e.button
+                case .mouseUp: held.button = nil
+                default: break
+                }
+            }
+        } catch {
+            releaseAll()
+            throw error
         }
     }
 
@@ -153,6 +163,10 @@ public final class Executor {
         }
 
         guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        if !held.isEmpty && lastPID != pid {
+            releaseAll()
+            return fail("target_changed")
+        }
         lastPID = pid
         let app = AXNode.application(pid: pid)
 
@@ -171,10 +185,9 @@ public final class Executor {
         }
 
         // Fallback: events to the process; the real pointer stays put.
-        held = planHeld
         let t = clock.now()
         do {
-            try postAll(planned, pid: pid)
+            try postAll(planned, to: .process(pid))
         } catch {
             return fail("\(error)")
         }

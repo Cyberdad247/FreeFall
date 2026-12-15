@@ -24,12 +24,15 @@ public final class KeyboardLayout {
     /// Resolve a grammar key name: character keys go through the layout,
     /// named keys (return, tab, arrows, F-keys, modifiers) keep their fixed codes.
     public func resolve(_ key: String) -> UInt16? {
-        if key.count == 1, let code = keyCode(for: key) { return code }
+        if key.count == 1 { return keyCode(for: key) }
         return Keys.codes[key]
     }
 
     private func refreshIfNeeded() {
-        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else {
+            cache.removeAll()
+            return
+        }
         let id = (TISGetInputSourceProperty(source, kTISPropertyInputSourceID)).map {
             Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String
         } ?? ""
@@ -49,7 +52,7 @@ public final class KeyboardLayout {
                 var chars = [UniChar](repeating: 0, count: 4)
                 var len = 0
                 let err = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), 0, UInt32(LMGetKbdType()),
-                                         OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, chars.count, &len, &chars)
+                                         OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, chars.count, &len, &chars)
                 guard err == noErr, len == 1 else { continue }
                 let s = String(utf16CodeUnits: chars, count: len).lowercased()
                 // Keep the first (lowest) code for a character; skip control chars.

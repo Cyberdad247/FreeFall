@@ -86,13 +86,19 @@ class SafetyGate:
         self.levels = levels
         self.confirm = confirm
         self.live = live
+        self.held: set[str] = set()
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb == "type" and DENY_TEXT.search(cmd.args["text"]):
             return Verdict("deny", "dangerous shell text")
+        if cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args["key"] != "mouse"):
+            return Verdict("confirm", "persistent input or drag")
         if cmd.verb == "press":
-            keys = set(cmd.args["keys"])
-            if any(keys == c for c in CONFIRM_COMBOS):
+            keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
+                    for k in cmd.args["keys"]}
+            if {"cmd", "v"} <= keys or {"control", "v"} <= keys:
+                return Verdict("confirm", "clipboard contents are unknown")
+            if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"irreversible key combo {'+'.join(cmd.args['keys'])}")
         return None
 
@@ -144,8 +150,17 @@ class SafetyGate:
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         return await self.finalize(cmd, await self.assess(cmd, frame, context))
 
+    def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        # Assessments run concurrently. Only here do we know what ran before this line.
+        if v.action == "allow" and (cmd.verb == "hold" or (
+            self.held and cmd.verb in CHECK_VERBS | {"move", "scroll"}
+        )):
+            return Verdict("confirm", "held input: " + ", ".join(sorted(self.held)) if self.held else "hold mouse")
+        return v
+
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
-        """Ask the user for `confirm` verdicts (live only). Call in command order."""
+        """Ask the user for confirmation in command order."""
+        v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -157,6 +172,14 @@ class SafetyGate:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
+        if v.action != "deny":
+            if cmd.verb == "hold":
+                self.held.add(cmd.args["key"])
+            elif cmd.verb == "release":
+                if cmd.args["key"] == "all":
+                    self.held.clear()
+                else:
+                    self.held.discard(cmd.args["key"])
         return v
 
 

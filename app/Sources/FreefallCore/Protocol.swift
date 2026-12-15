@@ -97,7 +97,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil) {
         self.client = client
         self.displays = displays
-        self.modes = InputMode.allCases.map(\.rawValue)
+        self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
         self.mode = mode.rawValue
         self.input_backend = inputBackend
         self.target_app = targetApp

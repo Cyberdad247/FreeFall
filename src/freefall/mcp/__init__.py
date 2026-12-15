@@ -1,6 +1,7 @@
 """Freefall MCP tools. The app is the only live input backend."""
 
 import asyncio
+import hmac
 import json
 import os
 from contextlib import asynccontextmanager
@@ -9,12 +10,34 @@ from typing import Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
+from starlette.responses import Response
 from pydantic import BaseModel, Field
 
 from ..config import load_config
 from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive"]
+
+
+class LocalHTTP(FastMCP):
+    def streamable_http_app(self):
+        token = os.environ.get("FREEFALL_MCP_TOKEN", "")
+        if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
+            raise ValueError("Set FREEFALL_MCP_TOKEN to a random token (32+ printable ASCII characters, no spaces)")
+        expected = ("Bearer " + token).encode()
+        app = super().streamable_http_app()
+
+        def authenticate(next_app):
+            async def handle(scope, receive, send):
+                if scope["type"] == "http":
+                    values = [v for k, v in scope["headers"] if k.lower() == b"authorization"]
+                    if len(values) != 1 or not hmac.compare_digest(values[0], expected):
+                        return await Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})(scope, receive, send)
+                await next_app(scope, receive, send)
+            return handle
+
+        app.add_middleware(authenticate)
+        return app
 
 
 class Decision(BaseModel):
@@ -69,7 +92,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     # Resolve the SDK lifespan forward reference before settings validation.
     Settings.model_rebuild()
-    m = FastMCP(
+    server = LocalHTTP if http else FastMCP
+    m = server(
         "freefall",
         host=host,
         port=port,

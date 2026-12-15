@@ -149,8 +149,9 @@ public enum CommandParser {
         guard tokens.count >= n else { return nil }
         var out: [Int] = []
         for t in tokens.prefix(n) {
-            guard isNumber(t), let d = Double(t) else { return nil }
-            out.append(Int(d.rounded()))
+            guard isNumber(t), let d = Double(t),
+                  d >= Double(Int32.min), d <= Double(Int32.max) else { return nil }
+            out.append(Int(d.rounded(.toNearestOrEven)))
         }
         return out
     }

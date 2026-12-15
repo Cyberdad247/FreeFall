@@ -8,6 +8,12 @@ import Testing
         return nil
     }
 
+    @Test func numericBounds() {
+        #expect(rejected("wait " + String(repeating: "9", count: 500)) != nil)
+        #expect(rejected("scroll 0 0 0 2147483648") != nil)
+        #expect(cmd("move 2.5 3.5") == .move(x: 2, y: 4))
+    }
+
     @Test func basicVerbs() {
         #expect(cmd("move 10 20") == .move(x: 10, y: 20))
         #expect(cmd("click 10 20") == .click(x: 10, y: 20, button: .left, count: 1))

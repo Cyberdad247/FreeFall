@@ -58,6 +58,8 @@ class WireGate(SafetyGate):
             timeout_s=cfg.risk_timeout_s,
         )
 
+        self.held = session.held
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -68,13 +70,14 @@ class WireGate(SafetyGate):
             60,
             confirm_id=key,
             cmd_id=s.cmd_id,
-            summary=cmd.raw,
+            summary=cmd.raw + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
             countdown_s=60,
         )
         await s.label("Working")
         return approved is True
 
     async def finalize(self, cmd, v):
+        v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -86,13 +89,35 @@ class WireGate(SafetyGate):
         return await super().finalize(cmd, v)
 
 
+class DryRunOnly(ValueError):
+    """A scripted (fake:) planner asked to act outside dry-run."""
+
+    MESSAGE = ("The Demo model is scripted and runs in dry-run only. "
+               "Switch to Dry-run, or pick a real model for Background or Drive.")
+
+    def __init__(self, message: str = MESSAGE):
+        super().__init__(message)
+
+
+SCRIPTED_VENDORS = {"fake"}
+
+
+def scripted(spec: str | None) -> bool:
+    """True for providers that replay a fixed script instead of looking at the screen."""
+    return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
+
+
 class WireSink(Executor):
-    def __init__(self, session):
+    def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
         self.s = session
+        # Set when a scripted planner drives this sink: its lines never leave dry-run.
+        self.scripted = scripted
 
     async def execute(self, cmd, frame):
         s = self.s
+        if self.scripted and s.mode != "dry-run":
+            return ExecResult(cmd, error="dry_run_only")
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
         if cmd.verb in ("task", "note"):

@@ -99,7 +99,10 @@ def _nums(tokens: list[str], n: int) -> list[int] | None:
     for t in tokens[:n]:
         if not re.fullmatch(_NUM, t):
             return None
-        out.append(int(round(float(t))))
+        value = float(t)
+        if not -(2**31) <= value <= 2**31 - 1:
+            return None
+        out.append(round(value))
     return out
 
 
@@ -164,7 +167,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             tl = t.lower()
             if tl in {"left", "right", "middle"}:
                 button = tl
-            elif re.fullmatch(r"x\d+", tl):
+            elif re.fullmatch(r"x[1-3]", tl):
                 count = int(tl[1:])
             else:
                 return bad(f"unknown click option {t!r}")
@@ -239,7 +242,7 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return Command("task", {"op": "add", "text": text}, raw, index)
         if sub in {"activate", "done"}:
             tid = tail.strip().strip('"')
-            if not tid.isdigit():
+            if not re.fullmatch(r"[0-9]{1,18}", tid):
                 return bad(f"task {sub} needs a numeric ID")
             return Command("task", {"op": sub, "id": int(tid)}, raw, index)
         return bad("task needs add|activate|done")

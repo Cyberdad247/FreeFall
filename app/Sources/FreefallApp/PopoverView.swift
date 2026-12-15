@@ -12,6 +12,9 @@ struct PopoverView: View {
     var body: some View {
         VStack(spacing: 0) {
             header.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
+            if let note = state.brainNote, state.status != .connected {
+                brainProblem(note).padding(.horizontal, 14).padding(.bottom, 10)
+            }
             askField.padding(.horizontal, 14)
             mode.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 12)
             if let t = state.current {
@@ -36,6 +39,23 @@ struct PopoverView: View {
             let s = state.label
             return s == .idle ? ("Ready", P.landed) : (s.word, s.dot)
         }
+    }
+
+    /// Why the brain is not there, in plain words, with a retry.
+    func brainProblem(_ note: String) -> some View {
+        let failed: Bool = { if case .unreachable = state.status { return true }; return false }()
+        return HStack(alignment: .top, spacing: 8) {
+            if failed {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(P.cutaway)
+            } else {
+                ProgressView().controlSize(.mini)
+            }
+            Text(note).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+            if failed { Button("Retry") { state.connect() }.buttonStyle(LinkButton()) }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     var header: some View {
@@ -87,7 +107,9 @@ struct PopoverView: View {
     var mode: some View {
         VStack(alignment: .leading, spacing: 7) {
             ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent)
-            Text(state.mode.note).font(T.callout).foregroundStyle(P.ink2)
+            Text(BrainLaunch.provider(named: state.provider).scripted
+                 ? "The Demo model always runs as a dry run: it plans and clicks nothing."
+                 : state.mode.note).font(T.callout).foregroundStyle(P.ink2)
                 .animation(Theme.Motion.snappy, value: state.mode)
         }
     }

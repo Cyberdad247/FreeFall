@@ -55,6 +55,17 @@ public final class ClientSession {
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
+    private let simulation = Executor(mode: .dryRun)
+    private var generation = UUID()
+
+    func backend(for command: WireCommand) -> Executor? {
+        guard !stopped else { return nil }
+        if command.mode == InputMode.dryRun.rawValue { return simulation }
+        guard command.mode == config.mode.rawValue,
+              config.mode != .drive || config.driveConsent else { return nil }
+        return executor
+    }
+
     var queue: [WireCommand] = []
     var inFlight: WireCommand?
     let work = DispatchQueue(label: "freefall.exec")
@@ -76,17 +87,27 @@ public final class ClientSession {
         connection.onEvent = { [weak self] in self?.handle($0) }
         connection.onClose = { [weak self] why in
             self?.events.disconnected(why)
-            self?.halt(nack: nil)
+            self?.close()
         }
-        connection.connect()
+        // Connect only after the takeover tap is installed in drive mode.
         let t = UserInputTap(clock: clock)
         let interrupts = config.interruptsOnInput
-        t.agentBusy = { [weak self] in interrupts && (self?.busy ?? false) }
+        t.agentBusy = { [weak self] in
+            guard let self, interrupts else { return false }
+            return self.busy || !self.executor.held.isEmpty
+        }
         t.onDecision = { [weak self] d, _ in
             DispatchQueue.main.async { self?.userInput(d) }
         }
-        if !t.start() { events.log("input tap: \(t.error ?? "unavailable"); user takeover detection is off") }
+        if !t.start() {
+            if config.mode == .drive {
+                events.disconnected("Drive requires Input Monitoring")
+                return
+            }
+            events.log("input tap unavailable; user takeover detection is off")
+        }
         tap = t
+        connection.connect()
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
@@ -95,6 +116,10 @@ public final class ClientSession {
     }
 
     public func close() {
+        stopped = true
+        connection.onEvent = nil
+        connection.onOpen = nil
+        connection.onClose = nil
         halt(nack: nil)
         capturer?.stop()
         tap?.stop()
@@ -111,7 +136,7 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
-        events.log("connected to \(config.brainURL.absoluteString), mode \(config.mode.rawValue)")
+        events.log("connected to brain, mode \(config.mode.rawValue)")
         if config.captureEnabled { startCapture() }
         stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
     }
@@ -142,9 +167,13 @@ public final class ClientSession {
         connection.send(Envelope(type: type, session: sessionID, ts: clock.now(), data: data))
     }
 
-    public func sendText(_ text: String) {
+    public func resumeInput() {
         stopped = false
         tap?.resetKillSwitch()
+    }
+
+    public func sendText(_ text: String) {
+        resumeInput()
         send(EventType.inputTextAppend, ["text": text])
     }
 
@@ -170,6 +199,7 @@ public final class ClientSession {
     func publishState() {
         let front = Apps.frontmost
         let p = Displays.pointer
+        guard !busy else { return }
         let s = ClientState(held: executor.held.names, frontmostApp: front?.localizedName, pointerX: p.x.rounded(), pointerY: p.y.rounded())
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
@@ -195,6 +225,7 @@ public final class ClientSession {
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
+                if l.label == "Paused" || l.label == "Listening" { halt(nack: nil) }
                 overlay?.model.setLabel(l.label, detail: l.detail)
                 events.label(l)
             }
@@ -239,7 +270,7 @@ public final class ClientSession {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary, countdown: min(r.countdown_s, 10))
         } else {
             let ok = config.autoConfirm ?? false
-            events.log("confirm \(r.summary): \(ok ? "approved" : "denied") by --confirm policy")
+            events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
     }
@@ -263,6 +294,11 @@ public final class ClientSession {
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
+        guard let backend = backend(for: cmd) else {
+            finish(cmd, ExecOutcome(ok: false, error: "mode_unavailable", via: "none"))
+            return
+        }
+        let ticket = generation
         let mapping = cmd.frame_seq.flatMap { frames[$0] } ?? latest
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
         guard let p = parsed, let command = p.command else {
@@ -275,6 +311,14 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
+        // Never block the serial input queue (and therefore Stop) on a wait.
+        if case .wait(let ms) = command {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                self.finish(cmd, ExecOutcome(ok: true, via: "noop", postedAt: self.clock.now()))
+            }
+            return
+        }
         // The Drop flies to the target first; the action fires on landing.
         var target: CGPoint?
         if let pt = command.point, let m = mapping {
@@ -282,10 +326,12 @@ public final class ClientSession {
             target = CGPoint(x: g.x, y: g.y)
         }
         let run = { [weak self] in
-            guard let self else { return }
+            guard let self, self.generation == ticket else { return }
             self.work.async {
-                let out = self.executor.execute(command, mapping: mapping)
-                DispatchQueue.main.async { self.finish(cmd, out) }
+                let out = backend.execute(command, mapping: mapping)
+                DispatchQueue.main.async {
+                    if self.generation == ticket { self.finish(cmd, out) }
+                }
             }
         }
         if let o = overlay, let t = target, config.flyBeforeActing {
@@ -307,7 +353,9 @@ public final class ClientSession {
         let r = CommandResult(cmdID: cmd.cmd_id, ok: out.ok, at: out.postedAt ?? clock.now(), error: out.error, observed: obs)
         send(EventType.commandResults, CommandResults(results: [r]))
         events.commandDone(cmd, out)
-        pump()
+        if !queue.isEmpty {
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        }
     }
 
     // MARK: - Stop paths
@@ -323,7 +371,10 @@ public final class ClientSession {
         }
     }
 
-    public func userStop() { halt(nack: .escape) }
+    public func userStop() {
+        stopped = true
+        halt(nack: .escape)
+    }
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
@@ -331,7 +382,11 @@ public final class ClientSession {
         queue.removeAll()
         inFlight = nil
         busy = false
-        let released = executor.releaseAll()
+        generation = UUID()
+        let released = work.sync {
+            simulation.releaseAll()
+            return executor.releaseAll()
+        }
         guard let scope else { return }
         if !ids.isEmpty || scope == .escape || !released.isEmpty {
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))

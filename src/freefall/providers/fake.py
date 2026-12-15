@@ -8,6 +8,16 @@ from typing import AsyncIterator, Sequence
 from .base import Frame, Message, StreamTiming, ToolSpec
 
 DEFAULT_SCRIPT = 'press cmd+space\ntype "Safari"\npress return\nwait 500\ndone "opened Safari (scripted)"\n'
+# `fake:demo`: the app's first-run dry run. No key, no network, and in dry-run
+# mode the client only plans these events and draws the Drop.
+DEMO_SCRIPT = (
+    'say "This is a dry run. I plan every click and key, and post nothing."\n'
+    "move 640 360\n"
+    "click 640 360\n"
+    'type "hello from Freefall"\n'
+    'done "dry run finished, nothing was sent to your apps"\n'
+)
+SCRIPTS = {"demo": DEMO_SCRIPT}
 
 
 class FakeProvider:
@@ -45,4 +55,4 @@ class FakeProvider:
 
 
 def create(model: str, config) -> FakeProvider:
-    return FakeProvider(model)
+    return FakeProvider(model, script=SCRIPTS.get(model))

@@ -125,6 +125,24 @@ def test_nack_stops_pending_and_requires_fresh_frame():
     asyncio.run(run())
 
 
+def test_held_modifier_needs_separate_confirmation():
+    async def run():
+        async with client("background") as (ws, s):
+            work = asyncio.create_task(s.call("act", lines=["hold cmd", "press q"]))
+            first = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=first["confirm_id"], approved=True)
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            assert command["line"] == "hold cmd"
+            await ack(ws, command)
+            second = await until(ws, "confirm.request")
+            assert "held: cmd" in second["summary"]
+            await send(ws, "confirm.reply", confirm_id=second["confirm_id"], approved=False)
+            assert "denied" in (await work)[-1]
+            assert not s.held
+
+    asyncio.run(run())
+
+
 def test_consent_confirmation_and_revocation():
     async def run():
         async with client() as (ws, s):
@@ -178,6 +196,69 @@ def test_region_freshness():
     assert not stale(cmd, old, s.ring.newest(), old.t + 1)
     assert stale(cmd, old, s.ring.newest(), old.t + 2)
     s.tasks.close()
+
+
+def test_brain_rejects_browser_origins_and_bad_handshakes(monkeypatch):
+    from pathlib import Path
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve as listen
+    from websockets.exceptions import InvalidStatus, ConnectionClosedError
+    from freefall import server
+
+    async def run():
+        ready = asyncio.get_running_loop().create_future()
+
+        @asynccontextmanager
+        async def capture_port(*args, **kwargs):
+            async with listen(*args, **kwargs) as listener:
+                ready.set_result(listener.sockets[0].getsockname()[1])
+                yield listener
+
+        monkeypatch.setattr(server, "listen", capture_port)
+        monkeypatch.setattr(server, "socket_path", lambda port: Path(directory) / "test.sock")
+        task = asyncio.create_task(server.serve("127.0.0.1", 0, Config()))
+        try:
+            uri = f"ws://127.0.0.1:{await asyncio.wait_for(ready, 5)}/v1/session"
+            with pytest.raises(InvalidStatus) as error:
+                await connect(uri, origin="https://example.invalid", proxy=None)
+            assert error.value.response.status_code == 403
+            for bad in (b"{}", '{"type":"session.create","data":null}', "[" * 2000):
+                async with connect(uri, proxy=None) as ws:
+                    await ws.send(bad)
+                    with pytest.raises(ConnectionClosedError):
+                        await ws.recv()
+                    assert ws.close_code == 1008
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    with TemporaryDirectory(dir="/tmp") as directory:
+        asyncio.run(run())
+
+
+def test_http_auth(monkeypatch):
+    import httpx
+    import secrets
+
+    monkeypatch.delenv("FREEFALL_MCP_TOKEN", raising=False)
+    with pytest.raises(ValueError, match="FREEFALL_MCP_TOKEN"):
+        build(http=True).streamable_http_app()
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("FREEFALL_MCP_TOKEN", token)
+    async def run():
+        app = build(http=True).streamable_http_app()
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8766") as c,
+        ):
+            auth = ("Authorization", "Bearer " + token)
+            for headers in ([], [("Authorization", "Bearer wrong")], [auth, auth]):
+                assert (await c.post("/mcp", headers=headers)).status_code == 401
+            response = await c.post("/mcp", headers=[auth, ("Accept", "application/json, text/event-stream")],
+                                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            assert response.status_code == 200 and "freefall_observe" in response.text
+
+    asyncio.run(run())
 
 
 def test_sdk_tools():
@@ -253,9 +334,14 @@ def test_fallback_starts_capture_and_simulates(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
-def test_confirmation_approval_and_task_events():
+def test_confirmation_approval_and_task_events(monkeypatch):
+    # A background task needs a non-scripted planner (fake: runs in dry-run only),
+    # so stand one in under a real-looking spec.
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider())
+
     async def run():
         async with client("background") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
             work = asyncio.create_task(s.call("act", lines=["press cmd+q"]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=True)
@@ -280,6 +366,10 @@ def test_malformed_media_does_not_end_session():
         async with client() as (ws, s):
             for bad in (
                 b"bad",
+                HEADER.pack(1, float("nan"), 18) + frame(18)[HEADER.size:],
+                '{"type":"client.state","data":{"held":null}}',
+                '{"type":"client.state","data":[]}',
+                "[" * 2000 + "]" * 2000,
                 frame(16),
                 HEADER.pack(2, 1, 2) + b"x",
                 HEADER.pack(1, 1, 18) + b"bad",

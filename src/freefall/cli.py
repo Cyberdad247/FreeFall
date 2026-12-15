@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 import time
 from pathlib import Path
@@ -125,11 +126,82 @@ async def _local_servers(cfg: Config) -> list[tuple[str, str]]:
     return out
 
 
+KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
+               "openrouter": "OPENROUTER_API_KEY"}
+PERM_PANES = {
+    "Screen Recording": ("Privacy_ScreenCapture", "Screen & System Audio Recording",
+                         "Freefall cannot see the screen, so the model gets no frames."),
+    "Accessibility": ("Privacy_Accessibility", "Accessibility",
+                      "Freefall cannot press buttons or type in live mode."),
+    "Input Monitoring": ("Privacy_ListenEvent", "Input Monitoring",
+                         "Esc twice (the stop key) and stop-on-touch do not work."),
+    "Post events": ("Privacy_Accessibility", "Accessibility",
+                    "live mode cannot post clicks or keys."),
+}
+
+
+def _host_app() -> str:
+    """Plain name of the app that owns this terminal's permissions."""
+    term = os.environ.get("TERM_PROGRAM", "")
+    return {"Apple_Terminal": "Terminal", "iTerm.app": "iTerm", "vscode": "Visual Studio Code (or Cursor)",
+            "WezTerm": "WezTerm", "ghostty": "Ghostty", "WarpTerminal": "Warp"}.get(term, term or "your terminal app")
+
+
+def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local_up: set[str], cfg: Config,
+                 host_app: str = "your terminal app") -> list[str]:
+    """Plain-word fixes for what `doctor` found. Empty list = nothing to fix."""
+    fixes: list[str] = []
+    for name, status, _why in perms:
+        if name == "Microphone":
+            if status == "DENIED":
+                fixes.append(f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
+                             "System Settings > Privacy & Security > Microphone, then restart the app.")
+            continue
+        if status == "ok" or name not in PERM_PANES:
+            continue
+        pane, label, effect = PERM_PANES[name]
+        fixes.append(f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
+                     f"{host_app}, then quit and reopen it. Shortcut: "
+                     f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
+    vendor, _ = split_spec(cfg.provider)
+    usable = bool(key_vendors) or bool(local_up)
+    if not usable:
+        fixes.append("No model is reachable: no API key in the environment and no local server running. Pick one: "
+                     "export OPENROUTER_API_KEY=... (one key, many models), or paste a key in Freefall.app > "
+                     "Settings > Models, or start Ollama (ollama serve). To try it with no model at all: "
+                     "freefall run --provider fake:demo --text hi")
+    elif not _vendor_has_key(cfg, cfg.provider):
+        env = KEY_ENV_FOR.get(vendor, f"the {vendor} key")
+        alt = next((DEFAULT_PING_MODELS[v] for v in DEFAULT_PING_MODELS if v in key_vendors), None)
+        hint = f", or use a model you have a key for: --provider {alt}" if alt else ""
+        fixes.append(f"The configured model {cfg.provider} needs {env}, which is not set. "
+                     f"Export {env}=...{hint}.")
+    return fixes
+
+
+def doctor_notes(cfg: Config) -> list[str]:
+    """Things that work but could be better. Not problems."""
+    notes = []
+    if not _vendor_has_key(cfg, cfg.decider):
+        notes.append(f"The safety checker {cfg.decider} has no key, so Freefall uses the offline 'local' checker. "
+                     "That works; set OPENAI_API_KEY for a smarter one.")
+    return notes
+
+
+def _port_open(host: str, port: int) -> bool:
+    import socket
+
+    with socket.socket() as s:
+        s.settimeout(0.3)
+        return s.connect_ex((host, port)) == 0
+
+
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
     print("Permissions (granted to the app that runs this terminal):")
-    for name, status, why in _perm_checks():
+    perms = _perm_checks()
+    for name, status, why in perms:
         print(f"  {name:<17} {status:<14} {why}")
     try:
         from .capture.displays import cursor_position, list_displays
@@ -148,16 +220,29 @@ def cmd_doctor(args) -> int:
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
     print("\nLocal OpenAI-compatible servers:")
-    for vendor, status in asyncio.run(_local_servers(cfg)):
+    local = asyncio.run(_local_servers(cfg))
+    for vendor, status in local:
         print(f"  {vendor:<18} {status}")
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
-    if not _vendor_has_key(cfg, cfg.decider):
-        print("  note: decider key missing, `run` will fall back to the offline `local` decider")
+    brain_up = _port_open("127.0.0.1", 8765)
+    print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else
+          "not running (Freefall.app starts one by itself; by hand: freefall serve)"))
     if args.ping:
         print("\nPing (tiny text request, a fraction of a cent each):")
         specs = args.ping_spec or [s for v, s in DEFAULT_PING_MODELS.items() if cfg.api_key(v)]
         for spec in specs:
             print(f"  {spec:<40} {asyncio.run(_ping(spec, cfg))}")
+    keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
+    up = {v for v, s in local if s.startswith("reachable")}
+    fixes = doctor_fixes(perms, keys, up, cfg, _host_app())
+    for note in doctor_notes(cfg):
+        print(f"\nNote: {note}")
+    if not fixes:
+        print("\nAll good. Try a safe dry run: freefall run --text \"open the Downloads folder\"")
+    else:
+        print(f"\nTo fix ({len(fixes)}):")
+        for i, fix in enumerate(fixes, 1):
+            print(f"  {i}. {fix}")
     return 0
 
 
@@ -263,9 +348,9 @@ async def _run_async(args, cfg: Config) -> int:
         result = await brain.run(task_text)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
-        executor.release_all()
         raise
     finally:
+        executor.release_all()
         capturer.stop()
         if monitor:
             monitor.stop()
@@ -327,6 +412,10 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
     if args.live:
+        if split_spec(cfg.provider)[0] == "fake":
+            print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
+                  "so it runs in dry-run only. Pick a real model for --live.")
+            return 2
         cfg.dry_run = False
         if not args.yes_live:
             print("LIVE mode moves your mouse and types on this Mac. Esc twice stops it.")
@@ -466,9 +555,38 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def serve_notes(cfg: Config) -> list[str]:
+    """Adjust cfg for an unattended brain and say what changed, in plain words."""
+    notes = []
+    if not _vendor_has_key(cfg, cfg.decider):
+        notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
+        cfg.decider = "local"
+    if not _vendor_has_key(cfg, cfg.provider):
+        vendor, _ = split_spec(cfg.provider)
+        env = KEY_ENV_FOR.get(vendor, f"a {vendor} key")
+        notes.append(f"model {cfg.provider} needs {env}, which is not set: tasks will fail until you add it "
+                     "(Freefall.app > Settings > Models) or pick another model")
+    return notes
+
+
 def cmd_serve(args):
     from .server import serve
-    asyncio.run(serve(args.host, args.port, _config_from_args(args)))
+
+    cfg = _config_from_args(args)
+    for note in serve_notes(cfg):
+        print(f"note: {note}", flush=True)
+    print(f"brain listening on ws://{args.host}:{args.port}/v1/session "
+          f"(provider={cfg.provider} decider={cfg.decider})", flush=True)
+    try:
+        asyncio.run(serve(args.host, args.port, cfg))
+    except OSError as exc:
+        if exc.errno == 48:  # EADDRINUSE on macOS
+            print(f"error: port {args.port} is already in use. Another brain may be running "
+                  f"(check with: lsof -i :{args.port}), or pass --port.", file=sys.stderr)
+            return 2
+        raise
+    except KeyboardInterrupt:
+        return 0
 
 
 def cmd_mcp(args):

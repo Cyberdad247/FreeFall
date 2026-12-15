@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import Foundation
+import Security
 import Testing
 @testable import FreefallClient
 @testable import FreefallCore
@@ -8,6 +9,62 @@ import Testing
 /// Everything here is offline: no screen capture, no microphone, no posted events.
 @Suite struct ClientTests {
     // MARK: Executor, dry-run
+
+    @Test func wireModeCannotUpgradeInput() {
+        var config = SessionConfig()
+        config.mode = .drive
+        let s = ClientSession(config: config)
+        func backend(_ mode: String?) -> InputMode? {
+            s.backend(for: WireCommand(cmdID: "c", line: "press a", frameSeq: nil, mode: mode))?.mode
+        }
+        #expect(backend("dry-run") == .dryRun)
+        #expect(backend("drive") == nil)
+        #expect(backend("background") == nil)
+        #expect(backend(nil) == nil)
+        s.userStop()
+        #expect(backend("dry-run") == nil)
+    }
+
+    @Test func failedChordReleasesPostedModifier() {
+        final class FailingPoster: EventPoster {
+            var sent = [OSEvent]()
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                if e.key == "a" { throw PostError.noPostAccess }
+                sent.append(e)
+            }
+        }
+        let poster = FailingPoster()
+        let ex = Executor(mode: .drive, poster: poster)
+        #expect(!ex.execute(.press(keys: ["cmd", "a"]), mapping: nil).ok)
+        #expect(poster.sent.map(\.kind) == [.keyDown, .keyUp])
+        #expect(ex.held.isEmpty)
+    }
+
+    @Test func keychainInsertOnlyWhenMissing() {
+        var inserts = 0
+        func insert() -> OSStatus { inserts += 1; return errSecSuccess }
+        #expect(!KeychainWrite.save(update: { errSecAuthFailed }, insert: insert))
+        #expect(KeychainWrite.save(update: { errSecSuccess }, insert: insert))
+        #expect(inserts == 0)
+        #expect(KeychainWrite.save(update: { errSecItemNotFound }, insert: insert))
+        #expect(inserts == 1)
+    }
+
+    @MainActor @Test func stopCancelsWaitAndQueue() async throws {
+        let s = ClientSession(config: SessionConfig())
+        var results = [String]()
+        s.events.commandDone = { cmd, _ in results.append(cmd.cmd_id) }
+        s.queue = [
+            WireCommand(cmdID: "before", line: "wait 10", frameSeq: nil, mode: "dry-run"),
+            WireCommand(cmdID: "after", line: "press a", frameSeq: nil, mode: "dry-run")
+        ]
+        s.pump()
+        #expect(s.busy)
+        s.userStop()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        #expect(results.isEmpty)
+        #expect(!s.busy && s.queue.isEmpty && s.inFlight == nil)
+    }
 
     @Test func dryRunPlansButPostsNothing() {
         let rec = RecordingPoster()

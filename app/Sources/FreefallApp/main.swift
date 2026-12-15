@@ -47,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !state.onboarded { show("onboarding") } else { state.connect() }
     }
 
+    func applicationWillTerminate(_ n: Notification) {
+        state.session?.close()
+        state.brain.stop()  // only stops a brain this app started
+    }
+
     @objc func togglePopover() {
         guard let b = statusItem?.button else { return }
         if popover.isShown { popover.performClose(nil) } else { popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY) }

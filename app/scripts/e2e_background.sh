@@ -43,6 +43,10 @@ echo "== freefall-client connect --mode background --target-app FixtureApp"
 OSKPID=$!
 sleep 4
 
+echo "== frame guard: frames must show only FixtureApp"
+SEND="$("$FREEFALL_CLIENT" locate --app FixtureApp --id send-button)"
+PYTHONPATH="$ROOT/src" "$PY" "$APP/scripts/frame_guard.py" "$FIELD" "$BUTTON" "$SEND"
+
 echo "== brain act (through the safety gate and computer.commands)"
 "$PY" "$APP/scripts/brain_ctl.py" act "click $FIELD" 'type "Jev"' "click $BUTTON" | tee "$LOG/act.json"
 sleep 1

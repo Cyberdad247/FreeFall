@@ -35,6 +35,16 @@ def test_decider_risk_threshold_and_normalization():
     assert v.action == "allow" and v.risk == 0.25
 
 
+def test_confirmation_cannot_be_split_or_padded():
+    gate = SafetyGate(FakeDecider({"risk": 0}))
+    for line in ("press rightcmd+q", "press cmd+a+q", "press cmd+shift+v",
+                 "drag 1 2 3 4", "hold cmd", "press q", "release cmd",
+                 "hold mouse", "move 1 1", "release mouse"):
+        verdict = run(gate.check(parse_line(line)))
+        assert verdict.action == ("allow" if line.startswith("release") else "confirm"), line
+    assert run(gate.check(parse_line("move 1 1"))).action == "allow"
+
+
 def test_safe_commands_skip_decider():
     d = FakeDecider()
     gate = SafetyGate(d)

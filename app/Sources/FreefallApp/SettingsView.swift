@@ -109,12 +109,27 @@ struct SettingsView: View {
                     if case .unreachable = state.status { Button("Retry") { state.connect() } }
                 }
             }
+            if let note = state.brainNote {
+                Text(note).font(T.callout).foregroundStyle(P.ink2).textSelection(.enabled)
+            }
+            Toggle(isOn: $state.autoStartBrain) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Start the brain automatically")
+                    Text("When nothing answers at a local brain URL, Freefall starts one with your model and keys.")
+                        .font(T.callout).foregroundStyle(P.ink2)
+                }
+            }
             LabeledContent("Provider and model") {
                 HStack {
-                    Picker("", selection: $state.provider) {
-                        ForEach(["OpenAI", "Anthropic", "Gemini", "OpenRouter", "Local"], id: \.self) { Text($0) }
+                    Picker("", selection: Binding(get: { state.provider }, set: { name in
+                        state.provider = name
+                        state.model = BrainLaunch.provider(named: name).defaultModel
+                        state.brainSettingsChanged()
+                    })) {
+                        ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
                     }.labelsHidden().frame(width: 110)
                     TextField("", text: $state.model).font(T.mono).textFieldStyle(.roundedBorder).frame(width: 130)
+                        .onSubmit { state.brainSettingsChanged() }
                 }
             }
         }
@@ -138,29 +153,40 @@ struct SettingsView: View {
     @State var keyDraft = ""
     @State var keyAccount = "OPENAI_API_KEY"
     @State var keySaved = false
+    @State var replacing = false
+    @State var saveFailed = false
 
     var models: some View {
         Form {
             brainSection
             Section(header: FormHeader("API keys")) {
                 Picker("Key", selection: $keyAccount) {
-                    ForEach(["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"], id: \.self) { Text($0).font(T.mono) }
+                    ForEach(BrainLaunch.keyAccounts, id: \.self) { Text($0).font(T.mono) }
                 }
-                if KeychainStore.has(account: keyAccount) && keyDraft.isEmpty {
+                .onChange(of: keyAccount) { _, _ in
+                    replacing = false
+                    saveFailed = false
+                    keyDraft = ""
+                }
+                if KeychainStore.has(account: keyAccount) && !replacing {
                     LabeledContent("Saved in Keychain") {
-                        Button("Replace") { KeychainStore.delete(account: keyAccount); keySaved.toggle() }
+                        Button("Replace") { replacing = true }
                     }
                 } else {
                     HStack {
                         SecureField("Paste the key", text: $keyDraft)
                         Button("Save") {
-                            _ = KeychainStore.save(keyDraft, account: keyAccount)
+                            saveFailed = !KeychainStore.save(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines), account: keyAccount)
+                            guard !saveFailed else { return }
+                            replacing = false
                             keyDraft = ""
                             keySaved.toggle()
+                            state.brainSettingsChanged()
                         }.disabled(keyDraft.isEmpty)
                     }
                 }
-                Text("Keys stay in your login Keychain. The brain on this Mac reads them; they are never written to files.")
+                if saveFailed { Text("Could not save to Keychain. Try again.").foregroundStyle(.red) }
+                Text("Keys stay in your login Keychain. Freefall hands them to the brain it starts on this Mac; they are never written to files. A brain you start yourself reads environment variables.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
             .id(keySaved)

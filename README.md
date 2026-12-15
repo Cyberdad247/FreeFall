@@ -7,16 +7,37 @@
 </h1>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-readme-hero-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-readme-hero-light.png">
-    <img src="assets/freefall-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the Freefall cursor moving to the search field of a contacts app on a Mac.">
-  </picture>
+  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
 </p>
 
-The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.
+<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+
+<p align="center">
+  <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
+</p>
 
 Freefall is a voice and screen agent for macOS that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+
+## Try it in 60 seconds
+
+You need macOS 14 or later, the Command Line Tools (`xcode-select --install`, no Xcode) and Python 3.11+ or [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/walidboulanouar/freefall && cd freefall
+make app                      # Python brain in .venv + Freefall.app, one command
+open app/build/Freefall.app
+```
+
+The app starts its own brain. Onboarding asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), then runs a **dry run**: Freefall plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
+
+Terminal only, no app:
+
+```bash
+make demo                     # scripted dry run, no key needed
+make doctor                   # what is missing, and how to fix it, in plain words
+```
 
 ## How it works
 
@@ -39,6 +60,14 @@ flowchart LR
 
 ## Features
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-readme-hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/freefall-readme-hero-light.png">
+    <img src="assets/freefall-readme-hero-light.png" alt="Talk, it clicks. A spoken request, &quot;Find Jev in Directory&quot;, and the Freefall cursor moving to the search field of a contacts app on a Mac.">
+  </picture>
+</p>
+
 - **Native macOS app.** A menu-bar app with push to talk (hold ⌃Space), an on-screen companion that shows where it is about to act, and three input modes: Dry-run, Background (works inside another app while your pointer stays put) and Drive. See [The macOS app](#the-macos-app).
 - **Any model.** One `vendor:model` string picks the planner: OpenAI, Anthropic, Gemini, OpenRouter, Ollama, LM Studio, vLLM or any OpenAI-compatible server. No vendor SDKs; every adapter is a thin HTTP client.
 - **Continuous screen.** ScreenCaptureKit capture that only sends changed frames, downscaled and timestamped. Retina and multi-display aware. Hide any app from capture with `--exclude-app <bundle id>`.
@@ -51,19 +80,17 @@ flowchart LR
 - **Brain server.** `freefall serve` runs the planner, decision model, safety gate and task list behind a local WebSocket. The macOS app streams frames and audio to it.
 - **Safe by default.** Dry-run unless you pass `--live`. See [Safety](#safety).
 
-## Quickstart
+## Command line
 
-Requires macOS and Python 3.11+.
+`make app` (or `make brain-only` to skip the app) puts the `freefall` command in `.venv`. To install by hand instead:
 
 ```bash
-git clone https://github.com/walidboulanouar/freefall
-cd freefall
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"            # add ,voice for the microphone: ".[dev,voice]"
 ```
 
-Grant Screen Recording, Accessibility and Input Monitoring to the terminal you run it from, then check your setup. `doctor` shows permissions and which API keys it can see (names only, never values):
+Grant Screen Recording, Accessibility and Input Monitoring to the terminal you run it from, then check your setup. `doctor` shows permissions, which API keys it can see (names only, never values) and which models answer, then lists what to fix in plain words, with the exact System Settings page to open:
 
 ```bash
 freefall doctor
@@ -100,23 +127,25 @@ freefall replay runs/                                                  # timing 
     <source media="(prefers-color-scheme: light)" srcset="assets/freefall-app-popover-light.png">
     <img src="assets/freefall-app-popover-light.png" alt="The Freefall menu-bar popover: a field to ask Freefall to do something with a Control-Space hint, the Dry-run, Background and Drive mode switch, and a running task, Search for Jev, with its finished steps, a Press Search step waiting 3 seconds, and a Stop button." width="360">
   </picture>
-  <img src="assets/freefall-app-onboarding-light.png" alt="Freefall onboarding, step 2 of 4: Let Freefall see your screen, with an Open System Settings button." width="440">
+  <img src="assets/freefall-app-onboarding-light.png" alt="Freefall onboarding, step 4 of 6: Pick a model, with a provider menu, the model name, a field to paste the key into the Keychain, and a link to use the Demo model instead." width="440">
 </p>
 
 Freefall for Mac is a menu-bar app in `app/` (Swift, macOS 14 or later). It captures the screen, streams it with your voice to the Freefall brain, and runs the brain's commands. Build it with the Command Line Tools; Xcode is not needed.
 
 ```bash
-cd app && ./scripts/bundle.sh        # builds app/build/Freefall.app, ad-hoc signed
+make app                             # .venv brain + app/build/Freefall.app, ad-hoc signed
+make app-debug                       # same with a faster debug build
 ```
 
-Start the brain with your keys in its environment, then open the app:
+When nothing answers at the brain URL (`ws://127.0.0.1:8765/v1/session` by default), the app starts the brain from this folder's `.venv` (or with `uv run`) using the model you picked, and stops it when you quit. API keys you paste in onboarding or Settings are stored in your login Keychain and handed only to that brain process, never written to files. If something is missing, the popover says what to run. The brain's log is `~/Library/Logs/Freefall/brain.log`.
+
+To run the brain yourself (another port, a remote machine, your own keys from the environment), start it first and the app uses it as is, or turn off "Start the brain automatically" in Settings:
 
 ```bash
 freefall serve --provider openrouter:anthropic/claude-haiku-5.5 --decider openai:gpt-6-luna
-open app/build/Freefall.app
 ```
 
-The app connects to `ws://127.0.0.1:8765/v1/session` by default (change it in Settings). Hold ⌃Space to talk, or type in the popover. API keys entered in Settings are stored in your login Keychain, never in files.
+Hold ⌃Space to talk, or type in the popover.
 
 **Permissions.** Onboarding walks you through each one and opens the right System Settings page.
 
@@ -160,7 +189,7 @@ app/build/freefall-client doctor           # permissions, displays, keyboard lay
 app/build/freefall-client connect --brain ws://127.0.0.1:8765 --mode background --target-app FixtureApp
 ```
 
-Swift tests run offline (no capture, no microphone, no posted input):
+Swift tests run offline (no capture, no microphone, no posted input; one test starts the brain from `.venv` on a free local port when it exists):
 
 ```bash
 cd app && ./scripts/test.sh                # use this rather than plain `swift test` with only the Command Line Tools
@@ -168,7 +197,7 @@ cd app && ./scripts/test.sh                # use this rather than plain `swift t
 
 ## Use it from other agents (MCP)
 
-`freefall mcp` is an MCP server over stdio (or streamable HTTP with `--http 127.0.0.1:8766`). Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
+`freefall mcp` serves MCP over stdio. For HTTP, set `FREEFALL_MCP_TOKEN` to a random secret generated with `openssl rand -hex 32`, start `freefall mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `http://127.0.0.1:8766/mcp`. Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
 
 Claude Code:
 
@@ -265,9 +294,25 @@ Freefall can see your screen and, in live mode, use your mouse and keyboard. It 
 - **Your input wins.** In the CLI and in the app's Drive and Dry-run modes, moving the mouse or typing stops the agent. In Background mode you keep working in other apps while it acts, and Esc twice still stops it.
 - **Confirmation before irreversible actions.** Sending, deleting, buying and similar actions need your confirmation in live mode.
 - **No telemetry.** Timing logs stay on your machine under `runs/`. Screenshots go only to the model providers you choose; use a local model if that is not acceptable.
-- **MCP stays local.** `freefall mcp --http` has no authentication, so keep it on a trusted machine. Screen images go to your MCP client as well as your model providers.
+- **MCP stays local.** HTTP binds to `127.0.0.1` and requires a bearer token. Anyone with the token can use the same brain and see screen images. Share it only with trusted clients.
 
 Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## FAQ
+
+**Do I need an API key?** Not to try it: the Demo model is scripted and runs offline, and a local model through Ollama needs no key. For real work, one OpenRouter key gives you most models; OpenAI, Anthropic and Gemini keys work directly.
+
+**Where do my keys go?** The app keeps them in your login Keychain and passes them to the brain it starts, as environment variables of that one process. The command line reads them from your environment. They are never written to files or logs.
+
+**What leaves my Mac?** Screen frames, and your voice while you hold ⌃Space, go to the model provider you picked and nowhere else. There is no telemetry. Pick a local model if nothing should leave the machine.
+
+**Will it take over my mouse?** Only in Drive mode, which you have to allow in Settings. Dry-run posts nothing, and Background acts inside the target app while your pointer stays put. Esc twice stops everything in every mode.
+
+**Do I need Xcode?** No. The Command Line Tools build and test everything.
+
+**The app says it cannot find its brain.** Run `make app` in the Freefall folder (it records where the brain lives), then click Retry. `make doctor` explains anything else that is missing.
+
+**Windows or Linux?** Not yet. Freefall is macOS 14 or later.
 
 ## Roadmap
 
@@ -281,7 +326,7 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 Pull requests are welcome. Tests run offline with no network and no real input. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup and the rules that keep this safe to run on people's machines.
 
 ```bash
-python -m pytest
+make test                     # Python tests, then Swift tests (CI runs the same on macOS)
 ```
 
 ## License

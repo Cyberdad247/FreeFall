@@ -14,6 +14,41 @@ from freefall.types import DisplayGeometry, Frame
 RETINA = Mapping(shot_w=1280, shot_h=831, origin_x=0, origin_y=0, width_pt=1512, height_pt=982)
 
 
+def test_failed_chord_releases_only_posted_keys():
+    import pytest
+
+    class Failing(DryRunBackend):
+        def post(self, event):
+            if event.key == "a":
+                raise RuntimeError("unavailable")
+            super().post(event)
+
+    backend = Failing()
+    executor = Executor(backend, SessionClock())
+    with pytest.raises(RuntimeError):
+        asyncio.run(executor.execute(parse_line("press cmd+a"), None))
+    assert [(e.kind, e.key) for e in backend.posted] == [("key_down", "cmd"), ("key_up", "cmd")]
+    assert not executor.held.keys
+
+
+def test_layout_key_up_uses_original_code():
+    from types import SimpleNamespace
+    from freefall.act.quartz import QuartzBackend
+
+    backend = QuartzBackend.__new__(QuartzBackend)
+    backend.source = None
+    backend.down_codes = {}
+    backend.Q = SimpleNamespace(CGEventCreateKeyboardEvent=lambda source, code, down: (code, down))
+    sent = []
+    backend._post = lambda event, flags: sent.append(event)
+    backend.character_code = lambda key: 12
+    down, up = plan("press a")
+    backend.post(down)
+    backend.character_code = lambda key: 0
+    backend.post(up)
+    assert sent == [(12, True), (12, False)]
+
+
 def test_retina_mapping_to_points():
     x, y = RETINA.to_global(640, 415)
     assert abs(x - 756.6) < 1 and abs(y - 491) < 1

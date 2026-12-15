@@ -39,7 +39,16 @@ enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    @Published var mode: InputMode { didSet { defaults.set(mode.rawValue, forKey: "mode") } }
+    @Published var mode: InputMode {
+        didSet {
+            defaults.set(mode.rawValue, forKey: "mode")
+            if mode != oldValue, let active = session {
+                active.close()
+                session = nil
+                status = .off
+            }
+        }
+    }
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String { didSet { defaults.set(provider, forKey: "provider") } }
     @Published var model: String { didSet { defaults.set(model, forKey: "model") } }
@@ -52,14 +61,25 @@ final class AppState: ObservableObject {
     @Published var letModelSeeFreefall: Bool { didSet { defaults.set(letModelSeeFreefall, forKey: "seeFreefall") } }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
 
+    @Published var autoStartBrain: Bool { didSet { defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
+
     @Published var status: ConnectionStatus = .off
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var listening = false
+    /// One line about the brain: who runs it, or what went wrong, in plain words.
+    @Published var brainNote: String?
+    /// The first-run dry run: nil = not run, else what happened.
+    @Published var demo: DemoState = .idle
+
+    enum DemoState: Equatable { case idle, running, done(planned: Int, said: String), failed(String) }
 
     let defaults = UserDefaults.standard
     let overlay = OverlayController()
+    let brain = BrainProcess()
+    var pendingText: [String] = []
+    var forcedMode: InputMode?
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
@@ -79,7 +99,31 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
+        autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
+    }
+
+    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+
+    /// What the session gets: Demo forces dry run whatever the mode switch says.
+    var effectiveMode: InputMode {
+        BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
+    }
+
+    /// Keychain keys handed to the brain we start, as environment variables of that process only.
+    func keychainKeys() -> [String: String] {
+        var out: [String: String] = [:]
+        for account in BrainLaunch.keyAccounts {
+            if let v = KeychainStore.read(account: account) { out[account] = v }
+        }
+        return out
+    }
+
+    /// Plain-words check before a real run: does the picked provider have a key?
+    var missingKey: String? {
+        let p = BrainLaunch.provider(named: provider)
+        guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+        return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
     var current: TaskRecord? { tasks.first { $0.state == "active" } }
@@ -87,17 +131,76 @@ final class AppState: ObservableObject {
 
     // MARK: - Session
 
+    /// Start the local brain if needed (and allowed), then open the session.
     func connect() {
+        session?.close()
+        session = nil
+        status = .connecting
+        guard autoStartBrain, BrainLaunch.localEndpoint(brainURL) != nil else {
+            openSession()
+            return
+        }
+        brainNote = brain.running ? nil : "Starting the brain"
+        brain.ensure(brainURL: brainURL, providerSpec: providerSpec, keys: keychainKeys()) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .started:
+                self.brainNote = nil
+                self.openSession()
+            case .alreadyRunning:
+                self.brainNote = self.brain.running ? nil : "Using the brain already running at \(self.brainURL)"
+                self.openSession()
+            case .failed(let why):
+                self.brainNote = why
+                self.status = .unreachable(why)
+                self.failPending(why)
+            }
+        }
+    }
+
+    /// A key or the model changed: restart the brain we started so it picks them up.
+    func brainSettingsChanged() {
+        guard brain.running else {
+            if session != nil { connect() }  // re-apply the effective mode (Demo = dry run)
+            return
+        }
+        DispatchQueue.global().async { [self] in
+            brain.stop()
+            DispatchQueue.main.async { self.connect() }
+        }
+    }
+
+    func failPending(_ why: String) {
+        pendingText.removeAll()
+        if demo == .running {
+            demo = .failed(why)
+            forcedMode = nil  // the next session uses the mode the user picked
+        }
+    }
+
+    func openSession() {
         session?.close()
         var cfg = SessionConfig()
         if let u = URL(string: brainURL) { cfg.brainURL = u }
-        cfg.mode = mode == .drive && !driveConsent ? .background : mode
+        cfg.mode = effectiveMode
         cfg.driveConsent = driveConsent
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
         let s = ClientSession(config: cfg, overlay: overlay)
-        s.events.connected = { [weak self] _ in self?.status = .connected }
-        s.events.disconnected = { [weak self] why in self?.status = .unreachable(why) }
+        s.events.connected = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s else { return }
+            self.status = .connected
+            let queued = self.pendingText
+            self.pendingText.removeAll()
+            queued.forEach { self.session?.sendText($0) }
+        }
+        s.events.disconnected = { [weak self, weak s] why in
+            // A session we closed on purpose (reconnect, demo) reports late; ignore it.
+            guard let self, let s, self.session === s else { return }
+            self.status = .unreachable(why)
+            self.failPending(why)
+        }
+        s.events.say = { [weak self] text in self?.demoSaid = text }
         s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in self?.commandDone(c, out) }
@@ -111,17 +214,58 @@ final class AppState: ObservableObject {
     func ask(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        if session == nil || status != .connected { connect() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (status == .connected ? 0 : 1.2)) { self.session?.sendText(t) }
+        if let session, status == .connected {
+            session.sendText(t)  // also resumes input after a stop
+        } else {
+            // Sent once the session is up (the brain may take a few seconds to start).
+            pendingText.append(t)
+            if status != .connecting { connect() }
+        }
         draft = ""
     }
 
-    func stop() { session?.userStop() }
+    // MARK: - First-run dry run
+
+    var demoSaid = ""
+    var demoTaskID: String?
+
+    /// A safe first run: a dry-run session (nothing is posted to any app) with
+    /// the picked model, or the scripted Demo model when no key is set.
+    func runDemo() {
+        if let missing = missingKey {
+            demo = .failed(missing + " Or go back and pick the Demo model.")
+            return
+        }
+        demo = .running
+        demoSaid = ""
+        demoTaskID = nil
+        forcedMode = .dryRun
+        pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
+        connect()
+    }
+
+    /// Called from task updates; finishes the demo and returns to the chosen mode.
+    func demoProgress(_ t: TaskUpdated) {
+        guard demo == .running else { return }
+        if demoTaskID == nil { demoTaskID = t.task_id }
+        guard t.task_id == demoTaskID, t.state == "done" || t.state == "stopped" else { return }
+        let planned = tasks.first { $0.id == t.task_id }?.steps.count ?? 0
+        demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
+            : .failed(t.notes?.last ?? "The dry run stopped before it finished.")
+        forcedMode = nil
+        connect()
+    }
+
+    func stop() {
+        pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        session?.userStop()
+    }
 
     /// Push to talk: hold ⌃Space.
     func startListening() {
         guard !listening else { return }
-        if session == nil { connect() }
+        if session == nil || status != .connected { connect() }
+        session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
         mic.onChunk = { [weak self] c in
             guard let self else { return }
@@ -154,9 +298,10 @@ final class AppState: ObservableObject {
             if let n = t.notes { tasks[i].notes = n }
             if t.state == "done" || t.state == "stopped" { tasks[i].ended = tasks[i].ended ?? Date() }
         } else {
-            tasks.insert(TaskRecord(id: t.task_id, title: t.title, state: t.state, started: Date(), mode: mode.rawValue, notes: t.notes ?? []), at: 0)
+            tasks.insert(TaskRecord(id: t.task_id, title: t.title, state: t.state, started: Date(), mode: effectiveMode.rawValue, notes: t.notes ?? []), at: 0)
         }
         HistoryStore.save(tasks)
+        demoProgress(t)
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
@@ -224,11 +369,24 @@ enum KeychainStore {
     static let service = "ai.freefall.app"
 
     static func save(_ value: String, account: String) -> Bool {
-        delete(account: account)
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: service, kSecAttrAccount as String: account]
+        let attributes: [String: Any] = [kSecValueData as String: Data(value.utf8),
+                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
+        return KeychainWrite.save(
+            update: { SecItemUpdate(query as CFDictionary, attributes as CFDictionary) },
+            insert: { SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil) }
+        )
+    }
+
+    /// Only for handing the key to the brain process; never shown in the UI.
+    static func read(account: String) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecValueData as String: Data(value.utf8),
-                                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked]
-        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+                                kSecAttrAccount as String: account, kSecReturnData as String: true,
+                                kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
     }
 
     static func has(account: String) -> Bool {

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import struct
 import uuid
 from dataclasses import asdict
@@ -17,7 +18,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..tasks import TaskStore
 from ..types import Frame
-from .dispatch import SessionBrain, WireGate, WireSink
+from .dispatch import DryRunOnly, SessionBrain, WireGate, WireSink, scripted
 
 HEADER = struct.Struct(">BdI")
 MODES = {"dry-run", "background", "drive"}
@@ -43,6 +44,7 @@ class Session:
         self.stopping = False
         self.stopped = set()
         self.state = {}
+        self.held = set()
         self.status = "Listening"
         self.fresh_after = None
         self.capture = None
@@ -65,6 +67,8 @@ class Session:
             )
 
     async def label(self, value):
+        if value in ("Paused", "Listening"):
+            self.held.clear()
         if value != self.status:
             self.status = value
             await self.emit("computer.label.updated", label=value)
@@ -91,7 +95,13 @@ class Session:
             raise ValueError("drive requires explicit app consent")
 
     async def create(self, data):
-        self.modes = MODES.intersection(data.get("modes", [])) | {"dry-run"}
+        modes = data.get("modes", [])
+        displays = data.get("displays", [])
+        if not isinstance(modes, list) or not isinstance(displays, list):
+            raise ValueError("invalid session capabilities")
+        if displays and (type(displays[0]["id"]) is not int or not 0 <= displays[0]["id"] <= 0xFFFFFFFF):
+            raise ValueError("invalid display")
+        self.modes = MODES.intersection(modes) | {"dry-run"}
         self.consent = data.get("drive_consent") is True
         self.mode = data.get("mode", "dry-run")
         self.validate_mode(self.mode)
@@ -108,6 +118,8 @@ class Session:
 
     def media(self, msg):
         kind, ts, seq = HEADER.unpack_from(msg)
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError('invalid timestamp')
         payload = msg[HEADER.size :]
         if kind == 2:
             if len(payload) % 2 or len(self.audio) + len(payload) > 24000 * 2 * 120:
@@ -117,7 +129,11 @@ class Session:
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
-        with Image.open(BytesIO(payload), formats=["JPEG"]) as im:
+        try:
+            image = Image.open(BytesIO(payload), formats=["JPEG"])
+        except Image.DecompressionBombError as exc:
+            raise ValueError("frame too large") from exc
+        with image as im:
             if im.width * im.height > 16000000:
                 raise ValueError("frame too large")
             im.load()
@@ -151,8 +167,14 @@ class Session:
             return
         event = json.loads(msg)
         d = event["data"]
+        if not isinstance(d, dict):
+            raise ValueError("invalid event data")
         match event["type"]:
             case "media.frame.meta":
+                if type(d["seq"]) is not int or ("display" in d and (
+                    type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF
+                )):
+                    raise ValueError("invalid frame metadata")
                 for f in self.ring.latest(self.cfg.ring_size):
                     if f.seq == d["seq"]:
                         f.meta.update(
@@ -174,6 +196,9 @@ class Session:
             case "input.text.append":
                 await self.start(d["text"])
             case "client.state":
+                held = d.get("held", [])
+                if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
+                    raise ValueError("invalid held keys")
                 self.state.update(d)
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True
@@ -225,10 +250,11 @@ class Session:
         for t in self.tasks.list():
             await self.emit("task.updated", **self.describe(t))
 
-    def brain(self, provider=None, decider=None):
+    def brain(self, provider=None, decider=None, planning=False):
+        """planning=True: the provider writes the lines (a task), not the owner (`act`)."""
         cfg = self.cfg
         decision = get_decider(decider or cfg.decider, cfg)
-        sink = WireSink(self)
+        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         b = SessionBrain(
             provider=get_provider(provider or cfg.provider, cfg),
@@ -261,10 +287,14 @@ class Session:
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
+        # A scripted planner (fake:demo and friends) replays fixed clicks and
+        # keys without looking at the screen: never let them reach a real app.
+        if scripted(provider or self.cfg.provider) and (mode or self.mode) != "dry-run":
+            raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider)
+            b = self.brain(provider, decider, planning=True)
         except Exception:
             self.mode = previous
             raise

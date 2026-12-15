@@ -9,6 +9,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed
 
+from .dispatch import DryRunOnly
 from .session import Session
 
 
@@ -32,7 +33,12 @@ class Hub:
             return
         s = Session(self.cfg, ws)
         try:
-            first = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            raw = await asyncio.wait_for(ws.recv(), 10)
+            if not isinstance(raw, str):
+                raise ValueError
+            first = json.loads(raw)
+            if not isinstance(first["data"], dict):
+                raise ValueError
             if first["type"] != "session.create":
                 raise ValueError
             await s.create(first["data"])
@@ -40,11 +46,16 @@ class Hub:
             async for msg in ws:
                 try:
                     await s.receive(msg)
+                except DryRunOnly as exc:
+                    await s.emit("error", code="dry_run_only", message=str(exc))
                 except (
                     ValueError,
                     TypeError,
                     KeyError,
                     AttributeError,
+                    RecursionError,
+                    OverflowError,
+                    SyntaxError,
                     struct.error,
                     OSError,
                 ):
@@ -53,7 +64,7 @@ class Hub:
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
-        except (ValueError, TypeError, KeyError, TimeoutError):
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
             await ws.close(1008, "invalid session.create or missing consent")
         except ConnectionClosed:
             pass

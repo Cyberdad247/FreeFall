@@ -73,7 +73,7 @@ public final class CGEventPoster: EventPoster {
 
     func tag(_ ev: CGEvent, flags: UInt64) {
         ev.setIntegerValueField(.eventSourceUserData, value: Freefall.eventTag)
-        if flags != 0 { ev.flags = CGEventFlags(rawValue: flags) }
+        ev.flags = CGEventFlags(rawValue: flags)
     }
 
     func deliver(_ ev: CGEvent, _ target: PostTarget) {
@@ -95,6 +95,8 @@ public final class CGEventPoster: EventPoster {
         if let p = lastPoint[target] { return p }
         return CGEvent(source: nil)?.location ?? .zero
     }
+
+    private var downCodes: [String: UInt16] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
         let point = (e.x != nil && e.y != nil) ? CGPoint(x: e.x!, y: e.y!) : currentPoint(target)
@@ -127,11 +129,12 @@ public final class CGEventPoster: EventPoster {
             lastPoint[target] = point
         case .keyDown, .keyUp:
             // Character keys follow the user's layout (AZERTY code 0 is "q").
-            guard let code = e.key.flatMap(KeyboardLayout.shared.resolve) ?? e.keyCode,
+            guard let key = e.key, let code = downCodes[key] ?? KeyboardLayout.shared.resolve(key),
                 let ev = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: e.kind == .keyDown)
             else { throw PostError.createFailed(e.kind.rawValue) }
             tag(ev, flags: e.flags)
             deliver(ev, target)
+            downCodes[key] = e.kind == .keyDown ? code : nil
         case .unicode:
             let units = Array((e.text ?? "").utf16)
             for down in [true, false] {

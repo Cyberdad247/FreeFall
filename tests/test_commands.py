@@ -7,6 +7,12 @@ def cmd(line, **kw):
     return p
 
 
+def test_numeric_bounds():
+    for prefix in ("wait ", "click 0 0 x", "task activate ", "scroll 0 0 0 "):
+        assert isinstance(parse_line(prefix + "9" * 5000), Rejected)
+    assert cmd("move 2.5 3.5").args == {"x": 2, "y": 4}
+
+
 def test_basic_verbs():
     assert cmd("move 10 20").args == {"x": 10, "y": 20}
     assert cmd("click 5 6").args == {"x": 5, "y": 6, "button": "left", "count": 1}

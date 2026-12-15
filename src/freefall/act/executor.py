@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from ..clock import SessionClock
@@ -38,10 +39,22 @@ class Executor:
             return res
         try:
             mapping = Mapping.for_frame(frame) if frame is not None else None
-            res.events = plan_events(cmd, mapping, self.held)
+            res.events = plan_events(cmd, mapping, deepcopy(self.held))
         except Exception as exc:
             res.error = str(exc)
             return res
+        try:
+            await self._post_events(res)
+        except BaseException:
+            self.release_all()
+            raise
+        if res.error:
+            self.release_all()
+        res.posted_t = self.clock.now()
+        res.injected = self.live and res.error is None
+        return res
+
+    async def _post_events(self, res: ExecResult) -> None:
         prev: OSEvent | None = None
         for ev in res.events:
             if self.killswitch.stopped:
@@ -52,11 +65,19 @@ class Executor:
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                break
             self.backend.post(ev)
+            if ev.kind == "key_down" and ev.key not in self.held.keys:
+                self.held.keys.append(ev.key)
+            elif ev.kind == "key_up" and ev.key in self.held.keys:
+                self.held.keys.remove(ev.key)
+            elif ev.kind == "mouse_down":
+                self.held.button = ev.button
+            elif ev.kind == "mouse_up":
+                self.held.button = None
             prev = ev
-        res.posted_t = self.clock.now()
-        res.injected = self.live and res.error is None
-        return res
 
     def release_all(self) -> list[OSEvent]:
         evs = release_all(self.held)
