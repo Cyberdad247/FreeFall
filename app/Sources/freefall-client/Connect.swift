@@ -22,10 +22,12 @@ enum Connect {
         if cfg.mode == .drive && !cfg.driveConsent { fail("drive mode needs --drive-consent (it moves your real pointer)") }
         cfg.targetApp = args.app
         cfg.capture.maxFPS = Double(args.options["fps"] ?? "4") ?? 4
+        cfg.capture.cropToTarget = !args.flags.contains("full-display")
         cfg.captureEnabled = !args.flags.contains("no-capture")
         if let c = args.options["confirm"] { cfg.autoConfirm = (c == "yes") }
         cfg.flyBeforeActing = args.flags.contains("overlay")
         if let i = args.options["interrupt-on-input"] { cfg.interruptOnUserInput = (i == "yes") }
+        cfg.speakLive = args.flags.contains("speak")
         if args.flags.contains("overlay") {
             let o = OverlayController()
             o.show()
@@ -42,7 +44,14 @@ enum Connect {
                 // Give capture a moment so the brain has a frame to plan on.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { log("input.text.append \"\(text)\""); s.sendText(text) }
             }
+            if args.flags.contains("live") || args.options["live-provider"] != nil {
+                log("live.start \(args.options["live-provider"] ?? "(brain default)")")
+                s.startLive(provider: args.options["live-provider"])
+            }
         }
+        s.events.liveState = { l in log("live \(l.on ? "on" : "off") \(l.provider ?? "")\(l.fps.map { " fps=\($0)" } ?? "")\(l.error.map { " error=\($0)" } ?? "")") }
+        s.events.liveTranscript = { t in if t.final == true { log("\(t.role): \"\(t.text)\"") } }
+        s.events.axQuery = { _, n, ms in log(String(format: "ax.query -> %d elements in %.0f ms", n, ms)) }
         s.events.disconnected = { why in log("disconnected: \(why)"); exit(why.contains("1000") ? 0 : 3) }
         s.events.label = { l in log("label \(l.label)\(l.detail.map { " (\($0))" } ?? "")") }
         s.events.say = { log("say \"\($0)\"") }

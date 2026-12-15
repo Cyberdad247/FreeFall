@@ -46,6 +46,9 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
 class GeminiProvider:
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
+    # Gemini writes points on a 0-1000 grid whatever the prompt asks; the brain
+    # converts them to the frame's pixels (commands.grid_to_frame).
+    coordinate_space = "norm1000"
 
     def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
         self.model = model.removeprefix("models/")

@@ -165,12 +165,16 @@ public struct AXNode: CustomStringConvertible {
     public var isText: Bool { Self.textRoles.contains(role) }
     public var isPressable: Bool { Self.pressRoles.contains(role) || actions.contains(kAXPressAction) && role != "AXWindow" }
 
+    /// A password field (NSSecureTextField reports role AXTextField with
+    /// subrole AXSecureTextField). Its value is never read back or reported.
+    public var isSecure: Bool { AXSearch.isSecure(role: role, subrole: subrole) }
+
     public var summary: [String: String] {
         var d = ["role": role]
         if !title.isEmpty { d["title"] = title }
         if !identifier.isEmpty { d["id"] = identifier }
         if !label.isEmpty { d["label"] = label }
-        if let v = value, !v.isEmpty { d["value"] = String(v.prefix(200)) }
+        if !isSecure, let v = value, !v.isEmpty { d["value"] = String(v.prefix(200)) }
         return d
     }
 

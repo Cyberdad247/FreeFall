@@ -232,6 +232,7 @@ class GeminiLiveSession:
         self._last_frame_at: float | None = None
         self._cancel_event = asyncio.Event()
         self._closed = False
+        self.last_send_at: float | None = None
 
     async def __aenter__(self) -> GeminiLiveSession:
         await self.connect()
@@ -304,10 +305,62 @@ class GeminiLiveSession:
         return True
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
+        if self._ws is None and not self._closed:
+            # A socket rotation (goAway or drop) is in progress: wait for it.
+            for _ in range(50):
+                await asyncio.sleep(0.1)
+                if self._ws is not None or self._closed:
+                    break
         if self._ws is None:
             raise ProviderError("Gemini Live WebSocket is not connected")
         async with self._send_lock:
             await self._ws.send(json.dumps(payload))
+        self.last_send_at = self._clock()
+
+    async def send_tool_response(self, responses: Sequence[Mapping[str, Any]]) -> None:
+        """Answer `toolCall.functionCalls` (each: id, name, response)."""
+        await self._send_json({"toolResponse": {"functionResponses": [dict(r) for r in responses]}})
+
+    async def recv_message(self) -> dict[str, Any]:
+        """Next server message for an always-on session (no turn boundaries).
+
+        Reconnects with the saved resumption handle when the socket drops, and
+        rotates proactively after `goAway` so the 10-minute socket cap never
+        ends the session.
+        """
+        while True:
+            if self.state.go_away_received and self.state.valid_handle(self._clock()):
+                await self._rotate()
+            ws = self._ws
+            if ws is None:
+                raise ProviderError("Gemini Live WebSocket is not connected")
+            try:
+                raw = await ws.recv()
+            except ConnectionClosed as exc:
+                if not self._closed and self.state.valid_handle(self._clock()) and await self._rotate():
+                    continue
+                raise ProviderError(f"Gemini Live WebSocket closed (code={exc.code})") from exc
+            msg = _decode_ws_message(raw)
+            self._handle_control_fields(msg)
+            return msg
+
+    async def _rotate(self) -> bool:
+        """Open a new socket with the resumption handle (no reconnect budget)."""
+        cm = self._ws_cm
+        self._ws_cm = None
+        self._ws = None
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+        self.state.reconnect_count += 1
+        self.state.go_away_received = False
+        try:
+            await self.connect()
+        except Exception:
+            return False
+        return True
 
     async def send_audio(self, pcm_chunk: bytes, *, sample_rate: int | None = None) -> None:
         """Send one raw 16-bit little-endian mono PCM audio chunk."""
@@ -527,6 +580,7 @@ class GeminiLiveProvider:
 
     supports_images = True
     supports_audio_in = True
+    coordinate_space = "norm1000"  # Gemini models point on a 0-1000 grid
 
     def __init__(
         self,

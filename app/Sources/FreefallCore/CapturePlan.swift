@@ -34,6 +34,23 @@ public enum CaptureSource: String, Equatable, Sendable {
         windows.contains { $0.pid == pid && $0.onScreen && $0.layer == 0 }
     }
 
+    /// The crop around the target's windows (the same windows the mask
+    /// keeps): their bounding box grown by `pad` points, rounded outward and
+    /// clipped to the display. Nil without a window on this display. The
+    /// result is a display-like geometry, so `Mapping` maps it unchanged.
+    public static func cropRegion(windows: [(x: Double, y: Double, w: Double, h: Double)], display d: DisplayGeometry,
+                                  pad: Double = 8) -> DisplayGeometry? {
+        var x0 = Double.infinity, y0 = Double.infinity, x1 = -Double.infinity, y1 = -Double.infinity
+        for r in windows where r.w >= 8 && r.h >= 8 {
+            x0 = min(x0, r.x); y0 = min(y0, r.y); x1 = max(x1, r.x + r.w); y1 = max(y1, r.y + r.h)
+        }
+        guard x1 > x0, y1 > y0 else { return nil }
+        let cx0 = max(d.x, (x0 - pad).rounded(.down)), cy0 = max(d.y, (y0 - pad).rounded(.down))
+        let cx1 = min(d.x + d.widthPt, (x1 + pad).rounded(.up)), cy1 = min(d.y + d.heightPt, (y1 + pad).rounded(.up))
+        guard cx1 - cx0 >= 16, cy1 - cy0 >= 16 else { return nil }
+        return DisplayGeometry(id: d.id, x: cx0, y: cy0, widthPt: cx1 - cx0, heightPt: cy1 - cy0, scale: d.scale)
+    }
+
     /// Frame-pixel rectangles [x, y, w, h] of the target's windows (Quartz
     /// global points), clipped to the frame. Everything outside them is
     /// blacked out before a frame leaves the client, whatever the capture
@@ -53,6 +70,51 @@ public enum CaptureSource: String, Equatable, Sendable {
         }
         return out
     }
+
+    /// The first point where `planned` would press, release or scroll that is
+    /// not on any of the target's windows (Quartz global points), e.g. a gap
+    /// between two windows or the crop's padding. In drive mode such an event
+    /// reaches whatever app is under that point. A press without a point
+    /// (`hold_mouse`) acts at `pointer`. A release without a point is never
+    /// refused, so a held button can always be let go. Nil when all are on a window.
+    public static func offWindow(_ planned: [OSEvent], windows: [(x: Double, y: Double, w: Double, h: Double)],
+                                 pointer: (x: Double, y: Double)) -> (x: Double, y: Double)? {
+        offWindow(planned, stack: windows.map { StackedWindow(x: $0.x, y: $0.y, w: $0.w, h: $0.h, isTarget: true) }, pointer: pointer)
+    }
+
+    /// Same, with stacking order: `stack` is every on-screen layer-0 window,
+    /// front to back (CGWindowListCopyWindowInfo order). A point passes only
+    /// when the frontmost window under it is the target's, so a point on the
+    /// target's window but covered by another app's window is refused.
+    public static func offWindow(_ planned: [OSEvent], stack: [StackedWindow],
+                                 pointer: (x: Double, y: Double)) -> (x: Double, y: Double)? {
+        for e in planned {
+            let p: (x: Double, y: Double)
+            switch e.kind {
+            case .mouseDown, .mouseUp, .scroll:
+                if let x = e.x, let y = e.y { p = (x, y) } else if e.kind == .mouseDown { p = pointer } else { continue }
+            default:
+                continue
+            }
+            if stack.first(where: { $0.contains(p.x, p.y) })?.isTarget != true { return p }
+        }
+        return nil
+    }
+}
+
+/// One on-screen window (Quartz global points) and whether the target owns it.
+public struct StackedWindow: Equatable, Sendable {
+    public var x, y, w, h: Double
+    public var isTarget: Bool
+    public init(x: Double, y: Double, w: Double, h: Double, isTarget: Bool) {
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.isTarget = isTarget
+    }
+
+    public func contains(_ px: Double, _ py: Double) -> Bool { px >= x && px < x + w && py >= y && py < y + h }
 }
 
 /// A process instance: pid plus kernel start time. A pid alone can be reused

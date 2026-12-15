@@ -405,6 +405,7 @@ class GeminiComputerUseProvider:
 
     supports_images = True
     supports_audio_in = False
+    coordinate_space = "pixels"  # denormalizes the 0-999 grid itself before emitting lines
 
     def __init__(
         self,

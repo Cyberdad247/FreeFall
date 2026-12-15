@@ -38,12 +38,15 @@ enum Probe {
         for w in wins { walk(w, 1) }
     }
 
-    /// Element center in frame pixels for the display that holds it.
-    static func locate(app name: String, id: String) -> (x: Int, y: Int, mapping: Mapping) {
+    /// Element center in frame pixels for the display that holds it. With
+    /// `appFrame`, in the pixels of a frame cropped to the app's windows (what
+    /// `freefall-client connect --target-app` sends by default).
+    static func locate(app name: String, id: String, appFrame: Bool = false) -> (x: Int, y: Int, mapping: Mapping) {
         let n = node(app: name, id: id)
         guard let f = n.frame else { fail("element '\(id)' has no frame") }
         let center = CGPoint(x: f.midX, y: f.midY)
-        let d = Displays.containing(center) ?? Displays.main
+        var d = Displays.containing(center) ?? Displays.main
+        if appFrame, let r = ScreenCapturer.appRegion(pid: app(name).processIdentifier, in: d) { d = r }
         let m = Displays.mapping(for: d)
         guard let s = m.toShot(center.x, center.y) else { fail("element is off screen") }
         return (s.x, s.y, m)

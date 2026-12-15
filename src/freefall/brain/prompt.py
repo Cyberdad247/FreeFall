@@ -35,6 +35,16 @@ How to work:
 """
 
 
+GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
+
+
+def system_prompt(space: str = "pixels") -> str:
+    """The planner prompt in the coordinate space the model writes."""
+    if space == "norm1000":
+        return SYSTEM_PROMPT.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+    return SYSTEM_PROMPT
+
+
 def build_context(
     *,
     task: str,
@@ -50,8 +60,10 @@ def build_context(
     cursor_px: tuple[int, int] | None = None,
     hints: list[str] | None = None,
     dry_run: bool = False,
+    space: str = "pixels",
 ) -> str:
     d = frame.display
+    grid = space == "norm1000"
     lines = [f"Task: {task}"]
     if transcript:
         lines.append("User said (latest last): " + " | ".join(transcript[-5:]))
@@ -63,9 +75,14 @@ def build_context(
     if d is not None:
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} pt)"
     screen += f", captured at t={frame.t:.2f}s"
+    if grid:
+        screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
     if cursor_px is not None:
-        lines.append(f"Cursor at: {cursor_px[0]} {cursor_px[1]}")
+        cx, cy = cursor_px
+        if grid:
+            cx, cy = round(cx * 1000 / max(1, frame.width)), round(cy * 1000 / max(1, frame.height))
+        lines.append(f"Cursor at: {cx} {cy}")
     lines.append(f"Held modifiers: {held}")
     lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:

@@ -13,10 +13,14 @@ final class FixtureModel: ObservableObject {
     @Published var sendState = "Not sent"
     @Published var confirming = false
     @Published var searches = 0
+    @Published var results: [String] = []
+    @Published var opened = "Nothing opened"
 
     func search() {
         searches += 1
         result = query.isEmpty ? "Type something first" : "Results for \(query)"
+        results = query.isEmpty ? [] : (1...3).map { "\(query) result \($0)" }
+        opened = "Nothing opened"
     }
 }
 
@@ -38,6 +42,16 @@ struct FixtureView: View {
             Text(model.result)
                 .font(.system(size: 14, design: .monospaced))
                 .accessibilityIdentifier("result-label")
+            // Search results: a list to point at ("open the second result").
+            ForEach(Array(model.results.enumerated()), id: \.offset) { i, r in
+                Button(r) { model.opened = "Opened \(r)" }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("result-\(i + 1)")
+            }
+            Text(model.opened)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("opened-label")
             Divider()
             HStack(spacing: 8) {
                 Button("Send") { model.confirming = true }
@@ -62,7 +76,7 @@ struct FixtureView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 420, height: 240, alignment: .topLeading)
+        .frame(width: 420, height: 340, alignment: .topLeading)
     }
 }
 
@@ -92,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenu()
         startEventLog()
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 240),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "FixtureApp"
         w.contentView = NSHostingView(rootView: FixtureView(model: model))

@@ -5,6 +5,7 @@ from time import perf_counter
 
 import httpx
 
+from ..providers._http import client
 from ..providers.openai_responses import image_part
 from .structured import answers, levels, validate
 
@@ -42,14 +43,16 @@ class OpenAIDecisions:
             "questions": [question(q) for q in questions],
         }
         key = self.api_key or os.environ["OPENAI_API_KEY"]
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/decisions",
-                json=body,
-                headers={"Authorization": f"Bearer {key}"},
-            )
-            response.raise_for_status()
-            return answers(questions, response.json()["answers"], self.name, start)
+        # Pooled per base URL: risk, step_done and replan questions reuse one
+        # warm TLS connection instead of a fresh handshake per call.
+        response = await client(self.base_url).post(
+            f"{self.base_url}/decisions",
+            json=body,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=httpx.Timeout(30.0, connect=10.0),
+        )
+        response.raise_for_status()
+        return answers(questions, response.json()["answers"], self.name, start)
 
 
 def create(model, config):

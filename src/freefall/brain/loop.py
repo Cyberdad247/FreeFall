@@ -19,7 +19,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
-from ..commands import MUTATING, Command, LineParser, Rejected
+from ..commands import MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..providers.base import Message, Provider
@@ -28,7 +28,7 @@ from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
-from .prompt import SYSTEM_PROMPT, build_context
+from .prompt import build_context, system_prompt
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 
@@ -43,8 +43,16 @@ class BrainConfig:
     dry_run: bool = True
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
+    # After a turn that acted but did not say done, ask step_done about the
+    # whole task while the next planner turn starts; at or above this the task
+    # ends verified and that turn's commands never run. None disables it.
+    early_done_threshold: float | None = 0.8
     replan_check: bool | None = None  # default: on in live mode only
+    replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
     show_events: bool = True
+    # How the planner writes X Y: "auto" (the provider's convention), "pixels"
+    # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
+    coordinate_space: str = "auto"
 
 
 @dataclass
@@ -112,6 +120,7 @@ class Brain:
         self.provider = provider
         self.decider = decider
         self.ring = ring
+        self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
         self.executor = executor
         self.gate = gate
         self.clock = clock
@@ -133,6 +142,9 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
+        self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
+        self._turn_mutated = False
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -209,6 +221,8 @@ class Brain:
         el = dict(labels)[answers[0].choice]
         m = Mapping.for_frame(frame)
         center = m.to_shot(el.x + el.w / 2, el.y + el.h / 2) if el.w else None
+        if center and self.space == NORM1000:
+            center = (round(center[0] * 1000 / frame.width), round(center[1] * 1000 / frame.height))
         where = f" at {center[0]} {center[1]}" if center else ""
         self.hints.append(f"User most likely means: {answers[0].choice}{where}")
         self.print(f"target -> {answers[0].choice}{where}")
@@ -216,7 +230,7 @@ class Brain:
     # ---------------------------------------------------------------- dispatch
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self.killswitch.stopped or self.interrupted.is_set():
-            self.confirmed.append(f"{cmd.raw} (skipped: interrupted)")
+            self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
                 assessment.cancel()
             return
@@ -242,7 +256,7 @@ class Brain:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.action == "deny":
             timing.dispatched_t = self.clock.now()
-            self.confirmed.append(f"{cmd.raw} (denied: {verdict.reason})")
+            self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             return
@@ -255,11 +269,11 @@ class Brain:
             status = "ok, simulated"
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
-        self.confirmed.append(f"{cmd.raw} ({status})")
+        self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
         if res.error:
             timing.extra["error"] = res.error
-            self.feedback.append(f"{cmd.raw} failed: {res.error}")
+            self.feedback.append(f"{cmd.as_written} failed: {res.error}")
         self._finish_timing(timing)
 
     def _report(self, cmd: Command, events: list[OSEvent], verdict: Verdict, timing: ActionTiming) -> None:
@@ -356,18 +370,19 @@ class Brain:
             cursor_px=cursor_px,
             hints=self.hints,
             dry_run=self.cfg.dry_run,
+            space=self.space,
         )
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
-        messages = [Message("system", SYSTEM_PROMPT), Message("user", context)]
+        messages = [Message("system", system_prompt(self.space)), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
         )
         self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context)
 
-        parser = LineParser(width=frame.width, height=frame.height)
+        parser = LineParser(width=frame.width, height=frame.height, space=self.space)
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
@@ -378,9 +393,15 @@ class Brain:
                 if item is None:
                     return
                 cmd, timing, assessment = item
+                if self._hold is not None:
+                    await self._hold.wait()  # an overlapped step_done may still end the task
                 await self._dispatch(cmd, timing, frame, assessment)
+                if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
+                    self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
-                    watchers.append(asyncio.create_task(self._watch_app_response(timing)))
+                    w = asyncio.create_task(self._watch_app_response(timing))
+                    watchers.append(w)
+                    self._watchers.append(w)
 
         assessments = []
         disp_task = asyncio.create_task(dispatcher())
@@ -447,6 +468,7 @@ class Brain:
             for child in children:
                 child.cancel()
             await asyncio.gather(*children, return_exceptions=True)
+            stopped = True  # close the model stream below
             raise
         finally:
             if replan_task:
@@ -475,14 +497,15 @@ class Brain:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
-        if watchers:
-            await asyncio.gather(*watchers, return_exceptions=True)
+        # App-response watchers keep running into the next turn: they only
+        # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
         checked_seq = 0
+        base = self.ring.newest()  # what the planner was shown
         while True:
             await asyncio.sleep(0.1)
             f = self.ring.newest()
@@ -491,6 +514,8 @@ class Brain:
             if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
                 continue
             checked_seq = f.seq
+            if self._small_change(f, base):
+                continue  # a caret, a counter, the pointer: not a stale plan
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide([dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f])
             if answers and (answers[0].probability or 0) >= 0.6:
@@ -499,7 +524,47 @@ class Brain:
                 self.interrupt("needs_replan")
                 return
 
+    def _small_change(self, f: Frame, base: Frame | None = None) -> bool:
+        """True when the client says only a small region changed ([] = none).
+
+        Never small when, compared with `base`, a window appeared or closed
+        (the client's window count) or the captured area changed size: a
+        dialog or sheet matters however few pixels it covers."""
+        if base is not None and (
+            f.meta.get("windows") != base.meta.get("windows") or (f.width, f.height) != (base.width, base.height)
+        ):
+            return False
+        rect = f.meta.get("changed_rect")
+        if not isinstance(rect, list):
+            return False
+        if not rect:
+            return True
+        if len(rect) != 4:
+            return False
+        return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
+
+    async def _settle(self) -> None:
+        """Wait (bounded) until the screen shows a reaction to our last action."""
+        if not self.cfg.dry_run and self._last_dispatch_t is not None:
+            await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+
+    async def _early_done(self) -> float | None:
+        """step_done about the whole task on the settled frame."""
+        frame = self.ring.newest()
+        if frame is None:
+            return None
+        answers = await self._decide(
+            [dq.step_done()],
+            text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete.",
+            images=[frame],
+        )
+        if not answers or answers[0].probability is None:
+            return None
+        self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
+        return answers[0].probability
+
     async def _verify_done(self, summary: str) -> float | None:
+        await self._settle()  # the done turn may have acted: judge the frame that shows it
         frame = self.ring.newest()
         if frame is None:
             return None
@@ -545,8 +610,39 @@ class Brain:
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
             turn += 1
+            early = None
+            if (
+                self._turn_mutated
+                and self.cfg.early_done_threshold is not None
+                and self.decider is not None
+                and not self.cfg.dry_run
+            ):
+                # Overlap: the planner starts on the same frame while step_done
+                # judges it; the planner's commands wait for the answer.
+                self._hold = asyncio.Event()
+                early = asyncio.create_task(self._early_done())
+            self._turn_mutated = False
+            turn_task = asyncio.create_task(self._turn(turn))
+            if early is not None:
+                try:
+                    p = await early
+                except BaseException:
+                    turn_task.cancel()
+                    await asyncio.gather(turn_task, return_exceptions=True)
+                    raise
+                if p is not None and p >= self.cfg.early_done_threshold:
+                    turn_task.cancel()
+                    await asyncio.gather(turn_task, return_exceptions=True)
+                    self._hold = None
+                    self._log("early_done", turn=turn, p=p)
+                    result.status, result.verified_p = "done", p
+                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                    turn -= 1  # that planner turn was abandoned before it acted
+                    break
+                self._hold.set()
+                self._hold = None
             try:
-                n, stopped = await self._turn(turn)
+                n, stopped = await turn_task
             except Exception as exc:
                 result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 break
@@ -577,9 +673,13 @@ class Brain:
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.
-            if not self.cfg.dry_run and self._last_dispatch_t is not None:
-                await self.ring.wait_change_after(self._last_dispatch_t, self.cfg.app_response_timeout_s)
+            await self._settle()
         result.turns = turn
+        # Clocks still waiting for a screen change are not worth waiting for.
+        for w in self._watchers:
+            w.cancel()
+        await asyncio.gather(*self._watchers, return_exceptions=True)
+        self._watchers = []
         released = self.executor.release_all()
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")

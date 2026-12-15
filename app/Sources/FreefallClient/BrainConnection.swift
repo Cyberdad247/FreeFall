@@ -6,6 +6,7 @@ import FreefallCore
 public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public let url: URL
     public var onEvent: ((Envelope) -> Void)?
+    public var onMedia: ((MediaFrame) -> Void)?
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
@@ -53,6 +54,8 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
             case .success(let msg):
                 if case .string(let s) = msg, let env = try? Envelope.decode(s) {
                     DispatchQueue.main.async { self.onEvent?(env) }
+                } else if case .data(let d) = msg, let m = try? MediaFrame.decode(d) {
+                    DispatchQueue.main.async { self.onMedia?(m) }
                 }
                 self.receive()
             }

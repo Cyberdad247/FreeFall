@@ -50,6 +50,22 @@ class Session:
         self.capture = None
         self.transcription = None
         self.display = 0
+        self.live = None
+        self.target_app = None  # set from session.create when the client limits itself to one app
+        self.last_error = None
+        self.capabilities = set()
+        self.acted = []  # (t, verb, line) for every acknowledged mutating command
+        self.media_seq = 0
+        self.frame_guard = None  # optional per-frame privacy check (privacy.FrameGuard)
+        self.ax_windows = []  # target window rects from the last ax.result, frame px
+        self.ax_frame = None  # [w, h] of the frame those rects belong to
+        self.guard_refresh = None
+        self.guard_stopped = False
+        self.telemetry = None  # also set by the bench for planner runs
+        if getattr(cfg, "log_sessions", False):
+            from ..telemetry import Telemetry
+
+            self.telemetry = Telemetry(cfg.runs_dir, self.clock, session_id=self.id)
 
     async def emit(self, kind, **data):
         if self.ws is not None:
@@ -65,6 +81,12 @@ class Session:
                     allow_nan=False,
                 )
             )
+
+    async def emit_media(self, kind, payload):
+        """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
+        if self.ws is not None and payload:
+            self.media_seq += 1
+            await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
     async def label(self, value):
         if value in ("Paused", "Listening"):
@@ -94,6 +116,13 @@ class Session:
         if mode == "drive" and not self.consent:
             raise ValueError("drive requires explicit app consent")
 
+    def scripted_ok(self, mode):
+        """May a scripted model (fake:) send input in `mode`? Dry-run always.
+        Otherwise only background mode for a client that limits capture and
+        input to one declared app (`target_app`, e.g. FixtureApp in tests
+        and benches): events then go to that app's pid and nowhere else."""
+        return mode == "dry-run" or (mode == "background" and bool(self.target_app) and not self.local)
+
     async def create(self, data):
         modes = data.get("modes", [])
         displays = data.get("displays", [])
@@ -107,6 +136,9 @@ class Session:
         self.validate_mode(self.mode)
         if data.get("displays"):
             self.display = data["displays"][0]["id"]
+        self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
+        target = data.get("target_app")
+        self.target_app = target if isinstance(target, str) and target.strip() else None
         await self.emit(
             "session.created",
             session=self.id,
@@ -121,6 +153,11 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError('invalid timestamp')
         payload = msg[HEADER.size :]
+        if kind == 2 and self.live is not None:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            self.live.feed_audio(payload)
+            return
         if kind == 2:
             if len(payload) % 2 or len(self.audio) + len(payload) > 24000 * 2 * 120:
                 self.audio.clear()
@@ -138,6 +175,23 @@ class Session:
                 raise ValueError("frame too large")
             im.load()
             w, h = im.size
+        if self.frame_guard is not None and not self.frame_guard(payload):
+            # Dropped before the ring, so no model ever sees it. A tripped
+            # guard ends Live and any task at once; a frame of a new size
+            # (the capture region changed) needs fresh window rects.
+            g = self.frame_guard
+            work = None
+            if g.tripped and not self.guard_stopped:
+                self.guard_stopped = True
+                work = self.stop_for_guard()
+            elif not g.tripped and g.unknown and (self.guard_refresh is None or self.guard_refresh.done()):
+                work = self.refresh_guard()
+            if work is not None:
+                try:
+                    self.guard_refresh = asyncio.get_running_loop().create_task(work)
+                except RuntimeError:
+                    work.close()  # no event loop (unit tests)
+            return
         prev = self.ring.newest()
         self.ring.push(
             Frame(
@@ -151,12 +205,16 @@ class Session:
             seq=seq,
         )
 
+    def guard_tripped(self):
+        return self.frame_guard is not None and bool(self.frame_guard.tripped)
+
     async def listen(self, pcm):
         try:
             text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
-            if text.strip():
+            if text.strip() and not self.guard_tripped():
                 await self.start(text)
-        except Exception:
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
             await self.emit(
                 "error", code="audio", message="Cannot transcribe or start task"
             )
@@ -180,7 +238,7 @@ class Session:
                         f.meta.update(
                             {
                                 k: d[k]
-                                for k in ("display", "scale", "changed_rect")
+                                for k in ("display", "scale", "changed_rect", "region", "windows")
                                 if k in d
                             }
                         )
@@ -214,6 +272,14 @@ class Session:
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
                 await self.stop()
+                if d.get("scope") == "escape":
+                    await self.live_stop()  # Esc twice ends the live session too
+            case "live.start":
+                await self.live_start(d.get("provider"))
+            case "live.stop":
+                await self.live_stop()
+            case "ax.result":
+                self.resolve(d["query_id"], d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -265,6 +331,7 @@ class Session:
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda _: None,
+            telemetry=self.telemetry,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.max_turns,
@@ -272,6 +339,7 @@ class Session:
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
             ),
         )
         if self.state:
@@ -289,7 +357,7 @@ class Session:
         self.validate_mode(mode or self.mode)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
-        if scripted(provider or self.cfg.provider) and (mode or self.mode) != "dry-run":
+        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
             raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
@@ -299,6 +367,8 @@ class Session:
             self.mode = previous
             raise
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
+        if self.telemetry:
+            self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
         self.stopped.discard(t.id)
         self.current = t.id
         self.job = asyncio.create_task(self.plan(b, t))
@@ -333,9 +403,88 @@ class Session:
         await self.publish_tasks()
         await self.label("Listening")
 
+    # ------------------------------------------------------------- live mode
+    async def live_start(self, provider=None):
+        from ..live import LiveAgent, ProviderGrounder, Resolver, make_backend
+
+        if self.live is not None or self.guard_tripped():
+            return
+        cfg = self.cfg
+        backend = make_backend(provider or cfg.live_provider, cfg, silence_ms=cfg.live_silence_ms)
+        grounder = None
+        if cfg.grounder:
+            try:
+                grounder = ProviderGrounder(cfg.grounder, cfg)
+            except Exception:
+                grounder = None
+        ax = self.ax_query if "ax.query" in self.capabilities else None
+        decider = get_decider(cfg.decider, cfg)
+        resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider)
+        agent = LiveAgent(self, backend, resolver, decider)
+        try:
+            await agent.start()
+        except Exception:
+            await backend.close()
+            await self.emit("live.state", on=False, provider=backend.name, error="cannot start the live session")
+            raise ValueError("live session failed to start")
+        self.live = agent
+        self.audio.clear()
+        await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+        await self.label("Listening")
+
+    async def live_stop(self):
+        agent, self.live = self.live, None
+        if agent is not None:
+            await agent.close()
+            await self.emit("live.state", on=False, provider=agent.backend.name)
+
+    async def ax_query(self):
+        """Actionable elements of the session's target app (only that app when
+        one is set; the frontmost app only without a target), in frame px."""
+        key = "ax_" + uuid.uuid4().hex
+        reply = await self.request(key, "ax.query", 2.0, query_id=key)
+        if not reply:
+            return None
+        wins = reply.get("windows")
+        self.ax_windows = [r for r in wins if isinstance(r, list)] if isinstance(wins, list) else []
+        self.ax_frame = reply.get("frame")
+        if self.frame_guard is not None:
+            self.frame_guard.learn(self.ax_frame, self.ax_windows)
+        return [e for e in reply.get("elements", []) if isinstance(e, dict)]
+
+    async def refresh_guard(self):
+        """Fetch window rects for the client's newest frame size; the guard
+        keeps dropping frames until they arrive."""
+        try:
+            await self.ax_query()
+        except Exception as exc:
+            self.last_error = f"guard refresh: {type(exc).__name__}: {exc}"[:300]
+
+    async def stop_for_guard(self):
+        """The frame guard tripped: end Live and any running task now, so no
+        further model call happens in this session."""
+        self.last_error = f"frame guard tripped: {self.frame_guard.tripped}"
+        await self.live_stop()
+        await self.stop(False)
+
+    async def live_act(self, lines):
+        """Live tool `act`: the same path as MCP act (safety gate, modes)."""
+        if self.job and not self.job.done():
+            return ["busy: a delegated task is running (task stop to cancel it)"]
+        self.validate_mode(self.mode)
+        if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
+            return ["denied: " + DryRunOnly.MESSAGE]
+        await self.fresh()
+        try:
+            return await self.brain().raw(lines)
+        finally:
+            await self.label("Listening")
+
     async def stop(self, notify=True):
         self.stopping = True
         self.audio.clear()
+        if self.live is not None:
+            self.live.cancel_tools()
         self.fresh_after = self.clock.now()
         for job in (self.transcription, self.job):
             if job and not job.done() and job != asyncio.current_task():
@@ -352,9 +501,12 @@ class Session:
 
     async def close(self):
         await self.stop(False)
+        await self.live_stop()
         if self.capture:
             self.capture.stop()
         self.tasks.close()
+        if self.telemetry:
+            self.telemetry.close()
 
     async def call(self, op, **args):
         if self.local and op == "run_task":

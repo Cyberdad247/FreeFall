@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
 
@@ -20,9 +21,14 @@ QUESTIONS = [
 ]
 
 
+@contextmanager
 def mock_http(handler):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return patch("httpx.AsyncClient", return_value=client)
+    # Decisions uses the pooled client from providers._http; Jev opens its own.
+    with patch("httpx.AsyncClient", return_value=client), patch(
+        "freefall.decide.openai_decisions.client", return_value=client
+    ):
+        yield client
 
 
 class AdapterTests(IsolatedAsyncioTestCase):

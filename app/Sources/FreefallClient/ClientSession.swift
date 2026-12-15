@@ -19,6 +19,8 @@ public struct SessionConfig {
     /// stops everything).
     public var interruptOnUserInput: Bool? = nil
     public var interruptsOnInput: Bool { interruptOnUserInput ?? (mode != .background) }
+    /// Live mode: play the agent's voice (brain -> client PCM). Off for freefall-client.
+    public var speakLive = false
     public init() {}
 }
 
@@ -35,6 +37,10 @@ public struct SessionEvents {
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
     public var safety: (SafetyEvent, Bool) -> Void = { _, _ in }  // (event, finished)
     public var frame: (CapturedFrame) -> Void = { _ in }
+    public var liveState: (LiveState) -> Void = { _ in }
+    public var liveTranscript: (LiveTranscript) -> Void = { _ in }
+    public var liveActivity: (LiveActivity) -> Void = { _ in }
+    public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     public init() {}
 }
 
@@ -69,6 +75,9 @@ public final class ClientSession {
     var queue: [WireCommand] = []
     var inFlight: WireCommand?
     let work = DispatchQueue(label: "freefall.exec")
+    let axWork = DispatchQueue(label: "freefall.ax")
+    public private(set) var live: LiveState?
+    lazy var voice = VoicePlayer()
     var lastState: ClientState?
     var stateTimer: Timer?
 
@@ -85,6 +94,10 @@ public final class ClientSession {
     public func start() {
         connection.onOpen = { [weak self] in self?.opened() }
         connection.onEvent = { [weak self] in self?.handle($0) }
+        connection.onMedia = { [weak self] m in
+            guard let self, m.kind == .voice, self.config.speakLive, !self.stopped else { return }
+            self.voice.play(m.payload)
+        }
         connection.onClose = { [weak self] why in
             self?.events.disconnected(why)
             self?.close()
@@ -121,6 +134,9 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         halt(nack: nil)
+        appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        appObservers.removeAll()
+        capturing = true  // no more retries
         capturer?.stop()
         tap?.stop()
         stateTimer?.invalidate()
@@ -145,13 +161,49 @@ public final class ClientSession {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
             DispatchQueue.main.async { self?.sendFrame(f) }
         }
-        c.onError = { [weak self] e in DispatchQueue.main.async { self?.events.log(e) } }
-        capturer = c
-        Task {
-            do { try await c.start() } catch {
-                await MainActor.run { self.events.log("capture failed: \(error.localizedDescription)") }
+        c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
+        c.onError = { [weak self] e in
+            DispatchQueue.main.async {
+                self?.events.log(e)
+                if e.contains("target app exited") { self?.capturing = false }
             }
         }
+        capturer = c
+        capturing = true
+        Task {
+            do { try await c.start() } catch {
+                await MainActor.run {
+                    self.capturing = false
+                    self.events.log("capture failed: \(error.localizedDescription)")
+                }
+            }
+        }
+        watchTargetApp()
+    }
+
+    /// False when target-app capture refused (app not on screen yet) or the
+    /// bound process exited.
+    var capturing = false
+    var appObservers: [NSObjectProtocol] = []
+
+    /// With a target app: when it launches (or relaunches) after the session
+    /// started, or the user switches Space, try capture again. Each start()
+    /// binds to the new process instance (pid + start time) from scratch.
+    func watchTargetApp() {
+        guard config.targetApp != nil, appObservers.isEmpty else { return }
+        let ws = NSWorkspace.shared.notificationCenter
+        let retry: (Notification) -> Void = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                guard let self, self.connection.isOpen, !self.capturing else { return }
+                self.capturer?.stop()
+                self.events.log("capture: retrying target app")
+                self.startCapture()
+            }
+        }
+        appObservers = [
+            ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: retry),
+            ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: retry),
+        ]
     }
 
     func configCapture() -> CaptureOptions {
@@ -185,6 +237,39 @@ public final class ClientSession {
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
+    /// Start the always-on live session (voice + screen). Audio then goes to
+    /// the live model continuously via `sendAudio`; no `endAudio` needed.
+    public func startLive(provider: String? = nil) {
+        stopped = false
+        tap?.resetKillSwitch()
+        send(EventType.liveStart, LiveStart(provider: provider))
+    }
+
+    public func stopLive() {
+        send(EventType.liveStop, [String: String]())
+        voice.flush()
+    }
+
+    func answerAX(_ q: AXQuery) {
+        // A session with a target app answers about that target only (the
+        // process the capture is bound to); the query's own `app` is ignored.
+        let target = config.targetApp ?? q.app
+        let bound = config.targetApp != nil ? capturer?.bound : nil
+        let mapping = latest
+        let t0 = Date()
+        axWork.async { [weak self] in
+            let app = AXSearch.app(target: target, bound: bound)
+            let (name, els) = AXSearch.elements(of: app, mapping: mapping)
+            let wins = AXSearch.windowRects(of: app, mapping: mapping)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.send(EventType.axResult, AXResult(queryID: q.query_id, app: name, elements: els, windows: wins,
+                                                          frame: mapping.map { [$0.shotW, $0.shotH] }))
+                self.events.axQuery(q, els.count, Date().timeIntervalSince(t0) * 1000)
+            }
+        }
+    }
+
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen else { return }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
@@ -196,11 +281,23 @@ public final class ClientSession {
         events.frame(f)
     }
 
+    /// The frontmost app name the brain may see (it goes into the planner's
+    /// context): with a target app, only the target's own name, never
+    /// another app's.
+    static func reportedFrontmost(name: String?, pid: pid_t?, hasTarget: Bool, targetPID: pid_t?) -> String? {
+        guard hasTarget else { return name }
+        guard let pid, let targetPID, pid == targetPID else { return nil }
+        return name
+    }
+
     func publishState() {
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy else { return }
-        let s = ClientState(held: executor.held.names, frontmostApp: front?.localizedName, pointerX: p.x.rounded(), pointerY: p.y.rounded())
+        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
+                                               hasTarget: config.targetApp != nil, targetPID: targetPID)
+        let s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded())
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
@@ -252,6 +349,27 @@ public final class ClientSession {
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 events.task(t)
+            }
+        case EventType.axQuery:
+            if let q = try? env.payload(AXQuery.self) { answerAX(q) }
+        case EventType.liveState:
+            if let l = try? env.payload(LiveState.self) {
+                live = l.on ? l : nil
+                if !l.on { voice.flush() }
+                overlay?.model.set(state: l.on ? .listening : .idle)
+                if let e = l.error { overlay?.model.showError(e) }
+                events.liveState(l)
+            }
+        case EventType.liveTranscript:
+            if let t = try? env.payload(LiveTranscript.self) {
+                if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
+                events.liveTranscript(t)
+            }
+        case EventType.liveActivity:
+            if let a = try? env.payload(LiveActivity.self) {
+                if a.interrupted == true { voice.flush() }
+                if a.who == "user", a.active, !busy { overlay?.model.set(state: .listening) }
+                events.liveActivity(a)
             }
         case EventType.clockReport:
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
@@ -380,6 +498,7 @@ public final class ClientSession {
     func halt(nack scope: NackScope?) {
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
+        if scope == .escape { voice.flush() }
         inFlight = nil
         busy = false
         generation = UUID()

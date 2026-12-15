@@ -40,6 +40,48 @@ import Testing
         #expect(ex.held.isEmpty)
     }
 
+    /// Drive mode posts HID events, which land on whatever is under the
+    /// point: with a target app, a press off its windows posts nothing and
+    /// returns an error line the planner can act on.
+    @Test func driveRefusesPressesOffTheTargetWindows() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, targetApp: "FixtureApp", poster: poster)
+        ex.windowStack = { [StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true),
+                            StackedWindow(x: 400, y: 100, w: 100, h: 100, isTarget: true)] }
+        ex.pointerLocation = { (350, 150) }
+        let m = Mapping(shotW: 1000, shotH: 1000, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1000, heightPt: 1000, scale: 1))
+
+        let gap = ex.execute(.click(x: 350, y: 150, button: .left, count: 1), mapping: m)
+        #expect(!gap.ok && gap.error?.hasPrefix("off_target_window: ") == true && gap.error!.contains("FixtureApp"))
+        #expect(!ex.execute(.click(x: 96, y: 150, button: .left, count: 1), mapping: m).ok)  // padding
+        #expect(!ex.execute(.holdMouse(button: .left), mapping: m).ok)  // at the pointer, in the gap
+        #expect(poster.log.isEmpty && ex.held.isEmpty)
+
+        let hit = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
+        #expect(hit.ok && hit.via == "hid-events")
+        #expect(poster.log.map(\.0.kind) == [.mouseMove, .mouseDown, .mouseUp])
+        // Typing has no point and is not affected.
+        #expect(ex.execute(.press(keys: ["a"]), mapping: m).ok)
+
+        // Another app's window on top of the target's: the visible part
+        // posts, the covered part posts nothing.
+        ex.windowStack = { [StackedWindow(x: 120, y: 120, w: 60, h: 40, isTarget: false),
+                            StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)] }
+        poster.clear()
+        let covered = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
+        #expect(!covered.ok && covered.error!.contains("another window on top"))
+        #expect(poster.log.isEmpty)
+        #expect(ex.execute(.click(x: 250, y: 150, button: .left, count: 1), mapping: m).ok)
+
+        // Target app gone: nothing is pressed.
+        ex.windowStack = { nil }
+        #expect(ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m).error == "no_target_app")
+        // Without a target app (whole display) there is nothing to check.
+        let free = Executor(mode: .drive, poster: RecordingPoster())
+        free.windowStack = { [] }
+        #expect(free.execute(.click(x: 350, y: 150, button: .left, count: 1), mapping: m).ok)
+    }
+
     @Test func keychainInsertOnlyWhenMissing() {
         var inserts = 0
         func insert() -> OSStatus { inserts += 1; return errSecSuccess }
@@ -217,6 +259,35 @@ import Testing
         let r = gate.feed(grid(), width: 1280, height: 800)
         #expect(r != nil)
         #expect(r![0] >= 600 && r![1] >= 380)
+    }
+
+    @Test func frameGateSeesAFewTypedCharacters() {
+        // An 872 x 576 crop; three dark 2 px strokes (about one typed word in
+        // a field) must register, and only near where they were drawn.
+        let w = 872, h = 576
+        var gate = FrameGate()
+        var pixels = [UInt8](repeating: 240, count: w * h * 4)
+        func grid() -> [UInt8] { pixels.withUnsafeBytes { FrameGate.grid(bytes: $0.baseAddress!, width: w, height: h, bytesPerRow: w * 4) } }
+        _ = gate.feed(grid(), width: w, height: h)
+        #expect(gate.feed(grid(), width: w, height: h) == nil)
+        for stroke in 0..<3 {
+            for y in 130..<150 { for x in (60 + stroke * 8)..<(62 + stroke * 8) { let o = (y * w + x) * 4; pixels[o] = 20; pixels[o + 1] = 20; pixels[o + 2] = 20 } }
+        }
+        let r = gate.feed(grid(), width: w, height: h)
+        #expect(r != nil)
+        // Overlaps the strokes (some 2 px strokes fall between sample points) and stays small.
+        if let r { #expect(r[0] <= 78 && r[0] + r[2] >= 60 && r[1] <= 150 && r[1] + r[3] >= 130 && r[2] < 60 && r[3] < 40) }
+    }
+
+    @Test func cropRegionMapsCommandsBackToTheScreen() {
+        // A frame cropped to an app window at (1044, 662) pt, 436 x 288 pt, 2x.
+        let region = DisplayGeometry(id: 1, x: 1044, y: 662, widthPt: 436, heightPt: 288, scale: 2)
+        let m = Mapping(shotW: 872, shotH: 576, display: region)
+        let g = m.toGlobal(361, 220)
+        #expect(abs(g.x - 1224.75) < 0.2 && abs(g.y - 772.25) < 0.2)
+        let s = m.toShot(1224.75, 772.25)
+        #expect(s?.x == 361 && s?.y == 220)
+        #expect(m.toShot(10, 10) == nil)  // outside the crop
     }
 
     // MARK: Overlay math

@@ -46,9 +46,16 @@ class Command:
     args: dict[str, Any]
     raw: str
     index: int = 0
+    # The line as the model wrote it, when `raw` was rewritten (coordinates
+    # converted from the model's grid). Shown back to that model.
+    source: str | None = None
 
     def summary(self) -> str:
         return self.raw
+
+    @property
+    def as_written(self) -> str:
+        return self.source or self.raw
 
 
 @dataclass
@@ -250,9 +257,72 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
     return None
 
 
+# --------------------------------------------------------------- coordinates
+# How a model writes X and Y. "pixels": screenshot pixels (the grammar's
+# native space). "norm1000": a 0-1000 grid over the screenshot, x then y,
+# which Gemini models use whatever the prompt says. Lines in "norm1000" are
+# validated on the grid, then converted to the frame's pixels (the whole
+# display or the app crop, whichever the frame is) and rewritten, so the
+# safety gate, the logs and the client only ever see pixels.
+PIXELS, NORM1000 = "pixels", "norm1000"
+COORDINATE_SPACES = (PIXELS, NORM1000)
+GRID = 1000
+
+
+def grid_to_px(value: int, size: int) -> int:
+    """0-1000 grid -> [0, size - 1] pixels (same rule as Gemini computer use)."""
+    v = max(0, min(GRID - 1, value))
+    return max(0, min(size - 1, int(v / GRID * size)))
+
+
+def grid_len_to_px(value: int, size: int) -> int:
+    """A width or height on the grid -> pixels, at least 1."""
+    return max(1, round(max(0, min(GRID, value)) / GRID * size))
+
+
+def format_command(cmd: Command) -> str:
+    """Canonical line for a pointer command (used after a coordinate change)."""
+    a = cmd.args
+    if cmd.verb in {"move", "double"}:
+        return f"{cmd.verb} {a['x']} {a['y']}"
+    if cmd.verb == "click":
+        tail = f" {a['button']}" + (f" x{a['count']}" if a["count"] > 1 else "")
+        return f"click {a['x']} {a['y']}{tail}"
+    if cmd.verb == "drag":
+        return f"drag {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if cmd.verb == "scroll":
+        return f"scroll {a['x']} {a['y']} {a['dx']} {a['dy']}"
+    if cmd.verb == "inspect":
+        return f"inspect {a['x']} {a['y']} {a['w']} {a['h']}"
+    return cmd.raw
+
+
+def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
+    """Convert a command written on the 0-1000 grid to frame pixels.
+
+    Points and inspect sizes are scaled; scroll amounts (DX DY) stay as they
+    are, since the grammar defines them as an amount to scroll, not a place.
+    """
+    if cmd.verb not in POINTER:
+        return cmd
+    a = dict(cmd.args)
+    for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
+        if kx in a:
+            a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
+    if cmd.verb == "inspect":
+        a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
+    out.raw = format_command(out)
+    return out
+
+
 @dataclass
 class LineParser:
-    """Feed streamed text; get complete, validated commands back immediately."""
+    """Feed streamed text; get complete, validated commands back immediately.
+
+    `width`/`height` are the frame's pixel size. With `space="norm1000"` the
+    model's numbers are read on a 0-1000 grid and converted to that size.
+    """
 
     width: int | None = None
     height: int | None = None
@@ -260,6 +330,15 @@ class LineParser:
     count: int = 0
     in_fence: bool = False
     prose: list[str] = field(default_factory=list)
+    space: str = PIXELS
+
+    def __post_init__(self) -> None:
+        if self.space not in COORDINATE_SPACES:
+            raise ValueError(f"unknown coordinate space {self.space!r}; use one of {COORDINATE_SPACES}")
+        if self.space == NORM1000 and not (self.width and self.height and self.width > 0 and self.height > 0):
+            # Without the frame size, grid points cannot be converted and
+            # would reach the client as if they were pixels.
+            raise ValueError(f"{NORM1000} needs the frame width and height, got {self.width}x{self.height}")
 
     def feed(self, chunk: str) -> list[Parsed]:
         self.buffer += chunk
@@ -282,7 +361,13 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        p = parse_line(line, width=self.width, height=self.height, index=self.count)
+        if self.space == NORM1000:
+            # Validate on the grid (0..1000 inclusive), then convert.
+            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count)
+            if isinstance(p, Command):
+                p = grid_to_frame(p, self.width, self.height)
+        else:
+            p = parse_line(line, width=self.width, height=self.height, index=self.count)
         if p is None:
             if stripped:
                 self.prose.append(stripped)
@@ -291,6 +376,22 @@ class LineParser:
         return [p]
 
 
-def parse_all(text: str, *, width: int | None = None, height: int | None = None) -> list[Parsed]:
-    p = LineParser(width=width, height=height)
+def parse_all(text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS) -> list[Parsed]:
+    p = LineParser(width=width, height=height, space=space)
     return p.feed(text) + p.flush()
+
+
+def coordinate_space(provider, override: str | None = None) -> str:
+    """The space a planner writes coordinates in: `override` (config) when it
+    names a space, else the provider's own `coordinate_space`, else pixels."""
+    if override and override != "auto":
+        if override not in COORDINATE_SPACES:
+            raise ValueError(f"unknown coordinate space {override!r}; use auto or one of {COORDINATE_SPACES}")
+        return override
+    space = getattr(provider, "coordinate_space", PIXELS)
+    return space if space in COORDINATE_SPACES else PIXELS
+
+
+def model_space(model: str) -> str:
+    """Convention by model id, for adapters that serve many vendors' models."""
+    return NORM1000 if "gemini" in model.lower() else PIXELS

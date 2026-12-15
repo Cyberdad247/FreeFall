@@ -14,7 +14,14 @@ public enum EventType {
     public static let confirmReply = "confirm.reply"
     public static let clientState = "client.state"
     public static let mediaFrameMeta = "media.frame.meta"
+    public static let liveStart = "live.start"
+    public static let liveStop = "live.stop"
+    public static let axResult = "ax.result"
     // brain -> client
+    public static let liveState = "live.state"
+    public static let liveTranscript = "live.transcript"
+    public static let liveActivity = "live.activity"
+    public static let axQuery = "ax.query"
     public static let sessionCreated = "session.created"
     public static let labelUpdated = "computer.label.updated"
     public static let commands = "computer.commands"
@@ -93,14 +100,107 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var mode: String
     public var input_backend: String
     public var target_app: String?
+    /// Optional features this client implements: "ax.query", "live", "voice.out".
+    public var capabilities: [String]?
 
-    public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil) {
+    public init(client: String = Freefall.clientName, displays: [DisplayInfo], mode: InputMode, inputBackend: String, targetApp: String? = nil,
+                capabilities: [String]? = Freefall.capabilities) {
         self.client = client
         self.displays = displays
         self.modes = mode == .dryRun ? ["dry-run"] : ["dry-run", mode.rawValue]
         self.mode = mode.rawValue
         self.input_backend = inputBackend
         self.target_app = targetApp
+        self.capabilities = capabilities
+    }
+}
+
+// MARK: - Live mode (README: Live mode)
+
+/// Live backends the app may start. Untested ones (the Qwen Omni stub) and
+/// the offline fake stay reachable from `freefall-client` for development only.
+public enum LiveProviders {
+    public static let appDefault = "gemini-live:gemini-4-live"
+    public static let appVendors: Set<String> = ["gemini-live", "gemini", "openai-realtime", "realtime", "openai"]
+
+    /// `spec` when the app may use it, else the default.
+    public static func forApp(_ spec: String?) -> String {
+        guard let s = spec, let vendor = s.split(separator: ":").first.map(String.init),
+              appVendors.contains(vendor.lowercased()) else { return appDefault }
+        return s
+    }
+}
+
+public struct LiveStart: Codable, Equatable, Sendable {
+    public var provider: String?
+    public init(provider: String? = nil) { self.provider = provider }
+}
+
+public struct LiveState: Codable, Equatable, Sendable {
+    public var on: Bool
+    public var provider: String?
+    public var fps: Double?
+    public var error: String?
+}
+
+public struct LiveTranscript: Codable, Equatable, Sendable {
+    public var role: String  // user | agent
+    public var text: String
+    public var final: Bool?
+}
+
+public struct LiveActivity: Codable, Equatable, Sendable {
+    public var who: String  // user | agent
+    public var active: Bool
+    public var interrupted: Bool?
+}
+
+public struct AXQuery: Codable, Equatable, Sendable {
+    public var query_id: String
+    public var app: String?
+}
+
+/// One actionable element, frame in screenshot pixels of the latest frame.
+public struct AXElementInfo: Codable, Equatable, Sendable {
+    public var role: String
+    public var title: String?
+    public var label: String?
+    public var placeholder: String?
+    public var id: String?
+    public var value: String?
+    public var x: Int
+    public var y: Int
+    public var w: Int
+    public var h: Int
+    public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
+                x: Int, y: Int, w: Int, h: Int) {
+        self.role = role
+        self.title = title
+        self.label = label
+        self.placeholder = placeholder
+        self.id = id
+        self.value = value
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+    }
+}
+
+public struct AXResult: Codable, Equatable, Sendable {
+    public var query_id: String
+    public var app: String?
+    public var elements: [AXElementInfo]
+    /// The app's window rectangles [x, y, w, h] in frame pixels.
+    public var windows: [[Int]]?
+    /// [width, height] of the frame these pixel coordinates belong to.
+    public var frame: [Int]?
+    public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil) {
+        query_id = queryID
+        self.app = app
+        self.elements = elements
+        self.windows = windows
+        self.frame = frame
     }
 }
 
@@ -176,14 +276,23 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var height: Int
     public var display: UInt32
     public var scale: Double
-    public var changed_rect: [Int]?  // [x, y, w, h] in frame pixels
-    public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?) {
+    public var changed_rect: [Int]?  // [x, y, w, h] in frame pixels; [] = unchanged (heartbeat)
+    /// Screen area the frame shows, `[x, y, w, h]` in global points, when it is
+    /// a crop (the target app's windows) rather than the whole display.
+    public var region: [Double]?
+    /// Target-app capture: the number of the app's windows in the frame. A
+    /// change (a dialog or sheet opened) always matters, however small.
+    public var windows: Int?
+    public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
+                windows: Int? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
         self.display = display
         self.scale = scale
         self.changed_rect = changedRect
+        self.region = region
+        self.windows = windows
     }
 }
 
@@ -336,4 +445,5 @@ public enum Freefall {
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
+    public static let capabilities = ["ax.query", "live", "voice.out"]
 }

@@ -32,8 +32,8 @@ echo "== FixtureApp (opened in the background, never activated)"
 pkill -x FixtureApp 2>/dev/null || true
 open -g -n "$APP/build/FixtureApp.app"
 sleep 2
-FIELD="$("$FREEFALL_CLIENT" locate --app FixtureApp --id search-field)"
-BUTTON="$("$FREEFALL_CLIENT" locate --app FixtureApp --id search-button)"
+FIELD="$("$FREEFALL_CLIENT" locate --app FixtureApp --id search-field --in-app-frame)"
+BUTTON="$("$FREEFALL_CLIENT" locate --app FixtureApp --id search-button --in-app-frame)"
 echo "   search-field at frame px $FIELD, search-button at $BUTTON"
 FRONT_BEFORE="$(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true')"
 

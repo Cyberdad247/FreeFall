@@ -8,7 +8,7 @@ from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
 from ..brain.loop import Brain
 from ..clock import ActionTiming
-from ..commands import POINTER, Command, parse_line
+from ..commands import MUTATING, POINTER, Command, parse_line
 from ..safety.gate import SafetyGate
 
 
@@ -116,7 +116,7 @@ class WireSink(Executor):
 
     async def execute(self, cmd, frame):
         s = self.s
-        if self.scripted and s.mode != "dry-run":
+        if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
         if cmd.verb == "say":
             await s.emit("say", text=cmd.args["text"])
@@ -146,6 +146,8 @@ class WireSink(Executor):
             return ExecResult(
                 cmd, error=(reply or {}).get("error") or "no acknowledgement"
             )
+        if cmd.verb in MUTATING:
+            s.acted.append((s.clock.now(), cmd.verb, cmd.raw))
         return ExecResult(cmd, posted_t=s.clock.now())
 
 
@@ -188,8 +190,8 @@ class SessionBrain(Brain):
             fb=c["feedback"],
         )
 
-    async def _turn(self, turn):
-        result = await super()._turn(turn)
+    async def report_updates(self):
+        """Re-send clocks that gained app response or feedback since."""
         for t in self.timings:
             if t.app_response_t is not None and t.extra.get("reported") != (
                 t.app_response_t,
@@ -197,6 +199,15 @@ class SessionBrain(Brain):
             ):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
+
+    async def _turn(self, turn):
+        result = await super()._turn(turn)
+        await self.report_updates()
+        return result
+
+    async def run(self, task):
+        result = await super().run(task)
+        await self.report_updates()
         return result
 
     async def raw(self, lines):

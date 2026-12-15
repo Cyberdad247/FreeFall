@@ -79,4 +79,14 @@ import Testing
         #expect(!h.isStale(seq: 99, now: 9.0))
         #expect(!h.isStale(seq: nil, now: 9.0))
     }
+
+    @Test func heartbeatsNeverMakeACommandStale() {
+        var h = FrameHistory(staleMs: 1500)
+        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 872, 576])
+        h.record(seq: 2, ts: 1.0, changedRect: [])  // heartbeat: same picture
+        h.record(seq: 3, ts: 2.0, changedRect: [])
+        #expect(!h.isStale(seq: 1, now: 3.0, point: (100, 100)))
+        h.record(seq: 4, ts: 2.5, changedRect: nil)  // unknown region still counts
+        #expect(h.isStale(seq: 1, now: 3.0, point: (100, 100)))
+    }
 }

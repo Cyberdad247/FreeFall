@@ -132,7 +132,9 @@ public struct FrameHistory: Sendable {
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
         for e in later {
-            guard let r = e.changedRect, r.count == 4 else { return true }  // unknown region: assume it changed
+            guard let r = e.changedRect else { return true }  // unknown region: assume it changed
+            if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame
+            guard r.count == 4 else { return true }
             let hit = p.x + radius >= r[0] && p.x - radius <= r[0] + r[2] && p.y + radius >= r[1] && p.y - radius <= r[1] + r[3]
             if hit { return true }
         }

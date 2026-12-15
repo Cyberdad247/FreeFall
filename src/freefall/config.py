@@ -24,6 +24,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
+    "dashscope": ["DASHSCOPE_API_KEY"],
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
@@ -65,6 +66,7 @@ class Config:
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
+    coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -75,8 +77,14 @@ class Config:
     stt: str = "openai:gpt-4o-mini-transcribe"
     partial_every_s: float = 1.0
 
+    # live mode (README: Live mode)
+    live_provider: str = "gemini-live:gemini-4-live"
+    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+
     # storage
     runs_dir: str = "runs"
+    log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir
     data_dir: str = str(Path.home() / ".freefall")
 
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})

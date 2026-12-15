@@ -64,6 +64,31 @@ public final class Executor {
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
     var lastFocused: AXNode?
+    /// Drive mode with a target app: every on-screen layer-0 window now, front
+    /// to back, marked when the target owns it; nil when the target is not
+    /// running. Replaceable in tests.
+    public lazy var windowStack: () -> [StackedWindow]? = { [unowned self] in
+        guard let name = self.targetApp, let pid = Apps.find(name)?.processIdentifier else { return nil }
+        return Self.layer0Stack(target: pid)
+    }
+
+    /// On-screen layer-0 windows in CGWindowListCopyWindowInfo order (front
+    /// to back), Quartz global points.
+    static func layer0Stack(target pid: pid_t) -> [StackedWindow] {
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return info.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            return StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
+                                 isTarget: (w[kCGWindowOwnerPID as String] as? pid_t) == pid)
+        }
+    }
+    /// The real pointer (Quartz points), where a press without a point lands.
+    public var pointerLocation: () -> (x: Double, y: Double) = {
+        let p = CGEvent(source: nil)?.location ?? .zero
+        return (Double(p.x), Double(p.y))
+    }
 
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
@@ -112,6 +137,20 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            // A release without a point (`release_mouse`) always goes through.
+            if targetApp != nil, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
+                // HID events land on the frontmost window under the point:
+                // refuse any where that is not the target app's.
+                guard let stack = windowStack() else {
+                    return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
+                }
+                if CaptureSource.offWindow(planned, stack: stack, pointer: pointerLocation()) != nil {
+                    return ExecOutcome(ok: false, error: "off_target_window: that point is not on a visible part of "
+                                       + "\(targetApp ?? "the target app")'s windows (a gap, the border around them, or "
+                                       + "another window on top); aim inside a visible part of the app", via: "none",
+                                       planned: planned, cursor: cursor)
+                }
+            }
             let t = clock.now()
             do {
                 try postAll(planned, to: .system)
@@ -230,7 +269,7 @@ public final class Executor {
             let after = field.value ?? ""
             if after != before, after.contains(text) {
                 var obs = field.summary
-                obs["value"] = after
+                if !field.isSecure { obs["value"] = after }
                 return ExecOutcome(ok: true, via: "ax-insert", postedAt: t, observed: obs, planned: planned)
             }
         }
@@ -239,7 +278,7 @@ public final class Executor {
             let after = field.value ?? ""
             if after == before + text {
                 var obs = field.summary
-                obs["value"] = after
+                if !field.isSecure { obs["value"] = after }
                 return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
             }
         }

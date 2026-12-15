@@ -310,6 +310,7 @@ async def _run_async(args, cfg: Config) -> int:
         ax_chain=element_chain,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
+                           coordinate_space=cfg.coordinate_space,
                            dry_run=not live, show_events=not args.quiet),
     )
 
@@ -468,6 +469,14 @@ def cmd_replay(args) -> int:
 
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
+    if args.target == "live":
+        from .bench_live import bench_live
+
+        cfg = _config_from_args(args)
+        try:
+            return asyncio.run(bench_live(args, cfg))
+        except KeyboardInterrupt:
+            return 130
     from .capture.backends import make_backend
     from .capture.displays import pick_display
     from .capture.gate import encode_jpeg
@@ -537,17 +546,33 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
     rp.set_defaults(func=cmd_replay)
 
-    b = sub.add_parser("bench", help="measure capture and provider latency")
+    b = sub.add_parser("bench", help="measure capture and provider latency, or Live mode vs the planner (bench live)")
     common(b)
+    b.add_argument("target", nargs="?", default="capture", choices=["capture", "live"])
     b.add_argument("-n", type=int, default=10)
     b.add_argument("--provider", help="also ping this provider")
     b.add_argument("--provider-n", type=int, default=3)
+    lb = b.add_argument_group("bench live (FixtureApp, background mode, scripted WAV request)")
+    lb.add_argument("--runs", type=int, default=10)
+    lb.add_argument("--modes", default="live,planner", help="comma list: live, planner")
+    lb.add_argument("--live-provider", default="gemini-live:gemini-4-live")
+    lb.add_argument("--planner", default="gemini-computer-use:gemini-3.5-flash-lite", help="provider for the planner loop")
+    lb.add_argument("--decider", help="decider for the safety gate and check (default from config)")
+    lb.add_argument("--stt", help="speech-to-text for the planner path")
+    lb.add_argument("--freefall", help="path to the freefall binary (default app/build/freefall)")
+    lb.add_argument("--fixture", help="path to FixtureApp.app (default app/build/FixtureApp.app)")
+    lb.add_argument("--wav", help="request WAV (16-bit mono); default: generated with `say`")
+    lb.add_argument("--timeout", type=float, default=40.0, help="seconds per run")
+    lb.add_argument("--pause", type=float, default=2.0, help="seconds between runs")
+    lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
+    lb.add_argument("--json", help="also copy results.json here")
     b.set_defaults(func=cmd_bench)
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     for key in ("provider", "decider", "stt", "config"):
         serve.add_argument("--" + key)
+    serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
@@ -573,6 +598,8 @@ def cmd_serve(args):
     from .server import serve
 
     cfg = _config_from_args(args)
+    if getattr(args, "runs_dir", None):
+        cfg.log_sessions = True
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     print(f"brain listening on ws://{args.host}:{args.port}/v1/session "

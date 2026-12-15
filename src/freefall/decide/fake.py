@@ -38,4 +38,11 @@ class FakeDecider:
 
 
 def create(spec_rest: str, config) -> FakeDecider:
-    return FakeDecider()
+    """Offline benchmarks can set FREEFALL_FAKE_ANSWERS (JSON, question
+    name -> answer) and FREEFALL_FAKE_DECIDE_MS (simulated latency)."""
+    import json
+    import os
+
+    answers = json.loads(os.environ.get("FREEFALL_FAKE_ANSWERS") or "{}")
+    delay = float(os.environ.get("FREEFALL_FAKE_DECIDE_MS") or 0) / 1000
+    return FakeDecider(answers, delay_s=delay)

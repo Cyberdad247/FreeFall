@@ -1,11 +1,17 @@
 import CoreGraphics
 import Foundation
 
-/// Cheap change detection for screen frames: a 32 x 20 luma grid per frame;
-/// a frame counts as changed when any cell moves by more than `threshold`.
-/// Returns the changed region in frame pixels. Pure, unit tested.
+/// Cheap change detection for screen frames: a dense 256 x 160 luma sample
+/// grid per frame (one point every ~5 px of a 1280 px frame); a frame counts
+/// as changed when any point moves by more than `threshold`. Returns the
+/// changed region in frame pixels. Pure, unit tested.
+///
+/// The grid used to be 32 x 20 with four points per cell, which missed small
+/// changes such as a few typed characters or a label update. ScreenCaptureKit
+/// then stops delivering frames for the idle screen, so the brain planned and
+/// verified on a frame from before the action until something else moved.
 public struct FrameGate {
-    public static let cols = 32, rows = 20
+    public static let cols = 256, rows = 160
     public var threshold: Int
     public private(set) var last: [UInt8]?
 
@@ -15,19 +21,13 @@ public struct FrameGate {
     public static func grid(bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: cols * rows)
         let p = bytes.assumingMemoryBound(to: UInt8.self)
+        // Sample at cell centers so a cell's point is not always its first pixel.
+        let xs = (0..<cols).map { min(width - 1, ($0 * width + width / 2) / cols) * 4 }
         for r in 0..<rows {
+            let row = p + min(height - 1, (r * height + height / 2) / rows) * bytesPerRow
             for c in 0..<cols {
-                // average a 2x2 sample inside each cell
-                var sum = 0
-                for dy in 0..<2 {
-                    for dx in 0..<2 {
-                        let x = min(width - 1, (c * width / cols) + dx * max(1, width / cols / 2))
-                        let y = min(height - 1, (r * height / rows) + dy * max(1, height / rows / 2))
-                        let o = y * bytesPerRow + x * 4
-                        sum += (Int(p[o]) * 29 + Int(p[o + 1]) * 150 + Int(p[o + 2]) * 77) >> 8
-                    }
-                }
-                out[r * cols + c] = UInt8(sum / 4)
+                let o = xs[c]
+                out[r * cols + c] = UInt8((Int(row[o]) * 29 + Int(row[o + 1]) * 150 + Int(row[o + 2]) * 77) >> 8)
             }
         }
         return out

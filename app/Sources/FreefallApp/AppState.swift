@@ -68,6 +68,9 @@ final class AppState: ObservableObject {
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
     @Published var listening = false
+    @Published var live = false
+    @Published var liveDetail: String?
+    @Published var liveProvider: String { didSet { defaults.set(liveProvider, forKey: "liveProvider") } }
     /// One line about the brain: who runs it, or what went wrong, in plain words.
     @Published var brainNote: String?
     /// The first-run dry run: nil = not run, else what happened.
@@ -99,6 +102,7 @@ final class AppState: ObservableObject {
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         onboarded = d.bool(forKey: "onboarded")
+        liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         tasks = HistoryStore.load()
     }
@@ -186,6 +190,7 @@ final class AppState: ObservableObject {
         cfg.driveConsent = driveConsent
         cfg.capture.includeOwnWindows = letModelSeeFreefall
         overlay.setVisibleToCapture(letModelSeeFreefall)
+        cfg.speakLive = true
         let s = ClientSession(config: cfg, overlay: overlay)
         s.events.connected = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
@@ -193,12 +198,19 @@ final class AppState: ObservableObject {
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0) }
+            if self.live { s.startLive(provider: LiveProviders.forApp(self.liveProvider)) }  // a reconnect keeps Live on
         }
         s.events.disconnected = { [weak self, weak s] why in
             // A session we closed on purpose (reconnect, demo) reports late; ignore it.
             guard let self, let s, self.session === s else { return }
             self.status = .unreachable(why)
             self.failPending(why)
+            if self.live { self.endLive(notify: false) }
+        }
+        s.events.liveState = { [weak self, weak s] l in
+            guard let self, let s, self.session === s else { return }
+            self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "") · \(Int((l.fps ?? 1).rounded())) fps" }
+            if !l.on && self.live { self.endLive(notify: false) }
         }
         s.events.say = { [weak self] text in self?.demoSaid = text }
         s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
@@ -261,9 +273,43 @@ final class AppState: ObservableObject {
         session?.userStop()
     }
 
-    /// Push to talk: hold ⌃Space.
+    // MARK: - Live
+
+    /// Live on: the mic streams continuously to the live model, which watches
+    /// the screen and acts through the same safety gate and modes.
+    func setLive(_ on: Bool) {
+        if on == live { return }
+        if !on { endLive(notify: true); return }
+        if listening { stopListening() }
+        mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
+        mic.onChunk = { [weak self] c in
+            guard let self, self.live else { return }
+            self.audioSeq &+= 1
+            self.session?.sendAudio(c, seq: self.audioSeq)
+        }
+        do { try mic.start() } catch {
+            overlay.model.showError("Microphone unavailable")
+            return
+        }
+        live = true
+        liveDetail = "Starting"
+        if let session, status == .connected { session.startLive(provider: LiveProviders.forApp(liveProvider)) } else if status != .connecting { connect() }
+        overlay.model.set(state: .listening)
+    }
+
+    func endLive(notify: Bool) {
+        guard live else { return }
+        live = false
+        liveDetail = nil
+        mic.stop()
+        if notify { session?.stopLive() }
+        overlay.model.setMicLevel(0)
+        overlay.model.set(state: .idle)
+    }
+
+    /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
-        guard !listening else { return }
+        guard !listening, !live else { return }
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
@@ -282,7 +328,7 @@ final class AppState: ObservableObject {
     }
 
     func stopListening() {
-        guard listening else { return }
+        guard listening, !live else { return }
         mic.stop()
         listening = false
         session?.endAudio()
