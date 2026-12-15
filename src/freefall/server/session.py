@@ -431,8 +431,9 @@ class Session:
                 background=self.mode == "background",
             ),
         )
-        if self.state:
-            b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
+        state_hint = {k: v for k, v in self.state.items() if k != "drive_consent"}
+        if state_hint:
+            b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if guide and self.guide_history:
             b.hints.append("Earlier in this conversation (oldest first):\n" + "\n".join(
                 f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:]

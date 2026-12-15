@@ -184,6 +184,18 @@ def test_consent_confirmation_and_revocation():
     asyncio.run(run())
 
 
+def test_drive_consent_omitted_from_planner_hints():
+    async def run():
+        async with client() as (ws, s):
+            await send(ws, "client.state", drive_consent=False, frontmost_app="Notes")
+            await asyncio.sleep(0.05)
+            hints = "\n".join(s.brain(planning=False).hints)
+            assert "drive_consent" not in hints
+            assert "Notes" in hints
+
+    asyncio.run(run())
+
+
 def test_stale_replans(monkeypatch):
     planner = FakeProvider(script=["click 2 3\npress space\n", 'done "new"'])
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
