@@ -105,7 +105,11 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03
         # "y" while the prompt is still open.
         holder["monitor"].handle("key_down", 16, tagged=False)
         await asyncio.sleep(0.005)
-        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False))
+        # The key is pressed delay_s from now. The timer thread may run late on
+        # a slow machine, so the event carries its intended press time, as the
+        # monitor stamps a real key when the OS delivers it.
+        pressed = time.monotonic() + delay_s
+        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False, pressed))
         timers.append(timer)
         timer.start()
         return True

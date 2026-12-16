@@ -497,6 +497,43 @@ def test_live_ws_url_and_setup_payload():
     assert setup["tools"][0]["functionDeclarations"][0]["name"] == "act"
 
 
+@pytest.mark.parametrize("mode", ["planner", "unpaced", "live"])
+def test_live_paces_planner_images_before_the_prompt(mode):
+    clock = FakeClock(0.0)
+    provider = GeminiLiveProvider(api_key="k", clock=clock)
+    zoom = Frame(b"zoom", 64, 48, t=1.0)
+    prompt = "Image 2 shows inspect (0, 0, 16, 12)."
+    sent = []
+    ws = AsyncMock()
+    ws.send.side_effect = lambda raw: sent.append((clock(), json.loads(raw)))
+    ws.recv.side_effect = [json.dumps({"setupComplete": {}}), json.dumps({"serverContent": {"turnComplete": True}})]
+
+    async def frames():
+        yield FRAME_1440
+
+    async def run():
+        options = {}
+        if mode == "unpaced":
+            options["pace_images"] = False
+        elif mode == "live":
+            options["frames"] = frames()
+        async for _ in provider.stream([Message("user", prompt)], images=[FRAME_1280, zoom], **options):
+            pass
+
+    with (
+        patch("freefall.providers.gemini_live.connect") as connect,
+        patch("freefall.providers.gemini_live.asyncio.sleep", side_effect=clock.advance),
+    ):
+        connect.return_value.__aenter__.return_value = ws
+        asyncio.run(run())
+
+    expected = [(0.0, FRAME_1280.jpeg)]
+    if mode == "planner":
+        expected.append((1.0, zoom.jpeg))
+    assert [(t, base64.b64decode(m["realtimeInput"]["video"]["data"])) for t, m in sent[1:-1]] == expected
+    assert sent[-1][1]["clientContent"]["turns"][0]["parts"] == [{"text": prompt}]
+
+
 def test_live_stream_audio_frames_rate_limit_and_transcription():
     clock = FakeClock()
     audio_received: list[bytes] = []

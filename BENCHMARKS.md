@@ -17,6 +17,8 @@ Clocks, in ms from the end of speech (the last voiced audio of the recording):
 - **pointer**: the first feedback that shows where an action will land.
 - **action**: the first command that acts (click, type, press, scroll) was acknowledged by the client.
 - **answer**: the first written answer.
+- **done**: the task ended.
+- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for runs recorded before frames were counted.
 - **planner calls** per run, and **success**: the simulated app ended in the expected state.
 
 Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), `scroll` (an instant command), `find` (open the find bar), `click` (a pixel click that waits for the safety decision).
@@ -31,13 +33,13 @@ The code before the speed work.
 
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-baseline.json`](benchmarks/speed-baseline.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| search | 521 / 526 | 829 / 876 | 2036 / 2274 | 2058 / 2295 | - | 1.0 | 30/30 |
-| answer | 522 / 523 | 824 / 862 | - | - | 2112 / 2212 | 1.0 | 30/30 |
-| scroll | 542 / 546 | 853 / 889 | 853 / 889 | 875 / 910 | - | 0.0 | 30/30 |
-| find | 502 / 504 | 1222 / 1252 | - | - | - | 0.0 | 0/30 |
-| click | 502 / 503 | 805 / 842 | 2435 / 2621 | 2460 / 2643 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 521 / 526 | 829 / 876 | 2036 / 2274 | 2058 / 2295 | - | 3057 / 3288 | 1.0 | - | 30/30 |
+| answer | 522 / 523 | 824 / 862 | - | - | 2112 / 2212 | 2558 / 2659 | 1.0 | - | 30/30 |
+| scroll | 542 / 546 | 853 / 889 | 853 / 889 | 875 / 910 | - | 876 / 911 | 0.0 | - | 30/30 |
+| find | 502 / 504 | 1222 / 1252 | - | - | - | 1248 / 1275 | 0.0 | - | 0/30 |
+| click | 502 / 503 | 805 / 842 | 2435 / 2621 | 2460 / 2643 | - | 2988 / 3206 | 1.0 | - | 30/30 |
 
 ### Target shown while the safety check decides
 
@@ -45,13 +47,13 @@ A click's target is shown while the safety gate decides on it, instead of after.
 
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step2-target-feedback.json`](benchmarks/speed-step2-target-feedback.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 524 | 828 / 868 | 2038 / 2233 | 2058 / 2255 | - | 1.0 | 30/30 |
-| answer | 522 / 522 | 826 / 862 | - | - | 2114 / 2203 | 1.0 | 30/30 |
-| scroll | 542 / 547 | 855 / 888 | 855 / 888 | 877 / 910 | - | 0.0 | 30/30 |
-| find | 502 / 505 | 1224 / 1267 | - | - | - | 0.0 | 0/30 |
-| click | 502 / 504 | 807 / 841 | 2030 / 2213 | 2467 / 2637 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 524 | 828 / 868 | 2038 / 2233 | 2058 / 2255 | - | 3054 / 3243 | 1.0 | - | 30/30 |
+| answer | 522 / 522 | 826 / 862 | - | - | 2114 / 2203 | 2560 / 2656 | 1.0 | - | 30/30 |
+| scroll | 542 / 547 | 855 / 888 | 855 / 888 | 877 / 910 | - | 879 / 912 | 0.0 | - | 30/30 |
+| find | 502 / 505 | 1224 / 1267 | - | - | - | 1250 / 1295 | 0.0 | - | 0/30 |
+| click | 502 / 504 | 807 / 841 | 2030 / 2213 | 2467 / 2637 | - | 2985 / 3207 | 1.0 | - | 30/30 |
 
 - `click` pointer p50: 2435 ms before, 2030 ms now.
 - `click` action p50: 2460 ms before, 2467 ms now.
@@ -62,13 +64,13 @@ Find bar, back, forward, reload, new tab and undo run as one key press, with no 
 
 `.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step5-local-shortcuts.json`](benchmarks/speed-step5-local-shortcuts.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 526 | 830 / 865 | 2042 / 2231 | 2064 / 2253 | - | 1.0 | 30/30 |
-| answer | 522 / 523 | 823 / 860 | - | - | 2114 / 2201 | 1.0 | 30/30 |
-| scroll | 542 / 545 | 853 / 891 | 853 / 891 | 875 / 912 | - | 0.0 | 30/30 |
-| find | 502 / 504 | 817 / 849 | - | 838 / 871 | - | 0.0 | 30/30 |
-| click | 502 / 502 | 804 / 841 | 2433 / 2614 | 2455 / 2636 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 526 | 830 / 865 | 2042 / 2231 | 2064 / 2253 | - | 3057 / 3249 | 1.0 | - | 30/30 |
+| answer | 522 / 523 | 823 / 860 | - | - | 2114 / 2201 | 2562 / 2893 | 1.0 | - | 30/30 |
+| scroll | 542 / 545 | 853 / 891 | 853 / 891 | 875 / 912 | - | 876 / 913 | 0.0 | - | 30/30 |
+| find | 502 / 504 | 817 / 849 | - | 838 / 871 | - | 841 / 872 | 0.0 | - | 30/30 |
+| click | 502 / 502 | 804 / 841 | 2433 / 2614 | 2455 / 2636 | - | 2982 / 3205 | 1.0 | - | 30/30 |
 
 - `find` success: 0/30 before, 30/30 now.
 - `find` action p50: none before, 838 ms now.
@@ -79,9 +81,9 @@ Find, back, forward, reload and new tab run locally only in a known browser. The
 
 `.venv/bin/python scripts/bench_speed.py --scenario find`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-browser-only-shortcuts.json`](benchmarks/speed-browser-only-shortcuts.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| find | 501 / 503 | 806 / 845 | - | 2075 / 2227 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| find | 501 / 503 | 806 / 845 | - | 2075 / 2227 | - | 3979 / 4130 | 1.0 | - | 30/30 |
 
 - `find` success: 30/30 before, 30/30 now.
 - `find` action p50: 838 ms before, 2075 ms now.
@@ -96,13 +98,13 @@ The app-server starts on the first request.
 
 `.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-baseline.json`](benchmarks/speed-codex-baseline.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 523 | 824 / 863 | 2432 / 2532 | 2453 / 2554 | - | 1.0 | 30/30 |
-| answer | 522 / 523 | 824 / 860 | - | - | 2426 / 2461 | 1.0 | 30/30 |
-| scroll | 542 / 543 | 852 / 889 | 852 / 889 | 874 / 912 | - | 0.0 | 30/30 |
-| find | 502 / 503 | 1222 / 1252 | - | - | - | 0.0 | 0/30 |
-| click | 502 / 504 | 804 / 841 | 2806 / 2854 | 2828 / 2877 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 523 | 824 / 863 | 2432 / 2532 | 2453 / 2554 | - | 3290 / 3529 | 1.0 | - | 30/30 |
+| answer | 522 / 523 | 824 / 860 | - | - | 2426 / 2461 | 2876 / 2907 | 1.0 | - | 30/30 |
+| scroll | 542 / 543 | 852 / 889 | 852 / 889 | 874 / 912 | - | 876 / 915 | 0.0 | - | 30/30 |
+| find | 502 / 503 | 1222 / 1252 | - | - | - | 1244 / 1274 | 0.0 | - | 0/30 |
+| click | 502 / 504 | 804 / 841 | 2806 / 2854 | 2828 / 2877 | - | 3401 / 3443 | 1.0 | - | 30/30 |
 
 ### App-server started when the session opens
 
@@ -110,17 +112,85 @@ The app-server starts while you are still talking, so the first request does not
 
 `.venv/bin/python scripts/bench_speed.py --planner codex-stub --codex-start-ms 1500`: 30 runs per scenario, seed 1; speech to text 300 ms, Codex stand-in, app-server start 1500 ms, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-codex-step3-warm-provider.json`](benchmarks/speed-codex-step3-warm-provider.json).
 
-| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | planner calls | success |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| search | 522 / 522 | 826 / 865 | 896 / 1025 | 917 / 1047 | - | 1.0 | 30/30 |
-| answer | 522 / 523 | 822 / 862 | - | - | 884 / 928 | 1.0 | 30/30 |
-| scroll | 542 / 542 | 853 / 888 | 853 / 889 | 875 / 911 | - | 0.0 | 30/30 |
-| find | 502 / 504 | 1220 / 1252 | - | - | - | 0.0 | 0/30 |
-| click | 502 / 503 | 808 / 839 | 1275 / 1324 | 1296 / 1346 | - | 1.0 | 30/30 |
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 522 | 826 / 865 | 896 / 1025 | 917 / 1047 | - | 1888 / 2018 | 1.0 | - | 30/30 |
+| answer | 522 / 523 | 822 / 862 | - | - | 884 / 928 | 1330 / 1374 | 1.0 | - | 30/30 |
+| scroll | 542 / 542 | 853 / 888 | 853 / 889 | 875 / 911 | - | 876 / 912 | 0.0 | - | 30/30 |
+| find | 502 / 504 | 1220 / 1252 | - | - | - | 1244 / 1276 | 0.0 | - | 0/30 |
+| click | 502 / 503 | 808 / 839 | 1275 / 1324 | 1296 / 1346 | - | 1874 / 1915 | 1.0 | - | 30/30 |
 
 - `search` action p50: 2453 ms before, 917 ms now.
 - `answer` answer p50: 2426 ms before, 884 ms now.
 - `click` action p50: 2828 ms before, 1296 ms now.
+
+## Frames to the model on a busy screen
+
+While the planner writes, the brain checks whether a screen change made its plan stale, by asking the safety decider about the new frame. A video, a ticker or an animated ad changes the screen all the time. These runs add an animated banner to the simulated app; the quiet runs check that nothing else moved. Frames to model counts the screenshots handed to any model call per run.
+
+### Busy screen, before
+
+Every screen change during a turn sends its frame to the decider.
+
+`.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-15. Raw: [`speed-step9-before-busy.json`](benchmarks/speed-step9-before-busy.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 532 | 832 / 865 | 2060 / 2232 | 2082 / 2254 | - | 3064 / 3265 | 1.0 | 6.8 | 30/30 |
+| answer | 522 / 523 | 822 / 861 | - | - | 2113 / 2233 | 2560 / 2681 | 1.0 | 4.9 | 30/30 |
+| scroll | 541 / 551 | 856 / 896 | 856 / 896 | 878 / 923 | - | 878 / 930 | 0.0 | 0.0 | 30/30 |
+| find | 502 / 503 | 1220 / 1250 | - | - | - | 1244 / 1273 | 0.0 | 1.0 | 0/30 |
+| click | 502 / 506 | 806 / 844 | 2438 / 2621 | 2460 / 2643 | - | 2983 / 3207 | 1.0 | 7.7 | 30/30 |
+
+### Busy screen, after
+
+A change inside an area that was already changing, with the element table unchanged, sends no frame. A change in a new area still sends its frame.
+
+`.venv/bin/python scripts/bench_speed.py --busy-screen`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame; an animated banner changes every 250 ms. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after-busy.json`](benchmarks/speed-step9-after-busy.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 525 | 832 / 866 | 2044 / 2257 | 2066 / 2282 | - | 3056 / 3270 | 1.0 | 5.4 | 30/30 |
+| answer | 522 / 523 | 823 / 867 | - | - | 2114 / 2241 | 2563 / 2698 | 1.0 | 3.0 | 30/30 |
+| scroll | 541 / 547 | 858 / 909 | 858 / 909 | 880 / 931 | - | 882 / 949 | 0.0 | 0.0 | 30/30 |
+| find | 501 / 504 | 818 / 850 | - | 2086 / 2227 | - | 2564 / 2830 | 1.0 | 4.0 | 30/30 |
+| click | 501 / 503 | 804 / 843 | 2029 / 2209 | 2452 / 2635 | - | 2981 / 3194 | 1.0 | 5.0 | 30/30 |
+
+- `search` frames to model per run: 6.8 before, 5.4 now.
+- `answer` frames to model per run: 4.9 before, 3.0 now.
+- `click` frames to model per run: 7.7 before, 5.0 now.
+- `search` done p50: 3064 ms before, 3056 ms now.
+
+### Quiet screen, before
+
+The busy-screen baseline without the banner.
+
+`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-before.json`](benchmarks/speed-step9-before.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 521 / 525 | 832 / 868 | 2036 / 2230 | 2056 / 2274 | - | 3044 / 3258 | 1.0 | 4.0 | 30/30 |
+| answer | 521 / 525 | 822 / 859 | - | - | 2107 / 2211 | 2556 / 2663 | 1.0 | 2.0 | 30/30 |
+| scroll | 541 / 542 | 852 / 887 | 852 / 887 | 875 / 910 | - | 877 / 911 | 0.0 | 0.0 | 30/30 |
+| find | 501 / 502 | 1220 / 1252 | - | - | - | 1244 / 1276 | 0.0 | 1.0 | 0/30 |
+| click | 501 / 504 | 806 / 840 | 2429 / 2619 | 2450 / 2644 | - | 2984 / 3209 | 1.0 | 4.0 | 30/30 |
+
+### Quiet screen, after
+
+The busy-screen code after the change, without the banner.
+
+`.venv/bin/python scripts/bench_speed.py`: 30 runs per scenario, seed 1; speech to text 300 ms, model 1200 ms to first token, safety decision 400 ms, jitter ±15%; the simulated app acknowledges in 20 ms, sends a frame 150 ms after a change and its element table 100 ms after each frame. Apple M1 Pro, Darwin 25.6.0, Python 3.11.11, 2026-12-16. Raw: [`speed-step9-after.json`](benchmarks/speed-step9-after.json).
+
+| scenario | endpoint p50 / p95 | feedback p50 / p95 | pointer p50 / p95 | action p50 / p95 | answer p50 / p95 | done p50 / p95 | planner calls | frames to model | success |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| search | 522 / 523 | 827 / 865 | 2036 / 2232 | 2058 / 2254 | - | 3052 / 3234 | 1.0 | 4.0 | 30/30 |
+| answer | 522 / 523 | 824 / 863 | - | - | 2120 / 2217 | 2567 / 2670 | 1.0 | 2.0 | 30/30 |
+| scroll | 542 / 543 | 854 / 889 | 854 / 889 | 878 / 911 | - | 878 / 912 | 0.0 | 0.0 | 30/30 |
+| find | 502 / 503 | 816 / 849 | - | 2088 / 2230 | - | 3998 / 4135 | 1.0 | 3.0 | 30/30 |
+| click | 502 / 505 | 808 / 840 | 2031 / 2214 | 2454 / 2638 | - | 2978 / 3195 | 1.0 | 4.0 | 30/30 |
+
+- `search` frames to model per run: 4.0 before, 4.0 now.
+- `search` done p50: 3044 ms before, 3052 ms now.
 
 ## End of speech
 

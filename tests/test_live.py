@@ -20,6 +20,7 @@ from freefall.live.fake import FakeLiveBackend
 from freefall.live.gemini import GeminiLiveBackend, usage_from
 from freefall.live.openai import OpenAIRealtimeBackend
 from freefall.live.openai import usage_from as oa_usage
+from freefall.live.qwen import QwenOmniBackend
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -189,6 +190,40 @@ def test_openai_session_update_has_tools_and_vad():
     assert b.prefers_crops and b.max_fps <= 1
 
 
+def test_openai_dispatches_only_completed_function_calls():
+    def call(call_id, status):
+        fields = dict(call_id=call_id, name="say", arguments='{"text":"hello"}')
+        yield dict(type="response.function_call_arguments.done", **fields)
+        yield dict(type="response.output_item.done", item=dict(type="function_call", status=status, **fields))
+
+    messages = [
+        *call("c1", "completed"),
+        *call("c2", "incomplete"),
+        dict(type="response.done", response=dict(status="cancelled")),
+        *call("c3", "completed"),
+        dict(type="response.done", response=dict(status="completed")),
+    ]
+
+    async def run():
+        b = OpenAIRealtimeBackend(api_key="k")
+        b._ws = Mock(recv=AsyncMock(side_effect=map(json.dumps, messages)))
+        events = b.events()
+        assert await anext(events) == LiveEvent("tool_call", call_id="c1", name="say", args={"text": "hello"})
+        assert await anext(events) == LiveEvent("interrupted")
+        assert await anext(events) == LiveEvent("turn_complete")
+        assert await anext(events) == LiveEvent("tool_call", call_id="c3", name="say", args={"text": "hello"})
+        assert await anext(events) == LiveEvent("turn_complete")
+
+    asyncio.run(run())
+
+
+def test_qwen_dispatches_on_arguments_done():
+    b = QwenOmniBackend(api_key="k")
+    call = dict(type="response.function_call_arguments.done", call_id="c1", name="say", arguments='{"text":"hi"}')
+    b._ws = Mock(recv=AsyncMock(side_effect=[json.dumps(call)]))
+    assert asyncio.run(anext(b.events())) == LiveEvent("tool_call", call_id="c1", name="say", args={"text": "hi"})
+
+
 @pytest.mark.parametrize(("limit", "expected"), [(1, "FFFFF"), (2, "FCFFC"), (3, "FCCFC")])
 def test_openai_crops_keep_a_full_screen_in_context(limit, expected):
     from freefall.live.agent import LiveAgent
@@ -318,6 +353,33 @@ def test_live_wakes_on_a_matching_table_but_uses_fresh_coordinates(monkeypatch, 
     asyncio.run(run())
 
 
+def test_live_start_keeps_a_command_started_during_connect(monkeypatch):
+    async def run():
+        s, _ = local_session()
+        s.local = False
+        pending = asyncio.Event()
+
+        async def emit(kind, **data):
+            if kind == "computer.commands":
+                pending.set()
+
+        s.emit = emit
+        monkeypatch.setattr(FakeLiveBackend, "connect", lambda *_: asyncio.wait_for(pending.wait(), 2))
+        action = asyncio.create_task(s.call("act", lines=["hold shift"]))
+        try:
+            await s.live_start()
+            assert s.live is not None and s.status == "Working"
+            assert s.held == {"shift"}
+            s.resolve(s.cmd_id, {"ok": True})
+            assert "(ok" in (await asyncio.wait_for(action, 2))[-1]
+            assert s.status == "Listening" and not s.held
+        finally:
+            await s.close()
+            await asyncio.gather(action, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_provider_disconnect_releases_live_session_for_restart():
     async def run():
         s, _ = local_session()
@@ -341,6 +403,48 @@ def test_provider_disconnect_releases_live_session_for_restart():
             await s.live_stop()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("text", ["draft notes", "scroll down"])
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_live_close_finishes_cancelled_delegate(monkeypatch, text, disconnect):
+    from freefall.providers.fake import FakeProvider
+
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script="wait 100\n"))
+
+    async def run():
+        s, _ = local_session()
+        sent = asyncio.Event()
+        states = []
+
+        async def emit(kind, **data):
+            if kind == "computer.commands":
+                sent.set()  # Leave the command waiting for its acknowledgement.
+            elif kind == "task.updated":
+                states.append(data["state"])
+
+        s.local = False
+        s.emit = emit
+        s.ws = object()  # publish_tasks sends only to a connected client
+        try:
+            await s.live_start()
+            agent = s.live
+            await agent.tool_task("delegate", text)
+            await sent.wait()
+            if disconnect:
+                await agent.backend.q.put(LiveEvent("closed"))
+                await agent.loops[0]
+            else:
+                await s.live_stop()
+            await asyncio.wait({s.job})
+            assert s.job.cancelled() and s.tasks.active() is None
+            assert states == ["active", "stopped"]
+            assert s.current is None and not s.turn_busy() and not s.pending
+            assert s.status == "Listening"
+        finally:
+            await s.close()
+
+    asyncio.run(asyncio.wait_for(run(), 2))
 
 
 def test_live_ignores_unchanged_and_unrelated_tables(monkeypatch):

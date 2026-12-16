@@ -107,12 +107,15 @@ def frame():
         ("macos", "press cmd+return"),
         ("windows", "press ctrl+return"),
         ("windows", "press alt+s"),
+        # Linux uses the same send shortcuts as Windows.
+        ("linux", "press ctrl+enter"),
+        ("linux", "press alt+s"),
     ],
 )
 def test_sending_the_draft_still_asks(platform, line, monkeypatch):
     # A mail draft opened by `open "mailto:..."` is sent with Mail's
     # Cmd+Shift+D or Cmd+Return on a Mac, and with Outlook's Ctrl+Enter or
-    # Alt+S on Windows: the gate asks for each, whatever the score.
+    # Alt+S on Windows and Linux: the gate asks for each, whatever the score.
     as_brain_host(monkeypatch, platform)
     gate = SafetyGate(platform=platform)
     verdict = asyncio.run(gate.check(parse_line(line), frame(), "Task: email Sam the notes"))

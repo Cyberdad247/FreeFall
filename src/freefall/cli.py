@@ -705,10 +705,11 @@ def watch_user_input(brain, executor, loop):
     would include)."""
     executor.user_event_count = lambda: brain.takeovers
 
-    def on_user_input(kind, keycode=None):
-        # Stamped here, on the monitor's thread, when the key is pressed: the
-        # loop may be busy and handle it much later (Brain._answers_prompt).
-        loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode, time.monotonic())
+    def on_user_input(kind, keycode=None, at=None):
+        # `at`: when the monitor saw the key (UserInputMonitor.handle), else
+        # now, on the monitor's thread. The loop may be busy and handle it
+        # much later (Brain._answers_prompt).
+        loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode, time.monotonic() if at is None else at)
 
     return on_user_input
 
@@ -943,6 +944,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
+    from .audio.early import early_enabled
 
     try:
         stt = make_stt(cfg.stt, cfg)
@@ -968,7 +970,14 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         out(f"voice final: {text!r}")
         brain.add_utterance(text)
 
-    pipe = VoicePipeline(stt, decider, partial_every_s=cfg.partial_every_s, on_intent=on_intent, on_final=on_final)
+    pipe = VoicePipeline(
+        stt,
+        decider,
+        partial_every_s=cfg.partial_every_s,
+        on_intent=on_intent,
+        on_final=on_final,
+        early=early_enabled(cfg),
+    )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
 

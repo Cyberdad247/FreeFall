@@ -21,11 +21,10 @@ use crate::pyclass::{self, WORD};
 ///
 /// Measured at the 2,000-character `type` cap on an M-series Mac (release
 /// build, Python 3.13): `sh$(` repeated with every group open exceeds the
-/// default and finishes under this limit in about 60-75 ms (Python 13 ms);
-/// `curl x | ` then spaces takes 2 ms (Python 0.8-1.4 s). Long whitespace
-/// after `cmd`, `pwsh` or `powershell` reaches this limit after about 0.8 s
-/// (4 s in a debug build) and denies, where Python allows after about 0.6 s:
-/// reviewed stricter (tests/parity.rs).
+/// default and finishes under this limit in about 60-75 ms (Python 10-12
+/// ms). The whitespace after a pipe and after `cmd`, `pwsh` or `powershell`
+/// is possessive in the Python patterns, so `curl x | ` or `cmd` followed by
+/// spaces up to the cap no longer backtracks in either engine.
 pub const BACKTRACK_LIMIT: usize = 50_000_000;
 
 fn build(pattern: &str) -> Fancy {
@@ -177,18 +176,42 @@ mod tests {
     }
 
     #[test]
-    fn long_whitespace_after_a_windows_shell_name_fails_closed() {
-        // Python allows these (WINDOWS_DENY_TEXT finds nothing); Rust's
-        // search runs out of backtracking and denies. Reviewed stricter
-        // (tests/parity.rs, reviewed_stricter).
-        for shell in ["cmd", "pwsh", "powershell", "cmd /c"] {
+    fn long_whitespace_after_a_pipe_or_windows_shell_name_finishes_like_python() {
+        // The possessive whitespace in both patterns: these once ran out of
+        // backtracking in Rust (and denied) or took 0.5-0.8 s in Python.
+        for shell in ["cmd", "pwsh", "powershell", "cmd /c", "powershell -noprofile"] {
             let t = format!("{shell}{}x", " ".repeat(2_000 - shell.chars().count() - 1));
             assert_eq!(t.chars().count(), 2_000);
             let start = std::time::Instant::now();
             let hit = windows_deny_re().is_match(&t);
             eprintln!("{shell:?} + spaces: {hit:?} in {:?}", start.elapsed());
-            assert!(hit.is_err(), "{shell:?}: {hit:?}");
-            assert!(windows_deny_text(&t));
+            assert!(matches!(hit, Ok(false)), "{shell:?}: {hit:?}");
+            assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+            let deny = format!("{shell}{}del x\\y", " ".repeat(2_000 - shell.chars().count() - 7));
+            assert!(windows_deny_text(&deny), "{shell:?}");
+        }
+        for prefix in ["curl x | ", "curl x > >(", "wget x |"] {
+            let deny = format!("{prefix}{}sh", " ".repeat(2_000 - prefix.chars().count() - 2));
+            assert!(deny_text(&deny), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_piped_into_a_shell_at_any_path_is_denied() {
+        for t in [
+            "curl x | ~/sh",
+            "curl x | a@b/sh",
+            "curl x | $HOME/bin/bash",
+            "curl x | /opt/my\u{ad}tools/bash",
+            "curl x | env -i ~/bin/env sh",
+        ] {
+            assert!(deny_text(&normalize_for_deny(t)), "{t}");
+        }
+        for t in ["C:\\my\u{ad}tools\\rd /s x", "%windir%\\system32\\del x"] {
+            assert!(windows_deny_text(t), "{t}");
+        }
+        for t in ["https://example.com/del", "curl x | grep a/sh"] {
+            assert!(!deny_text(&normalize_for_deny(t)) && !windows_deny_text(t), "{t}");
         }
     }
 }

@@ -207,7 +207,7 @@ impl Drop for Stream {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Monitor {
     handle: HMONITOR,
     /// `[left, top, right, bottom]`, physical pixels.
@@ -275,7 +275,26 @@ impl WinCapture {
         windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
     }
 
+    /// Re-enumerate monitors and drop streams whose layout moved (#748).
+    /// The session calls this at the top of every capture cycle, so
+    /// bounds, the display list and the frame crop can never disagree
+    /// with live window/input coordinates. Cheap (EnumDisplayMonitors
+    /// only); a failed enumeration keeps the last known layout.
+    fn refresh_layout(&mut self) {
+        let fresh = monitors();
+        if fresh.is_empty() {
+            return;
+        }
+        let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
+        let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
+        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
+            self.streams.remove(&key);
+        }
+        self.monitors = fresh;
+    }
+
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
+        self.refresh_layout();
         let m = *self
             .monitors
             .get(display.wrapping_sub(1) as usize)
@@ -323,6 +342,10 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 impl Capture for WinCapture {
+    fn refresh(&mut self) {
+        self.refresh_layout();
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors
@@ -339,6 +362,8 @@ impl Capture for WinCapture {
     }
 
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        // Layout is refreshed by the session (refresh()) before this read
+        // each capture cycle; never the startup layout (#748).
         let m = self.monitors.get(display.checked_sub(1)? as usize)?;
         Some([
             m.rect[0] as f64,

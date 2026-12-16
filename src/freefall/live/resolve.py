@@ -301,7 +301,8 @@ class Resolver:
             options=options,
         )
         try:
-            answers = await asyncio.wait_for(self.chooser.decide([q]), 6)
+            async with asyncio.timeout(6):
+                answers = await self.chooser.decide([q])
         except Exception:
             return None
         a = answers[0] if answers else None
@@ -355,7 +356,8 @@ class Resolver:
         frame = self.frame()
         if self.grounder is not None and frame is not None:
             try:
-                pt = await asyncio.wait_for(self.grounder.locate(target, frame), 15)
+                async with asyncio.timeout(15):
+                    pt = await self.grounder.locate(target, frame)
             except Exception:
                 pt = None
             if pt:

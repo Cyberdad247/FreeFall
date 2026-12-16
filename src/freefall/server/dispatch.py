@@ -14,7 +14,8 @@ from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
-from ..safety.gate import MODIFIER_KEYS, SafetyGate
+from ..act.keys import normalize_key
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -76,6 +77,16 @@ def stale(cmd, frame, latest, now):
     return pixels(frame) != pixels(latest)
 
 
+def _reported_name(name: str) -> str:
+    """A client's held-key name as the gate names it: mouse_left -> mouse,
+    ctrl -> control, alt -> option, win -> cmd, rightctrl -> control. A name
+    normalize_key does not know stays as sent, lowercased."""
+    k = name.strip().lower()
+    if k.startswith("mouse"):
+        return "mouse"
+    return _unside(normalize_key(k) or k)
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -101,12 +112,15 @@ class WireGate(SafetyGate):
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
-        gate names them (mouse_left is the mouse). A report the gate cannot
-        read counts as every modifier held."""
+        gate names them (mouse_left is the mouse). The Windows and Linux
+        clients send ctrl, alt and win, the gate's rules say control, option
+        and cmd, so each name goes through normalize_key and loses its side
+        (rightctrl is control). A report the gate cannot read counts as every
+        modifier held."""
         names = self.s.state.get("held") or []
         if not isinstance(names, list) or not all(isinstance(k, str) for k in names):
             return set(MODIFIER_KEYS)
-        return {"mouse" if k.startswith("mouse") else k for k in names}
+        return {_reported_name(k) for k in names}
 
     # The gate's own held set holds only keys it approved; the client
     # reports what is really down. After a desync (a reconnect with cmd
@@ -305,6 +319,9 @@ RECOVERY_HINTS = {
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
     "off_target_element": "that element is not in the app you are working in. Use the elements listed this turn.",
+    "background_focus": "focusing that element would bring its app to the front, which Background mode never "
+    "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
+    "and ask the user to switch to Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it

@@ -238,7 +238,8 @@ class ElementStore:
                 break
             self._changed.clear()
             try:
-                await asyncio.wait_for(self._changed.wait(), left)
+                async with asyncio.timeout(left):  # not wait_for: see tests/test_no_wait_for.py
+                    await self._changed.wait()
             except TimeoutError:
                 break
         return self.for_frame(width, height)

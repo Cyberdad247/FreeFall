@@ -156,6 +156,7 @@ public final class ClientSession {
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
+    var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
 
@@ -659,6 +660,7 @@ public final class ClientSession {
         case EventType.sessionCreated:
             if let c = try? env.payload(SessionCreated.self) {
                 sessionID = c.session
+                seenCmds.reset()  // a new session numbers its commands from 1 again
                 events.connected(c)
             }
         case EventType.labelUpdated:
@@ -676,7 +678,14 @@ public final class ClientSession {
         case EventType.commands:
             guard !takeoverPending else { return }  // old commands may still be in flight
             if let c = try? env.payload(CommandsEvent.self) {
-                queue += c.cmds.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
+                // A command delivered again never runs twice; the brain
+                // already has (or will get) the first run's result.
+                let fresh = c.cmds.filter { cmd in
+                    if seenCmds.take(cmd.cmd_id) { return true }
+                    events.log("cmd \(cmd.cmd_id): delivered again, not run")
+                    return false
+                }
+                queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
             }
         case EventType.safetyStarted, EventType.safetyFinished:

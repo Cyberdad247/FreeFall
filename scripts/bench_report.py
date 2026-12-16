@@ -31,6 +31,7 @@ NAMES = {
     "pointer_ms": "pointer",
     "action_ms": "action",
     "answer_ms": "answer",
+    "done_ms": "done",
 }
 
 
@@ -98,6 +99,41 @@ SECTIONS = (
         ),
     ),
     Section(
+        "Frames to the model on a busy screen",
+        "While the planner writes, the brain checks whether a screen change made its plan stale, by asking the "
+        "safety decider about the new frame. A video, a ticker or an animated ad changes the screen all the time. "
+        "These runs add an animated banner to the simulated app; the quiet runs check that nothing else moved. "
+        "Frames to model counts the screenshots handed to any model call per run.",
+        (
+            Step(
+                "speed-step9-before-busy",
+                "Busy screen, before",
+                "Every screen change during a turn sends its frame to the decider.",
+            ),
+            Step(
+                "speed-step9-after-busy",
+                "Busy screen, after",
+                "A change inside an area that was already changing, with the element table unchanged, sends no "
+                "frame. A change in a new area still sends its frame.",
+                vs="speed-step9-before-busy",
+                watch=(
+                    ("search", "model_frames"),
+                    ("answer", "model_frames"),
+                    ("click", "model_frames"),
+                    ("search", "done_ms"),
+                ),
+            ),
+            Step("speed-step9-before", "Quiet screen, before", "The busy-screen baseline without the banner."),
+            Step(
+                "speed-step9-after",
+                "Quiet screen, after",
+                "The busy-screen code after the change, without the banner.",
+                vs="speed-step9-before",
+                watch=(("search", "model_frames"), ("search", "done_ms")),
+            ),
+        ),
+    ),
+    Section(
         "End of speech",
         "Only the energy endpoint (the hands-free path), no brain: every fixture recording plus two harder cases, "
         "fed in the app's chunk size with seeded room noise and a tail of silence. `pause` has a pause inside the "
@@ -129,6 +165,10 @@ def command(args: dict) -> str:
         parts.append("--replay")
     if args.get("planner") == "codex-stub":
         parts.append(f"--planner codex-stub --codex-start-ms {args['codex_start_ms']:.0f}")
+    if args.get("busy_screen"):
+        parts.append("--busy-screen")
+        if args.get("busy_ms", 250) != 250:
+            parts.append(f"--busy-ms {args['busy_ms']:.0f}")
     if args.get("scenario", "all") != "all":
         parts.append(f"--scenario {args['scenario']}")
     if args.get("runs", 30) != 30:
@@ -156,6 +196,8 @@ def settings(data: dict) -> str:
             f"sends a frame {a['render_ms']:.0f} ms after a change and its element table {a['ax_ms']:.0f} ms "
             "after each frame"
         )
+        if a.get("busy_screen"):
+            line += f"; an animated banner changes every {a['busy_ms']:.0f} ms"
     return f"{line}. {data['machine']}, {data['date']}."
 
 
@@ -176,6 +218,10 @@ def changes(step: Step, data: dict, before: dict) -> list[str]:
         if key in ("ok", "no_end", "cut_off"):
             label = {"ok": "success", "no_end": "no end", "cut_off": "cut off early"}[key]
             out.append(f"- `{name}` {label}: {_count(old, key)} before, {_count(new, key)} now.")
+            continue
+        if key == "model_frames":  # a mean per run, as in the table
+            a, b = (sum(r.get(key, 0) for r in rs) / max(1, len(rs)) for rs in (old, new))
+            out.append(f"- `{name}` frames to model per run: {a:.1f} before, {b:.1f} now.")
             continue
         a, b = _p50(old, key), _p50(new, key)
         fmt = lambda v: "none" if v is None else f"{v:.0f} ms"  # noqa: E731
@@ -209,6 +255,9 @@ def render(runs_dir: Path = RUNS) -> str:
         "- **pointer**: the first feedback that shows where an action will land.",
         "- **action**: the first command that acts (click, type, press, scroll) was acknowledged by the client.",
         "- **answer**: the first written answer.",
+        "- **done**: the task ended.",
+        "- **frames to model** per run: the screenshots handed to any model call (planner and decider); `-` for "
+        "runs recorded before frames were counted.",
         "- **planner calls** per run, and **success**: the simulated app ended in the expected state.",
         "",
         "Scenarios: `search` (type into a field, press a button, by element), `answer` (read the screen and answer), "

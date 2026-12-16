@@ -55,6 +55,8 @@ def args(tmp_path, **kw):
         scratch=str(tmp_path),
         planner="fake",
         codex_start_ms=0,
+        busy_screen=False,
+        busy_ms=250,
     )
     base.update(kw)
     return SimpleNamespace(**base)
@@ -87,15 +89,31 @@ def test_replay_covers_every_fixture_a_fan_and_a_cough(bench, tmp_path):
 def test_table_reports_p50_p95_and_success(bench):
     runs = [
         dict(
-            endpoint_ms=500, feedback_ms=800, pointer_ms=None, action_ms=None, answer_ms=2000, planner_turns=1, ok=True
+            endpoint_ms=500,
+            feedback_ms=800,
+            pointer_ms=None,
+            action_ms=None,
+            answer_ms=2000,
+            done_ms=2400,
+            planner_turns=1,
+            model_frames=3,
+            ok=True,
         ),
         dict(
-            endpoint_ms=520, feedback_ms=820, pointer_ms=None, action_ms=None, answer_ms=None, planner_turns=1, ok=False
+            endpoint_ms=520,
+            feedback_ms=820,
+            pointer_ms=None,
+            action_ms=None,
+            answer_ms=None,
+            done_ms=2600,
+            planner_turns=1,
+            model_frames=2,
+            ok=False,
         ),
     ]
     out = bench.table({"answer": runs})
     row = out.splitlines()[-1]
-    assert row == "| answer | 510 / 519 | 810 / 819 | - | - | 2000 / 2000 | 1.0 | 1/2 |"
+    assert row == "| answer | 510 / 519 | 810 / 819 | - | - | 2000 / 2000 | 2500 / 2590 | 1.0 | 2.5 | 1/2 |"
 
 
 def test_trace_runs_offline_through_the_real_wire(bench, tmp_path, monkeypatch):
@@ -138,3 +156,23 @@ def test_codex_stub_planner_runs_a_task_with_its_start_up_delay(bench, tmp_path,
     (run,) = asyncio.run(bench.main_async(a))["search"]
     assert run["ok"] and run["planner_turns"] == 1, run
     assert run["action_ms"] > run["endpoint_ms"]
+
+
+def test_a_busy_screen_counts_frames_and_skips_uploads_the_table_answers(bench, tmp_path, monkeypatch):
+    """--busy-screen: the banner changes the screen while the planner writes.
+    Frames to the model are counted, the element table answers the stale-plan
+    check, and the counting is undone afterwards."""
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    from freefall.decide.fake import FakeDecider
+    from freefall.providers.fake import FakeProvider
+    from freefall.server import dispatch, session
+
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
+    monkeypatch.setattr(session, "make_stt", session.make_stt)
+    stream, decide = FakeProvider.stream, FakeDecider.decide
+    a = args(tmp_path, scenario="answer", busy_screen=True, busy_ms=60, ttft_ms=600)
+    r = asyncio.run(bench.main_async(a))["answer"][0]
+    assert r["ok"], r
+    assert r["planner_frames"] >= 1 and r["model_frames"] == r["planner_frames"] + r["decider_frames"]
+    assert r["replans_skipped"] >= 1, r
+    assert FakeProvider.stream is stream and FakeDecider.decide is decide

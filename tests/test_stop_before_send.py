@@ -244,19 +244,23 @@ def test_the_kill_switch_or_a_mouse_takeover_during_the_prompt_still_skips(reaso
     assert ks.stopped if stop else brain.interrupted.is_set()
 
 
+@pytest.mark.parametrize("clock", ["fine", "windows"])
 @pytest.mark.parametrize("keycode", sorted(RETURN_KEYCODES))
-def test_the_return_that_lands_just_after_the_prompt_closes_is_absorbed(keycode):
+def test_the_return_that_lands_just_after_the_prompt_closes_is_absorbed(keycode, clock, monkeypatch):
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
     # The monitor's callback for the Return that answered can run after the
     # prompt returned: a moment later it is still the answer. Past the grace
     # (and with no prompt at all) it is a takeover again.
+    # Each key carries the time it was pressed (`at`, as the CLI monitor
+    # stamps it), so how long the run takes to get here does not matter.
     holder = {}
     brain, gate, sink, _ = build(risk=4, confirm=answer_with(holder))
     holder["brain"] = brain
     dispatch(brain, "click 10 10")
-    brain.interrupt("user key_down", keycode)
+    brain.interrupt("user key_down", keycode, at=brain._answered_t + ANSWER_GRACE_S / 2)
     assert not brain.interrupted.is_set() and brain.takeovers == 0
-    brain._answered_t -= ANSWER_GRACE_S
-    brain.interrupt("user key_down", keycode)
+    brain.interrupt("user key_down", keycode, at=brain._answered_t + 2 * ANSWER_GRACE_S)
     assert brain.interrupted.is_set() and brain.takeovers == 1
     fresh, *_ = build()
     fresh.interrupt("user key_down", keycode)
@@ -297,6 +301,26 @@ def test_a_key_is_judged_by_when_it_was_pressed_not_when_the_loop_handles_it(clo
     brain.interrupt("user key_down", min(RETURN_KEYCODES), at=answered + 0.02)  # its late Return
     assert not brain.interrupted.is_set() and brain.takeovers == 0
     brain.interrupt("user key_down", 16, at=before)  # pressed before the prompt opened
+    assert brain.interrupted.is_set() and brain.takeovers == 1
+
+
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_key_pressed_before_the_prompt_opened_is_a_takeover_even_while_it_is_open(clock, monkeypatch):
+    # The loop is busy and handles a key pressed before the confirmation
+    # opened only once the prompt is up: it was not the answer.
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
+    holder = {}
+    before = time.monotonic() - 1.0
+
+    async def confirm(cmd, verdict):
+        holder["brain"].interrupt("user key_down", 0, at=before)
+        holder["brain"].interrupt("user key_down", 16)  # "y", pressed now: the answer
+        return True
+
+    brain, gate, sink, _ = build(risk=4, confirm=confirm)
+    holder["brain"] = brain
+    dispatch(brain, "click 10 10")
     assert brain.interrupted.is_set() and brain.takeovers == 1
 
 

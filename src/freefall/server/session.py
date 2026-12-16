@@ -10,7 +10,7 @@ import unicodedata
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import BytesIO
 
 from PIL import Image
@@ -18,6 +18,7 @@ from PIL import Image
 from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError, is_local
+from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
@@ -244,6 +245,10 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        # Transcribes push to talk in the pause before the keys are released
+        # (audio/early.py); one per recording, handed to listen() at the end.
+        # It only transcribes: nothing is planned or run before the release.
+        self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -334,7 +339,8 @@ class Session:
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
             await self.emit(kind, **data)
-            return await asyncio.wait_for(future, timeout)
+            async with asyncio.timeout(timeout):
+                return await future
         except TimeoutError:
             return None
         finally:
@@ -436,17 +442,18 @@ class Session:
             return
         if kind == 2:
             if len(payload) % 2:
-                self.audio.clear()
+                self.drop_audio()
                 raise ValueError("invalid PCM16")
             if self.audio_overflow:
                 return  # past the cap: dropped until input.audio.end, which says so
             if len(self.audio) + len(payload) > 24000 * 2 * MAX_TALK_S:
                 # Not an invalid event: the user just talked long. Nothing of
                 # this recording is transcribed or sent anywhere.
-                self.audio.clear()
+                self.drop_audio()
                 self.audio_overflow = True
                 return
             self.audio.extend(payload)
+            self.feed_early(payload)
             return
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
             raise ValueError("invalid frame kind or sequence")
@@ -501,11 +508,36 @@ class Session:
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
 
-    async def listen(self, pcm):
+    def drop_audio(self):
+        """Discard the push to talk recording so far, and its early transcription."""
+        self.audio.clear()
+        if self.early is not None:
+            self.early.cancel()
+            self.early = None
+
+    def feed_early(self, payload):
+        if self.early is None:
+            try:
+                if not early_enabled(self.cfg):
+                    return
+                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+            except Exception:
+                return  # a bad setting or STT: transcribe at release as before
+        self.early.feed(payload, self.audio)
+
+    async def listen(self, pcm, early=None):
         try:
             failure = None
-            # Silence is never transcribed (nor sent to a cloud speech service).
-            text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+            text = None
+            if early is not None:
+                # Started in the pause before release; None when they spoke
+                # again after it, or it failed: then transcribe it all.
+                text = await early.take()
+                if text is not None and self.telemetry:
+                    self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if text is None:
+                # Silence is never transcribed (nor sent to a cloud speech service).
+                text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -588,7 +620,7 @@ class Session:
             case "input.audio.end":
                 if self.audio_overflow:
                     self.audio_overflow = False
-                    self.audio.clear()
+                    self.drop_audio()
                     await self.emit(
                         "error",
                         code="audio",
@@ -600,7 +632,7 @@ class Session:
                 # tap shorter than the mic's start-up sends no PCM, and a
                 # second utterance can end while the first is transcribing.
                 if self.transcription and not self.transcription.done():
-                    self.audio.clear()  # never prepend it to the next utterance
+                    self.drop_audio()  # never prepend it to the next utterance
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
                     return
                 if not self.audio:
@@ -609,7 +641,8 @@ class Session:
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio)))
+                early, self.early = self.early, None
+                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -934,6 +967,18 @@ class Session:
                 raise ValueError("waiting for a fresh frame")
             self.fresh_after = None
 
+    async def _cancelled_job(self, t):
+        # Closing Live can cancel a job through its delegate watcher.
+        # Explicit Stop and session shutdown already finish it in stop().
+        if self.stopping or self.job is not asyncio.current_task() or self.current != t.id:
+            return
+        self.stopped.add(t.id)
+        self.tasks.done(t.id)
+        self.current = None
+        with suppress(Exception):  # a disconnected client must not mask cancellation
+            await self.label("Listening")
+            await self.publish_tasks()
+
     async def plan(self, b, t, routine=None):
         candidate = None
         try:
@@ -989,6 +1034,9 @@ class Session:
             self.tasks.note(message, t.id)
             log(f"task {t.id} timeout: {message}")
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
         except Exception as exc:
             await self.task_crashed(t, exc)
         self.tasks.done(t.id)
@@ -1038,6 +1086,8 @@ class Session:
     async def run_instant(self, t, intent, decider=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
+        b = None
+        status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh()
@@ -1065,21 +1115,41 @@ class Session:
                 )
                 why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+            else:
+                status = "done"
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)
             await self.emit("error", code="instant", message=str(exc))
         except TimeoutError:
+            status = "timeout"
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
             self.tasks.note(message, t.id)
             await self.emit("error", code="timeout", message=message)
+        except asyncio.CancelledError:
+            await self._cancelled_job(t)
+            raise
         except Exception as exc:
+            status = "error"
             await self.task_crashed(t, exc)
+        finally:
+            if self.telemetry:
+                self._log_instant(intent.kind, status, b.timings if b else ())
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
         await self.label("Listening")
+
+    def _log_instant(self, kind, status, timings):
+        # Omit arguments, client errors and the placeholder model timestamps from raw().
+        try:
+            for timing in timings:
+                safe = replace(timing, command=kind, extra={}, headers_t=None, line_start_t=None)
+                self.telemetry.event("timing", **safe.to_dict())
+            self.telemetry.event("run_done", status=status, summary=kind, turns=0, commands=len(timings))
+        except OSError:
+            log("Could not record instant command timings")
 
     # ------------------------------------------------------------- live mode
     async def live_start(self, provider=None, speak=False):
@@ -1128,10 +1198,12 @@ class Session:
             await self.emit("live.state", on=False, provider=redact(name), error=reason)
             raise LiveStartError(reason) from None
         self.live = agent
-        self.audio.clear()
+        self.drop_audio()
         self.audio_overflow = False
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
-        await self.label("Listening")
+        # Listening tells clients to drop pending commands and release held input.
+        if not self.turn_busy():
+            await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
@@ -1258,7 +1330,7 @@ class Session:
         self.stopping = True
         try:
             cancelled = []
-            self.audio.clear()
+            self.drop_audio()
             self.audio_overflow = False
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the

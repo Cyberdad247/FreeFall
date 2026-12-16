@@ -312,7 +312,9 @@ def test_input_monitor_logic():
     ks = KillSwitch()
     seen = []
     killed = []
-    mon = UserInputMonitor(ks, on_user_input=lambda kind, keycode: seen.append(kind), on_kill=lambda: killed.append(1))
+    mon = UserInputMonitor(
+        ks, on_user_input=lambda kind, keycode, at: seen.append(kind), on_kill=lambda: killed.append(1)
+    )
     mon.handle("mouse_move", None, tagged=True, now=0.0)  # our own event: ignored
     assert seen == []
     mon.handle("mouse_down", None, tagged=False, now=0.1)

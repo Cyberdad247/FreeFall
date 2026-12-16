@@ -30,29 +30,46 @@ use serde_json::{Value, json};
 /// is stricter until a Python gate fix is ported, each with its PR.
 struct Pending {
     rules: BTreeMap<String, String>,
-    texts: BTreeMap<String, String>,
+    texts: BTreeMap<String, PendingText>,
+}
+
+struct PendingText {
+    pr: String,
+    /// The Python fix changed normalize_for_deny too, so Rust's normalized
+    /// form may differ until the port (`"normalization": true`).
+    normalization: bool,
+}
+
+/// A PR reference: `#` and a number without leading zeros. Whether the PR
+/// exists is not checked: the tests run without network.
+fn pr_ref(e: &Value) -> String {
+    e["pr"]
+        .as_str()
+        .filter(|s| {
+            s.strip_prefix('#')
+                .is_some_and(|n| !n.is_empty() && !n.starts_with('0') && n.chars().all(|c| c.is_ascii_digit()))
+        })
+        .unwrap_or_else(|| panic!("pending_rust.json entry without its PR (\"#123\"): {e}"))
+        .to_string()
 }
 
 fn pending() -> Pending {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/pending_rust.json");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
-    let pr = |e: &Value| -> String {
-        e["pr"]
-            .as_str()
-            .filter(|s| s.len() > 1 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_digit()))
-            .unwrap_or_else(|| panic!("pending_rust.json entry without its PR (\"#123\"): {e}"))
-            .to_string()
-    };
     let mut out = Pending {
         rules: BTreeMap::new(),
         texts: BTreeMap::new(),
     };
     for e in v["rules"].as_array().unwrap() {
-        assert!(out.rules.insert(rule_key(e), pr(e)).is_none(), "listed twice: {e}");
+        assert!(out.rules.insert(rule_key(e), pr_ref(e)).is_none(), "listed twice: {e}");
     }
     for e in v["texts"].as_array().unwrap() {
         let text = e["text"].as_str().unwrap().to_string();
-        assert!(out.texts.insert(text, pr(e)).is_none(), "listed twice: {e}");
+        let entry = PendingText {
+            pr: pr_ref(e),
+            normalization: e.get("normalization").and_then(Value::as_bool).unwrap_or(false),
+        };
+        assert!(out.texts.insert(text, entry).is_none(), "listed twice: {e}");
     }
     out
 }
@@ -100,18 +117,32 @@ fn python_rule(c: &Value) -> RuleOut {
 }
 
 /// Python is the stricter side: at least as strict on every answer and
-/// stricter on one (deny > confirm > no verdict; a risk check > none).
+/// stricter on one (deny > confirm > no verdict; a risk check > none). Two
+/// rule_check verdicts of the same strength must be the same verdict,
+/// reason included: only a stricter Python verdict may differ.
 fn python_stricter_rule(py: &RuleOut, rust: &RuleOut) -> bool {
     let rank = |v: &Option<(String, String)>| match v.as_ref().map(|v| v.0.as_str()) {
         Some("deny") => 2,
         Some("confirm") => 1,
         _ => 0,
     };
+    if rank(&py.0) == rank(&rust.0) && py.0 != rust.0 {
+        return false;
+    }
     let (p, r) = (
         [rank(&py.0), py.1 as u8, py.2 as u8],
         [rank(&rust.0), rust.1 as u8, rust.2 as u8],
     );
     p.iter().zip(&r).all(|(a, b)| a >= b) && p != r
+}
+
+/// A listed text still waits for its port: Python denies more, and Rust
+/// normalizes it the same way unless the entry allows a difference.
+fn text_still_pending(t: &Value, entry: &PendingText) -> bool {
+    let text = t[0].as_str().unwrap();
+    let want_norm = t.get(2).and_then(Value::as_str).unwrap_or(text);
+    let (norm, flags) = rust_text(text);
+    python_stricter_text(t[1].as_u64().unwrap(), flags) && (entry.normalization || norm == want_norm)
 }
 
 /// The Rust gate's text answers: its normalized form and the deny flags
@@ -276,11 +307,14 @@ fn check_texts(cases: &[Value], pending: &Pending) -> Outcome {
             continue;
         }
         if python_stricter_text(flags, got_flags) {
-            if pending.texts.contains_key(text) {
-                out.waiting += 1;
-                continue;
+            match pending.texts.get(text) {
+                Some(entry) if text_still_pending(t, entry) => {
+                    out.waiting += 1;
+                    continue;
+                }
+                Some(_) => {}
+                None => out.to_list.push(json!({"pr": "#?", "text": text}).to_string()),
             }
-            out.to_list.push(json!({"pr": "#?", "text": text}).to_string());
         }
         if norm != want_norm {
             out.diffs.push(format!(
@@ -413,12 +447,18 @@ fn pending_entries_still_differ() {
         .map(|c| (rule_key(c), c))
         .collect();
     for (key, pr) in &pending.rules {
-        match cases.get(key) {
-            None => stale.push(format!("{pr} rule case not in the fixture: {key}")),
-            Some(c) if !python_stricter_rule(&python_rule(c), &rust_rule(c)) => {
-                stale.push(format!("{pr} rule case matches Python now (ported?): {key}"))
-            }
-            Some(_) => {}
+        let Some(c) = cases.get(key) else {
+            stale.push(format!("{pr} rule case not in the fixture: {key}"));
+            continue;
+        };
+        let (py, rust) = (python_rule(c), rust_rule(c));
+        if py == rust {
+            stale.push(format!("{pr} rule case matches Python now (ported): {key}"));
+        } else if !python_stricter_rule(&py, &rust) {
+            stale.push(format!(
+                "{pr} rule case is no longer one where only Python is stricter \
+                 (rust {rust:?}, python {py:?}): fix the port or the entry: {key}"
+            ));
         }
     }
     let texts: BTreeMap<&str, &Value> = ["texts", "probes"]
@@ -427,13 +467,24 @@ fn pending_entries_still_differ() {
         .chain(f["fuzz"]["cases"].as_array().unwrap())
         .map(|t| (t[0].as_str().unwrap(), t))
         .collect();
-    for (text, pr) in &pending.texts {
-        match texts.get(text.as_str()) {
-            None => stale.push(format!("{pr} text not in the fixture: {}", show(text))),
-            Some(t) if !python_stricter_text(t[1].as_u64().unwrap(), rust_text(text).1) => {
-                stale.push(format!("{pr} text matches Python now (ported?): {}", show(text)))
-            }
-            Some(_) => {}
+    for (text, entry) in &pending.texts {
+        let pr = &entry.pr;
+        let Some(t) = texts.get(text.as_str()) else {
+            stale.push(format!("{pr} text not in the fixture: {}", show(text)));
+            continue;
+        };
+        let want_norm = t.get(2).and_then(Value::as_str).unwrap_or(text);
+        let (norm, flags) = rust_text(text);
+        if norm == want_norm && flags == t[1].as_u64().unwrap() {
+            stale.push(format!("{pr} text matches Python now (ported): {}", show(text)));
+        } else if !text_still_pending(t, entry) {
+            stale.push(format!(
+                "{pr} text is no longer one where only Python is stricter (rust flags {flags}, python {}, \
+                 normalized the same: {}): fix the port or the entry: {}",
+                t[1],
+                norm == want_norm,
+                show(text)
+            ));
         }
     }
     eprintln!(

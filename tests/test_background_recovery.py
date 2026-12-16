@@ -83,6 +83,36 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
 
 
+def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatch):
+    # #747: the Windows and Linux clients refuse a focus line (or a press on a
+    # text field) in Background mode, since focusing would pull the app to the
+    # front (clients/core/tests/session_fake.rs checks which lines). Nothing was
+    # posted; the brain routes on the error, not the line, so the planner is
+    # told why on its next turn and the task goes on.
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ['done "typed"']], seen)
+    refusal = "background_focus: focusing would steal the foreground in Background mode; use coordinates or Drive mode"
+
+    async def run():
+        async with client("background", platform="windows") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="type Ada into the name field")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "click 10 10"
+            await refuse(ws, first, refusal)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "typed"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert "click 10 10 did not run (background_focus)" in feedback
+    assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
+
+
 @pytest.mark.parametrize(
     ("first", "sent"),
     [
@@ -141,6 +171,7 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     "mode, error",
     [
         ("drive", "no_target_app"),  # the real pointer and keyboard: fail closed
+        ("drive", "background_focus: focusing would steal the foreground"),  # never recovered in Drive
         ("background", "target_changed"),  # held input was released: not something to retry blindly
         ("background", "something new"),
     ],
@@ -166,6 +197,11 @@ def test_recoverable_table_and_prompts():
     assert recoverable("no_target_app", "background") == RECOVERY_HINTS["no_target_app"]
     assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
     assert recoverable("element_disabled: Save", "background") == RECOVERY_HINTS["element_disabled"]
+    assert (
+        recoverable("background_focus: focusing would steal the foreground", "background")
+        == (RECOVERY_HINTS["background_focus"])
+    )
+    assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None
     for error in ("stale_target", "open_failed", "", None, "deny"):

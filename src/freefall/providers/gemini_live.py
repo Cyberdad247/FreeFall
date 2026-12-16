@@ -292,7 +292,10 @@ class GeminiLiveSession:
             if remaining <= 0:
                 raise ProviderError("Gemini Live setup timed out")
             try:
-                raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
+                # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops
+                # a cancel that lands as a message arrives.
+                async with asyncio.timeout(remaining):
+                    raw = await self._ws.recv()
             except TimeoutError as exc:
                 raise ProviderError("Gemini Live setup timed out") from exc
             except ConnectionClosed as exc:
@@ -676,7 +679,7 @@ class GeminiLiveProvider:
         max_tokens: int = 800,
         audio: AsyncIterator[bytes] | None = None,
         frames: AsyncIterator[Frame] | None = None,
-        pace_images: bool = False,
+        pace_images: bool | None = None,
     ) -> AsyncIterator[str]:
         """Run one Live turn: send screen frames (<= 1 fps), messages, and optional
         mic PCM audio chunks, yielding text deltas as soon as they arrive.
@@ -698,7 +701,10 @@ class GeminiLiveProvider:
         try:
             await session.connect(timing=self.timing)
 
-            # Send static batch of frames (respecting <= 1 fps cap).
+            # Planner prompts reference images by position. Wait for each slot
+            # unless that would delay live audio or video.
+            if pace_images is None:
+                pace_images = audio is None and frames is None
             for frame in images:
                 await session.send_frame(frame, wait=pace_images)
 

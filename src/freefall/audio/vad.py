@@ -112,6 +112,10 @@ class EnergyVAD:
             self._pre = []
         return out
 
+    def utterance(self) -> bytes:
+        """The open utterance so far (pre-roll included), or b"" between utterances."""
+        return bytes(self._buf) if self._active else b""
+
     def _steady(self, db: float, voiced: bool, samples: int) -> None:
         """Track the run of quiet, steady sound (see the module doc). Silence
         neither extends nor breaks it: the hangover handles silence."""

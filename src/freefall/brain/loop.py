@@ -49,6 +49,7 @@ from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
+from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
@@ -309,7 +310,8 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
-        self._last_posted_client_t: float | None = None  # the client's own clock (ack `at`)
+        self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
+        self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
@@ -338,6 +340,10 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
+        # Areas (changed_rect) that changed on their own during this task, not
+        # right after an action: a video, a ticker, an animated ad.
+        self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
 
     # ------------------------------------------------------------------ utils
@@ -351,10 +357,12 @@ class Brain:
         handle the key's callback long after it was pressed (it is busy
         posting a typed chunk), so the window is judged by when the key was
         pressed, never by when the loop got to it."""
+        if at < self._asked_t:
+            # Pressed before the last prompt opened, even when the loop
+            # handles it only while that prompt is open: a takeover.
+            return False
         if self._answering:
             return True
-        if at < self._asked_t:
-            return False  # pressed before the last prompt opened
         # Any key pressed while the prompt was open, or a Return or keypad
         # Enter that came up to ANSWER_GRACE_S after it closed (also one that
         # reads the same time as the close on a 15.6 ms Windows clock). Any
@@ -398,7 +406,10 @@ class Brain:
             return None
         t0 = time.perf_counter()
         try:
-            answers = await asyncio.wait_for(self.decider.decide(questions, text=text, images=list(images)), 8.0)
+            # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
+            # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
+            async with asyncio.timeout(8.0):
+                answers = await self.decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -736,13 +747,15 @@ class Brain:
         out after it: the client runs lines in order, so it lets go where the
         move left the pointer, not over the control the drag ended on."""
         try:
-            await asyncio.wait_for(self._let_go_before_exit(why), LET_GO_TIMEOUT_S)
+            async with asyncio.timeout(LET_GO_TIMEOUT_S):
+                await self._let_go_before_exit(why)
         except BaseException:
             pass  # best effort; held input is released after this either way
         if self._moving_back:
             self._moving_back = False
             try:
-                await asyncio.wait_for(self._release_after_stalled_move(), 1)
+                async with asyncio.timeout(1):
+                    await self._release_after_stalled_move()
             except BaseException:
                 pass
 
@@ -1022,11 +1035,15 @@ class Brain:
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
         if cmd.verb in MUTATING:
+            # The settle wait is for the last line sent, failed or not; the
+            # no-change check is for the last line that succeeded (#263): its
+            # post time, seq and change count always describe that one line.
             self._last_dispatch_t = timing.dispatched_t
-            self._last_posted_client_t = res.posted_client_t
+            self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
+                self._last_posted_client_t = res.posted_client_t
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1365,13 +1382,28 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        guard = StreamGuard()
         try:
-            async for chunk in stream:
+            async for raw_chunk in stream:
                 now = self.clock.now()
-                text_parts.append(chunk)
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
                     break
+                # Each part of the reply once, in order: a repeated or
+                # reordered chunk, or a retried reply, never runs a line twice.
+                chunk = guard.feed(raw_chunk)
+                if guard.diverged is not None:
+                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                    self._log("stream_diverged", turn=turn, why=guard.diverged)
+                    self.feedback.append(
+                        "Your reply started over with different lines after some had already run. "
+                        "Look at the new screenshot and plan from there."
+                    )
+                    stopped = True
+                    break
+                if not chunk:
+                    continue
+                text_parts.append(chunk)
                 if line_start is None and chunk.strip():
                     line_start = now
                 if "\n" in chunk:
@@ -1381,7 +1413,13 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
-                handle(parser.flush(), self.clock.now(), line_start)
+                if guard.missing:
+                    # A gap that was never filled: the lines after it never run.
+                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                    self._log("stream_gap", turn=turn, waiting=guard.missing)
+                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                else:
+                    handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -1421,6 +1459,9 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            repeated_chunks=guard.repeats,
+            reordered_chunks=guard.reordered,
+            restarts=guard.restarts,
         )
         if n_cmds == 0:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
@@ -1488,6 +1529,16 @@ class Brain:
             checked_seq = f.seq
             if self._small_change(f, base):
                 continue  # a caret, a counter, the pointer: not a stale plan
+            if self._already_changing(f) and await self._same_elements(f, base):
+                # The area that changed was already changing (a video, a
+                # ticker) and accessibility sees nothing new: the plan still
+                # holds, and no frame goes to a model. A change in a new area
+                # always gets its frame asked about: a dialog drawn only in
+                # pixels, a window of another app or a table past its caps
+                # leaves the table as it was.
+                self.replans_skipped += 1
+                self._log("replan_skipped", frame_seq=f.seq, why="same elements, area already changing")
+                continue
             plan = "; ".join(self.confirmed[-6:]) or self.task
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
@@ -1497,6 +1548,41 @@ class Brain:
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")
                 return
+
+    def _already_changing(self, f: Frame, margin: int = 8) -> bool:
+        """True when the area that changed in `f` lies inside an area that
+        already changed on its own earlier in this task. Records the area
+        either way. False for a first change anywhere, or when the client
+        did not say where the frame changed."""
+        rect = f.meta.get("changed_rect")
+        if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, (int, float)) for v in rect)):
+            return False
+        x, y, w, h = rect
+        known = any(
+            x >= ax - margin and y >= ay - margin and x + w <= ax + aw + margin and y + h <= ay + ah + margin
+            for ax, ay, aw, ah in self._changing_areas
+        )
+        if not known:
+            self._changing_areas = (self._changing_areas + [list(rect)])[-16:]
+        return known
+
+    async def _same_elements(self, f: Frame, base: Frame | None) -> bool:
+        """True when the accessibility table read for frame `f` is the one
+        this turn planned on: the same elements, names, values, places and
+        states. The client reads the tree again after every frame it sends,
+        so this costs a short wait (at most 200 ms), not an upload. False
+        whenever it cannot tell: no table this turn (full-screen sessions
+        send none), no read for this frame yet, a window that opened or
+        closed, or a frame of another size."""
+        planned = self.table
+        if planned is None or self.elements is None or base is None:
+            return False
+        if f.meta.get("windows") != base.meta.get("windows") or (f.width, f.height) != (base.width, base.height):
+            return False
+        now = await self.elements.wait_for(f.seq, f.width, f.height, timeout=0.2)
+        if now is None or now.frame_seq < f.seq:
+            return False
+        return now is planned or now.table == planned.table or now.elements == planned.elements
 
     def _small_change(self, f: Frame, base: Frame | None = None) -> bool:
         """True when the client says only a small region changed ([] = none).
@@ -1528,11 +1614,10 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
-            client_t = self._last_posted_client_t
             changed = await self.ring.wait_change_after(
-                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=client_t
+                self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
-            moved = self._moved_since_mutation(client_t)
+            moved = self._moved_since_mutation(self._last_posted_client_t)
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
@@ -1674,10 +1759,8 @@ class Brain:
         first = await self.ring.wait_first(timeout=5.0)
         if first is None:
             return RunResult("error", error="no frames captured (Screen Recording permission?)")
-        if self.transcript:
-            await self.ground_target(self.transcript[-1], first)
-        else:
-            await self.ground_target(task, first)
+        utterance = self.transcript[-1] if self.transcript else task
+        await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
         while turn < self.cfg.max_turns:
