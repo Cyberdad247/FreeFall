@@ -345,3 +345,12 @@ def test_anthropic_rejects_stream_without_message_stop(mock, monkeypatch):
     with pytest.raises(ProviderError, match="ended before message_stop"):
         collect(provider, images=())
     assert provider.timing.done_at is None
+
+
+@pytest.mark.parametrize("delta", [None, {"type": "text_delta", "text": ["not text"]}])
+def test_anthropic_reports_invalid_text_delta_as_a_provider_error(mock, monkeypatch, delta):
+    mock(lambda _: sse([{"type": "content_block_delta", "delta": delta}, {"type": "message_stop"}]))
+    provider = get_provider("anthropic:test-model", cfg_with(monkeypatch, ANTHROPIC_API_KEY="fake-test-key"))
+    with pytest.raises(ProviderError, match="invalid content block delta"):
+        collect(provider, images=())
+    assert provider.timing.done_at is None

@@ -572,6 +572,18 @@ public final class Executor {
         let done = DispatchSemaphore(value: 0)
         var failed = false
         switch target {
+        case .link(let url, let browser):
+            if let browser {
+                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
+                    failed = e != nil
+                    done.signal()
+                }
+            } else {
+                ws.open(url, configuration: cfg) { _, e in
+                    failed = e != nil
+                    done.signal()
+                }
+            }
         case .app(let path):
             ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
                 failed = e != nil
@@ -588,6 +600,10 @@ public final class Executor {
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
         return failed ? "open_failed" : nil
     }
+
+    /// Set by the session. Missing capture identity must never select a default browser.
+    public var targetBrowser: () -> URL? = { nil }
+    public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
 
     /// With a target app, `open` may only bring that app forward.
     func isTargetApp(_ path: String) -> Bool {
@@ -606,9 +622,30 @@ public final class Executor {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none") }
         // execute() refuses this first in Guide; kept here too so no path opens an app.
         if mode == .guide { return fail(Self.guideRefusal) }
-        guard let target = resolveOpen(name) else { return fail("open_not_found") }
+        let target: OpenTarget
+        do {
+            if let url = try OpenTarget.linkURL(name) {
+                var browser: URL?
+                if targetApp != nil {
+                    guard url.scheme?.lowercased() != "mailto", let app = targetBrowser() else {
+                        return fail("off_target_app")
+                    }
+                    browser = app
+                }
+                target = .link(url: url, browser: browser)
+            } else {
+                guard let resolved = resolveOpen(name) else { return fail("open_not_found") }
+                target = resolved
+            }
+        } catch let error as OpenTarget.LinkError {
+            return fail(error.rawValue)
+        } catch {
+            return fail("open_invalid_url")
+        }
         let kind: String
         switch target {
+        case .link(let url, _):
+            kind = url.scheme?.lowercased() == "mailto" ? "draft" : "url"
         case .app(let path):
             kind = "app"
             if !isTargetApp(path) { return fail("off_target_app") }
@@ -626,8 +663,15 @@ public final class Executor {
         // "Safari"` came back as no_target_app, or went to the app used before.
         // The app just opened is now the one that receives pointless commands
         // (keys, typing) until a click names another.
-        if mode == .background, case .app(let path) = target, held.isEmpty, let pid = runningPID(path) {
-            lastPID = pid
+        if mode == .background, held.isEmpty {
+            switch target {
+            case .app(let path):
+                if let pid = runningPID(path) { lastPID = pid }
+            case .link(let url, let browser):
+                // A following key must not go to the app used before the link.
+                lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
+            case .folder: break
+            }
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: ["open": kind])
     }

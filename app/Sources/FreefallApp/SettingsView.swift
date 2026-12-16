@@ -74,10 +74,11 @@ struct SettingsView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
-                        Text("Speed")
+                        Text("Speed").accessibilityHidden(true)
                         Spacer()
                         Text("Careful").font(T.caption).foregroundStyle(P.ink3)
                         Slider(value: $state.speed, in: 0...1, step: 0.5).frame(width: 150)
+                            .accessibilityLabel("Speed")
                         Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                     }
                     Text("Careful waits for the screen to settle after every step.").font(T.callout).foregroundStyle(P.ink2)
@@ -399,10 +400,11 @@ struct SettingsView: View {
                 }
                 .disabled(!state.voiceOn)
                 HStack {
-                    Text("Rate")
+                    Text("Rate").accessibilityHidden(true)
                     Spacer()
                     Text("Slow").font(T.caption).foregroundStyle(P.ink3)
                     Slider(value: $state.voiceRate, in: 0...1).frame(width: 150)
+                        .accessibilityLabel("Speech rate")
                     Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                 }
                 .disabled(!state.voiceOn)

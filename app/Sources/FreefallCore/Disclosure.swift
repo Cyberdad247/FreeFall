@@ -93,7 +93,16 @@ public enum Disclosure {
     /// FREEFALL_OLLAMA_BASE_URL variable, else `ollama` under
     /// `[base_urls]` (or `base_urls.ollama`) in the brain's config file.
     public static func ollamaBaseURL(env: [String: String], configText: String?) -> String? {
-        if let v = env["FREEFALL_OLLAMA_BASE_URL"], !v.isEmpty { return v }
+        baseURL(vendor: "ollama", env: env, configText: configText)
+    }
+
+    /// A vendor's base URL as the brain the app starts will read it
+    /// (`Config.base_url_unchecked`): FREEFALL_<VENDOR>_BASE_URL, else
+    /// `<vendor>` under `[base_urls]` (or `base_urls.<vendor>`) in the config
+    /// file. nil when neither is set (the brain's default).
+    public static func baseURL(vendor: String, env: [String: String], configText: String?) -> String? {
+        let name = "FREEFALL_\(vendor.uppercased().replacingOccurrences(of: "-", with: "_"))_BASE_URL"
+        if let v = env[name], !v.isEmpty { return v }
         guard let text = configText else { return nil }
         var section = ""
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -104,7 +113,9 @@ public enum Disclosure {
             let key = t[..<eq].trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "\"", with: "")
             let value = t[t.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            if (section == "base_urls" && key == "ollama") || (section.isEmpty && key == "base_urls.ollama") { return value }
+            if (section == "base_urls" && key == vendor) || (section.isEmpty && key == "base_urls.\(vendor)") {
+                return value.isEmpty ? nil : value
+            }
         }
         return nil
     }

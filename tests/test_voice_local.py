@@ -374,6 +374,9 @@ def test_doctor_prints_the_voice_line(offline, whisper, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_perm_checks", lambda: [])
     monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
     monkeypatch.setattr(cli, "_port_open", lambda *a: False)
+    # No real codex, claude or agy runs in tests.
+    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("not used", None))
+    monkeypatch.setattr(cli, "agent_accounts_check", lambda: [])
     assert main(["doctor", "--stt", "whisper-local", "--stt-language", "es"]) == 0
     out = capsys.readouterr().out
     assert "Voice (speech-to-text): whisper-local, audio stays on this Mac: answers at" in out

@@ -163,3 +163,12 @@ def test_windows_skip_list_names_only_tests_that_exist():
         if name not in names:
             missing.append(node_id)
     assert missing == []
+
+
+@pytest.mark.parametrize("key", ["  a:  # the only job\n", "  a :\n"])
+def test_a_job_key_written_plainly_still_needs_a_timeout(gate, tmp_path, key):
+    """YAML lets a job key carry a comment or a space before the colon. The gate
+    must still see the job, or a missing timeout hides behind that spelling."""
+    text = GOOD.replace("  a:\n", key).replace("    timeout-minutes: 5\n", "")
+    problems = problems_of(gate, tmp_path, text)
+    assert any("job a has no timeout-minutes" in p for p in problems), problems

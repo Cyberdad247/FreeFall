@@ -123,7 +123,7 @@ def conflicts() -> list[str]:
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"\s#]+)")
 PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
 TOP_KEY = re.compile(r"^([A-Za-z_][\w-]*):")
-JOB_KEY = re.compile(r"^  ([A-Za-z_][\w-]*):\s*$")
+JOB_KEY = re.compile(r"^  ([A-Za-z_][\w-]*)\s*:(?:\s*(?:#.*)?)$")
 READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
 
 

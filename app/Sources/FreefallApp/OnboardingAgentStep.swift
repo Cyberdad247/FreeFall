@@ -206,7 +206,7 @@ extension OnboardingView {
         if let account = chosen.keyAccount {
             HStack(spacing: 10) {
                 if hasKey && !keyDraft.replacing {
-                    OBStatusTag(on: true, onText: "Key saved in Keychain")
+                    OBStatusTag(on: true, onText: keyCheck == .done(.notVerified) ? "Key saved, not verified" : "Key saved in Keychain")
                     Button("Replace") { keyDraft.beginReplacement(); keyCheck = .idle }.buttonStyle(OBTextButton(accent: true))
                         .obControl("Replace key", hint: "Paste a new \(chosen.name) key")
                 } else {
@@ -232,8 +232,12 @@ extension OnboardingView {
                         .font(.callout).foregroundStyle(verdict.saves ? OB.ok : OB.ink)
                         .fixedSize(horizontal: false, vertical: true)
                         .obLabel(verdict.message)
-                    if verdict == .unreachable && keyDraft.canSave {
-                        Button("Save without checking", action: saveKey).buttonStyle(OBTextButton(accent: true))
+                    if (verdict == .unreachable || verdict == .refused) && keyDraft.canSave {
+                        Button("Save without checking") {
+                            saveKey()
+                            if hasKey { keyCheck = .done(.notVerified) }
+                        }
+                        .buttonStyle(OBTextButton(accent: true))
                             .obControl("Save without checking", hint: "Saves the key to the login Keychain without asking \(chosen.name)")
                     }
                 }
@@ -271,7 +275,11 @@ extension OnboardingView {
         let provider = chosen.name, key = keyDraft.value
         keyCheck = .checking
         Task { @MainActor in
-            let verdict = await KeyCheck.check(provider: provider, key: key, send: Self.send)
+            // Where the brain will send this key: a custom base URL (a gateway) when one is set.
+            let base = KeyCheck.vendor(provider: provider).flatMap { state.brainBaseURL(vendor: $0) }
+            let cleartext = ProcessInfo.processInfo.environment["FREEFALL_ALLOW_CLEARTEXT_BASE_URL"] == "1"
+            let verdict = await KeyCheck.check(provider: provider, key: key, baseURL: base, allowCleartext: cleartext,
+                                               send: Self.send)
             guard state.provider == provider, keyDraft.value == key else { return }  // changed meanwhile
             keyCheck = .done(verdict)
             if verdict.saves { saveKey() }

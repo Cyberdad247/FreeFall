@@ -43,6 +43,9 @@ def planner(monkeypatch, turns, seen):
                 yield line + "\n"
 
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
+    monkeypatch.setenv(
+        "OPENROUTER_API_KEY", "test-key"
+    )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
 
 
 async def refuse(ws, c, error):

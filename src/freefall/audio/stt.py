@@ -91,6 +91,14 @@ class MissingSTTKey(RuntimeError):
         self.vendor_label = VENDOR_LABELS.get(vendor, vendor)
 
 
+def missing_key(stt: object) -> bool:
+    """True when `stt` would refuse every utterance for want of a key, so a
+    caller can say so before recording instead of after each utterance.
+    Local, scripted and keyless backends have no key to miss. The backends'
+    own transcribe() checks the same `key_missing`, so the two never disagree."""
+    return getattr(stt, "key_missing", False) is True
+
+
 class STT(Protocol):
     name: str
 
@@ -129,8 +137,12 @@ class OpenAITranscription:
             data["language"] = self.language
         return data
 
+    @property
+    def key_missing(self) -> bool:
+        return not self._key and self.vendor not in KEYLESS_VENDORS
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key and self.vendor not in KEYLESS_VENDORS:
+        if self.key_missing:
             raise MissingSTTKey(self.name)
         t0 = time.perf_counter()
         data = self.form()
@@ -165,8 +177,12 @@ class GeminiTranscription:
             return self._PROMPT
         return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
 
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key:
+        if self.key_missing:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
         payload = {
@@ -237,6 +253,10 @@ class LocalWhisper(OpenAITranscription):
     def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
         self.timeout_s = timeout_s
+
+    @property
+    def key_missing(self) -> bool:
+        return False  # a Whisper server on this Mac takes no key
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -317,8 +337,12 @@ class DeepSeekTranscription:
         self.base_url = base_url
         self.last_ms = 0.0
 
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key:
+        if self.key_missing:
             raise MissingSTTKey(self.name)
         # Checked before upload: a longer recording would only come back as an
         # error after leaving the Mac. (Push to talk can run past 2 minutes.)

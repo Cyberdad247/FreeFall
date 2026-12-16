@@ -1,7 +1,7 @@
 //! A whole client session against a scripted brain in memory, with the fake
 //! OS backends. Nothing on this machine is captured or touched.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
@@ -33,8 +33,8 @@ impl Brain {
                 (v["type"].as_str().unwrap().to_string(), v["data"].clone())
             }
             Incoming::Binary(b) => {
-                let (kind, _, seq, _) = media::decode(&b).unwrap();
-                ("media".into(), json!({"kind": kind as u8, "seq": seq}))
+                let (kind, ts, seq, _) = media::decode(&b).unwrap();
+                ("media".into(), json!({"kind": kind as u8, "ts": ts, "seq": seq}))
             }
             Incoming::Closed => panic!("closed"),
         }
@@ -88,6 +88,66 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
         rect,
         ..Default::default()
     }
+}
+
+#[test]
+fn frames_say_they_were_captured_after_the_inputs_before_them() {
+    // The brain's settle counts a frame captured after a command's `at` as
+    // showing that command, even when the frame beats the acknowledgement.
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    let first = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 640 360", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    let at = r[0]["at"].as_f64().unwrap();
+    assert!(first <= at);
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(c.capture_once().unwrap());
+    let ts = brain.expect("media")["ts"].as_f64().unwrap();
+    let captured = brain.expect("media.frame.meta")["captured"].as_f64().unwrap();
+    assert!(at < captured && captured <= ts, "{at} < {captured} <= {ts}");
+}
+
+#[test]
+fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
+    let (mut c, mut brain, h) = session(Mode::DryRun, false);
+    assert!(c.capture_once().unwrap());
+    assert_eq!(brain.expect("media")["seq"], 1);
+    brain.expect(ev::FRAME_META);
+    let mut send = |batch| {
+        brain.say(ev::COMMANDS, batch);
+        c.pump(T).unwrap();
+        brain.expect(ev::COMMAND_RESULTS)["results"].take()
+    };
+
+    let results = send(json!({"frame_seq": 1, "cmds": [
+        {"cmd_id": "batch", "line": "click 10 20"},
+        {"cmd_id": "legacy", "line": "click 10 20", "seq": 99},
+        {"cmd_id": "own", "line": "click 10 20", "frame_seq": 0, "seq": 1}
+    ]}));
+    assert_eq!(results[0]["ok"], true, "{results}");
+    assert_eq!(results[0]["observed"]["planned"][0], "mouse_move 10.5 20.5");
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(results[2]["error"], "no_frame_mapping");
+
+    let results = send(json!({"frame_seq": 99, "cmds": [
+        {"cmd_id": "override", "line": "click 10 20", "frame_seq": 1},
+        {"cmd_id": "unavailable", "line": "click 10 20", "seq": 1}
+    ]}));
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["error"], "no_frame_mapping");
+
+    let results = send(json!({"cmds": [
+        {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
+        {"cmd_id": "missing", "line": "click 10 20"}
+    ]}));
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[1]["error"], "no_frame_mapping");
+    assert!(h.posted.borrow().is_empty());
 }
 
 #[test]
@@ -631,4 +691,69 @@ fn client_state_never_names_another_app() {
     assert_eq!(brain.expect("client.state")["frontmost_app"], Value::Null);
     c.send_state(vec![], Point { x: 1.0, y: 2.0 }, Some(APP)).unwrap();
     assert_eq!(brain.expect("client.state")["frontmost_app"], json!("FixtureApp"));
+}
+
+#[test]
+fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let ids = |v: Value| -> Vec<Value> {
+        let results = v["results"].as_array().unwrap();
+        results.iter().map(|r| r["cmd_id"].clone()).collect()
+    };
+    let start = Instant::now();
+    let line = |id: &str, line: &str| json!({"cmd_id": id, "line": line});
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [line("c1", "say \"a\""), line("c2", "wait 150"), line("c3", "say \"b\"")]}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(ids(brain.expect("computer.command.results")), ["c1"]);
+    // Frames, queries and more commands are handled while it waits.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.say("ax.query", json!({"query_id": "q1"}));
+    c.pump(T).unwrap();
+    brain.expect("ax.result");
+    brain.say("computer.commands", json!({"cmds": [line("c4", "say \"c\"")]}));
+    c.pump(T).unwrap();
+    assert!(brain.idle(), "c4 keeps its place in the queue");
+    while c.results.len() < 4 {
+        c.pump(Duration::from_secs(5)).unwrap(); // returns when the wait is over, not after 5 s
+    }
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(150) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+    assert_eq!(ids(brain.expect("computer.command.results")), ["c2", "c3", "c4"]);
+}
+
+#[test]
+fn stop_cuts_a_wait_short_and_drops_what_follows() {
+    let batch = json!({"cmds": [cmd("c1", "hold shift"), cmd("c2", "wait 60"), cmd("c3", "press a")]});
+    let (mut c, mut brain, h) = drive_session();
+    brain.say("computer.commands", batch.clone());
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+    );
+    let refused = brain.expect("computer.command.results")["results"].clone();
+    assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
+
+    // The brain ends the task: nothing is sent back, and Shift comes up.
+    brain.say("computer.commands", batch);
+    c.pump(T).unwrap();
+    brain.expect("computer.command.results");
+    brain.say("computer.label.updated", json!({"label": "Paused"}));
+    std::thread::sleep(Duration::from_millis(80)); // the wait is over too, but the task ended first
+    c.pump(T).unwrap();
+    c.pump(Duration::ZERO).unwrap();
+    assert!(brain.idle());
+    let posted: Vec<String> = h.posted.borrow().iter().map(|(_, e)| e.to_string()).collect();
+    let once = ["key_down shift", "key_up shift"];
+    assert_eq!(posted, [once, once].concat(), "never `press a`");
 }

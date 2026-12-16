@@ -446,6 +446,9 @@ def test_confirmation_approval_and_task_events(monkeypatch):
     # A background task needs a non-scripted planner (fake: runs in dry-run only),
     # so stand one in under a real-looking spec.
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider())
+    monkeypatch.setenv(
+        "OPENROUTER_API_KEY", "test-key"
+    )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
 
     async def run():
         async with client("background") as (ws, s):
@@ -588,7 +591,7 @@ def test_missing_speech_key_names_the_configured_vendor(monkeypatch, stt, label)
             await ws.send(HEADER.pack(2, 0, 1) + b"\x00\x10\x00\xf0" * 40)
             await send(ws, "input.audio.end")
             message = (await until(ws, "error", code="audio"))["message"]
-            assert message == f"Voice needs an API key for {label}. You can still type."
+            assert message.startswith(f"No key for {label} speech to text.") and message.endswith("You can still type.")
 
     asyncio.run(run())
 
@@ -622,3 +625,16 @@ def test_push_to_talk_over_the_cap_says_so_and_sends_nothing(monkeypatch):
 
     asyncio.run(run())
     assert sent == []
+
+
+@pytest.mark.parametrize("display", [{}, 1, {"id": True}, {"id": -1}, {"id": 2**32}])
+def test_session_create_rejects_malformed_displays(display):
+    async def run():
+        session = Session(Config())
+        try:
+            with pytest.raises(ValueError):
+                await session.create({"modes": ["dry-run"], "displays": [display]})
+        finally:
+            await session.close()
+
+    asyncio.run(run())

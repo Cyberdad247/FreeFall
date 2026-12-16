@@ -176,7 +176,10 @@ def test_doctor_names_the_selected_model_and_its_key(monkeypatch):
     assert "-w" not in keychain_call and "-g" not in keychain_call  # never reads the secret
     assert keychain_call[keychain_call.index("-s") + 1] == "ai.freefall.test"
     lines = selected_key_report(Config(provider="openrouter:x/y"), *app)
-    assert lines[0] == "Selected model: openrouter:x/y. Its key OPENROUTER_API_KEY is NOT set in this terminal."
+    assert lines[0] == (
+        "Selected model: openrouter:x/y. FAIL: its key OPENROUTER_API_KEY is NOT set in this terminal, "
+        "so every request to a brain started here fails."
+    )
     assert "saved in the Keychain" in lines[1] and "only to the brain the app starts" in lines[1]
 
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)
@@ -354,8 +357,12 @@ def test_cli_live_without_a_terminal_aborts_cleanly(monkeypatch, capsys):
     def no_tty(prompt=""):
         raise EOFError
 
+    def fail_run(*args, **kwargs):
+        raise AssertionError("_run_async should not be reached without a terminal")
+
     monkeypatch.setattr("builtins.input", no_tty)
-    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi", "--no-tap"]) == 2
+    monkeypatch.setattr("freefall.cli._run_async", fail_run)
+    assert main(["run", "--live", "--provider", "openai:gpt-test", "--text", "hi"]) == 2
     assert "no terminal" in capsys.readouterr().out
 
 

@@ -6,6 +6,10 @@
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
     zoom in | zoom out         -> press cmd+= | press cmd+-   (ctrl on Windows and Linux)
+    find | open the find bar | go back | go forward | reload | new tab | undo
+    (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
+                               -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
+                                  (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -30,6 +34,8 @@ from dataclasses import dataclass
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
+from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
+from .open_links import instant_link, link_error
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -62,6 +68,37 @@ _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 _ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
 _CLICK = re.compile(r"^(?:(double|right)[\s-]?)?click(?:\s+(?:here|there|it|that))?$", re.I)
+# Common app shortcuts, English and Spanish, by exact phrasing only: anything
+# longer ("find Jev on this page", "go back to the inbox") goes to the model.
+# Each is one key chord, so nothing is typed and no text field is involved.
+_SHORTCUT_PHRASES = {
+    "find": (
+        r"find|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|(?:open|show)\s+(?:the\s+)?find(?:\s+bar)?"
+        r"|search\s+(?:on\s+)?(?:this|the)\s+page"
+        r"|abr[ea]\s+(?:la\s+)?barra\s+de\s+b[uú]squeda|buscar\s+en\s+(?:la|esta)\s+p[aá]gina"
+    ),
+    "back": r"(?:go\s+)?back|go\s+back\s+a\s+page|(?:ir\s+)?atr[aá]s|vuelve\s+atr[aá]s|volver(?:\s+atr[aá]s)?|regresar",
+    "forward": r"go\s+forward|(?:ir\s+)?adelante|avanzar",  # a bare "forward" could mean an email
+    "reload": (
+        r"(?:reload|refresh)(?:\s+(?:the|this)\s+page)?"
+        r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
+    ),
+    "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
+}
+_SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
+
+
+def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
+    mac = resolve_platform(platform) == "macos"
+    if name == "back":
+        return ("cmd", "[") if mac else ("alt", "left")
+    if name == "forward":
+        return ("cmd", "]") if mac else ("alt", "right")
+    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    return ("cmd" if mac else "control", key)
+
+
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
@@ -84,13 +121,6 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
-
-
-def _clean(text: str) -> str:
-    s = text.strip().replace("’", "'")
-    s = _POLITE.sub("", s)
-    s = re.sub(r",?\s+please[.!]*$", "", s, flags=re.I)
-    return s.rstrip(" .!").strip()
 
 
 def _quoted(s: str) -> str | None:
@@ -117,13 +147,29 @@ def match(
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
-    s = _clean(text)
+    # Do this before stripping sentence punctuation: a final dot or ! may
+    # belong to the address. Keep multi-part requests on the planner path.
+    request = _POLITE.sub("", text.strip())
+    request = re.sub(r",?\s+please[.!]*$", "", request, flags=re.I)
+    if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
+        rest = match_open[1]
+        quoted = _quoted(rest)
+        if quoted is not None or not any(c.isspace() for c in rest):
+            if link := instant_link(quoted or rest):
+                return Intent("open", text=link)
+    s = request.replace("’", "'").rstrip(" .!").strip()
     if not s:
         return None
     low = s.lower()
     verb, _, rest = s.partition(" ")
     verb = verb.lower()
     rest = rest.strip()
+
+    # Quoted words are text to act on, never a shortcut ("search 'undo'").
+    if not any(q in s for q in "\"'“”‘«»"):
+        m = _SHORTCUT.match(low.lstrip("¡¿").strip())
+        if m and m.lastgroup:
+            return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
 
     if verb == "type" and rest:
         q = _quoted(rest)
@@ -262,6 +308,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":
+        if error := link_error(intent.text):
+            raise InstantError(error)
+        if len(intent.text) > MAX_LINK_CHARS:
+            raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
         return ["open " + quote(intent.text)]
     if k == "click":
         if pointer is None:

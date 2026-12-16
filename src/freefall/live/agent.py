@@ -417,6 +417,8 @@ class LiveAgent:
                 self.user_text = ""
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
+            # Discard the partial reply before either turn_complete or the next reply arrives.
+            self.agent_text = ""
             self.metrics.interrupts += 1
             await s.emit("live.activity", who="agent", active=False, interrupted=True)
         elif ev.kind == "turn_complete":

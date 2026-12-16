@@ -20,6 +20,7 @@ import importlib.metadata
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -240,23 +241,28 @@ def install(
     client = http or httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0))
     try:
         for name, (remote, size, sha) in model.files.items():
-            target, part = folder / name, folder / (name + ".part")
+            target = folder / name
 
-            # This file's values, bound here (the helper runs within this iteration).
-            def save(chunks: Iterable[bytes], part=part, target=target, size=size, sha=sha, done=done) -> bool:
+            # The helper runs within this iteration with these file values.
+            def save(chunks: Iterable[bytes], target=target, size=size, sha=sha, done=done) -> bool:
                 digest, got = hashlib.sha256(), 0
-                with part.open("wb") as f:
-                    for chunk in chunks:
-                        got += len(chunk)
-                        if got > size:
-                            return False
-                        f.write(chunk)
-                        digest.update(chunk)
-                        progress(min(1.0, (done + got) / total))
-                if digest.hexdigest() != sha:
-                    return False
-                part.replace(target)
-                return True
+                fd, temp_path = tempfile.mkstemp(prefix=f"{target.name}.", suffix=".part", dir=folder)
+                part = Path(temp_path)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        for chunk in chunks:
+                            got += len(chunk)
+                            if got > size:
+                                return False
+                            f.write(chunk)
+                            digest.update(chunk)
+                            progress(min(1.0, (done + got) / total))
+                    if digest.hexdigest() != sha:
+                        return False
+                    part.replace(target)
+                    return True
+                finally:
+                    part.unlink(missing_ok=True)
 
             def read(path: Path) -> Iterable[bytes]:
                 with path.open("rb") as f:
@@ -276,8 +282,6 @@ def install(
                 raise LocalSpeechError(
                     f"Download failed ({type(exc).__name__}). Check your connection and try again."
                 ) from exc
-            finally:
-                part.unlink(missing_ok=True)
             if not ok:
                 raise LocalSpeechError(f"The downloaded file {name} is not the expected one. Try again.")
             done += size

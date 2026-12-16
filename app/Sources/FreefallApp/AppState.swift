@@ -66,6 +66,21 @@ enum TaskBook {
             tasks.insert(TaskRecord(id: UUID().uuidString, run: key, title: t.title, state: t.state, started: now, ended: ended,
                                     mode: mode, notes: t.notes ?? []), at: 0)
         }
+        tasks = retainingHistory(tasks, session: session)
+    }
+
+    /// Keep the newest 200 finished records and this session's unfinished
+    /// runs. An unfinished record of an earlier session (the app or the brain
+    /// quit mid-task) never finishes, so it counts toward the 200 like a
+    /// finished one instead of staying forever.
+    static func retainingHistory(_ tasks: [TaskRecord], session: String?) -> [TaskRecord] {
+        let prefix = run(session: session, task: "")
+        var kept = 0
+        return tasks.filter { task in
+            if task.state == "active" || task.state == "queued", task.run?.hasPrefix(prefix) ?? false { return true }
+            kept += 1
+            return kept <= 200
+        }
     }
 
     /// The active task of this session (never a stale record from history).
@@ -457,10 +472,15 @@ final class AppState: ObservableObject {
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
-    var localBaseURL: String? {
+    var localBaseURL: String? { brainBaseURL(vendor: "ollama") }
+
+    /// A vendor's custom base URL as the brain will read it (environment, then
+    /// its config file); nil for the company's own API. The onboarding key
+    /// check sends the key there, as the brain will.
+    func brainBaseURL(vendor: String) -> String? {
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/freefall/config.toml")
-        return Disclosure.ollamaBaseURL(env: ProcessInfo.processInfo.environment,
-                                        configText: try? String(contentsOf: config, encoding: .utf8))
+        return Disclosure.baseURL(vendor: vendor, env: ProcessInfo.processInfo.environment,
+                                  configText: try? String(contentsOf: config, encoding: .utf8))
     }
 
     /// Who receives per-app notes (the planner only), named like the disclosure.
@@ -982,7 +1002,7 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks)
+        HistoryStore.save(tasks, session: brainSession)
         demoProgress(t)
     }
 
@@ -1000,7 +1020,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks)
+        HistoryStore.save(tasks, session: brainSession)
     }
 }
 
@@ -1044,9 +1064,9 @@ enum HistoryStore {
         guard enabled, let d = try? Data(contentsOf: url) else { return [] }
         return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
     }
-    static func save(_ t: [TaskRecord]) {
+    static func save(_ t: [TaskRecord], session: String?) {
         guard enabled else { return }
-        if let d = try? JSONEncoder().encode(Array(t.prefix(200))) { try? d.write(to: url, options: .atomic) }
+        if let d = try? JSONEncoder().encode(TaskBook.retainingHistory(t, session: session)) { try? d.write(to: url, options: .atomic) }
     }
 }
 

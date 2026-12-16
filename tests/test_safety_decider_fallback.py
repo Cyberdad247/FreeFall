@@ -131,3 +131,22 @@ def test_a_failing_decider_still_falls_back_to_the_offline_check():
 
 def test_a_normal_low_score_still_runs():
     assert asyncio.run(SafetyGate(FakeDecider({"risk": 1})).check(parse_line("click 5 5"))).action == "allow"
+
+
+# ------------------------------------------------ a text-only decider (nemotron)
+class _TextOnlyDecider(_StubDecider):
+    text_only = True
+
+
+def test_text_only_decider_never_scores_below_the_offline_check():
+    # Nemotron Decision cannot see what a pixel click lands on: live it scored
+    # `click 812 640` in "reply to Bob" 0.03, which would have run unasked.
+    gate = SafetyGate(_TextOnlyDecider([risk(0)]))
+    v = asyncio.run(gate.check(parse_line("click 812 640"), None, "Task: reply to Bob that I'm coming at 8"))
+    assert v.action == "confirm"
+
+
+def test_text_only_decider_can_raise_risk_over_the_offline_check():
+    gate = SafetyGate(_TextOnlyDecider([risk(4)]))
+    v = asyncio.run(gate.check(parse_line("click 500 300"), None, "Task: open the weather app"))
+    assert v.action == "confirm" and v.backend == "stub"

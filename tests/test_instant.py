@@ -75,7 +75,6 @@ def test_grammar_matches(text, kind, extra):
     [
         "find the cheapest flight to Lisbon",
         "open settings and turn on dark mode",
-        "open a new tab",
         "open the file in Preview",
         "type a reply to Anna",
         "type thanks, see you then",
@@ -449,6 +448,9 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
         return Planner()
 
     monkeypatch.setattr("freefall.server.session.get_provider", provider)
+    monkeypatch.setenv(
+        "OPENAI_API_KEY", "test-key"
+    )  # stand-in planner: no real key, but a task's start checks that one is set (missing_key)
 
     async def run():
         async with client("dry-run", decider="fake") as (ws, s):

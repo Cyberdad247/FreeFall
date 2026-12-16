@@ -40,6 +40,7 @@ from typing import Any, Union
 
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
@@ -421,8 +422,11 @@ def parse_line(
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
-        if verb == "open" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-            return bad(f"open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)")
+        if verb == "open":
+            if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+            if error := link_error(text):
+                return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -545,7 +549,7 @@ def parse_line(
 # --------------------------------------------------------------- coordinates
 # How a model writes X and Y. "pixels": screenshot pixels (the grammar's
 # native space). "norm1000": a 0-1000 grid over the screenshot, x then y,
-# which Gemini models use whatever the prompt says. Lines in "norm1000" are
+# used by Gemini and Qwen3-VL. Lines in "norm1000" are
 # validated on the grid, then converted to the frame's pixels (the whole
 # display or the app crop, whichever the frame is) and rewritten, so the
 # safety gate, the logs and the client only ever see pixels.
@@ -696,4 +700,9 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
-    return NORM1000 if "gemini" in model.lower() else PIXELS
+    model = model.lower()
+    # Qwen3-VL uses relative coordinates. Qwen2.5-VL uses pixels.
+    name = model.rsplit("/", 1)[-1]
+    if re.match(r"qwen3-vl(?:$|[:-])", name):
+        return NORM1000
+    return NORM1000 if "gemini" in model else PIXELS

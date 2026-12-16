@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import os
 import wave
 from pathlib import Path
 from typing import AsyncIterator
@@ -35,6 +36,10 @@ def read_wav(path: str | Path) -> tuple[bytes, int]:
 
 
 def write_wav(path: str | Path, pcm: bytes, rate: int) -> None:
+    if rate <= 0:
+        raise ValueError("WAV sample rate must be positive")
+    if len(pcm) % 2:
+        raise ValueError("PCM16 audio must contain whole samples")
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -63,7 +68,15 @@ def resample(pcm: bytes, src: int, dst: int) -> bytes:
 async def wav_chunks(
     path: str | Path, realtime: bool = True, chunk_ms: int = CHUNK_MS
 ) -> AsyncIterator[tuple[bytes, int]]:
-    pcm, rate = read_wav(path)
+    # PowerShell can pass ~ through to --voice-file. Keep explicit ./~/ paths literal.
+    source = Path(path).expanduser() if str(path).startswith(("~/", "~" + os.sep)) else path
+    try:
+        pcm, rate = read_wav(source)
+    except OSError as exc:
+        # Keep the user's spelling in errors so a profile name cannot break redirected output.
+        if exc.filename == str(source):
+            exc.filename = str(path)
+        raise
     step = rate * chunk_ms // 1000 * 2
     for i in range(0, len(pcm), step):
         if realtime:

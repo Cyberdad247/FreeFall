@@ -35,6 +35,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from contextlib import AsyncExitStack, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -111,18 +112,18 @@ def voiced_span(pcm: bytes, rate: int, threshold_db: float = -40.0) -> tuple[flo
     """(first, last) voiced second, from 20 ms RMS frames."""
     a = array.array("h")
     a.frombytes(pcm)
-    step = rate // 50
-    voiced = []
+    step = max(1, rate // 50)
+    first, end = None, 0
     for i in range(0, len(a), step):
         seg = a[i : i + step]
-        if not seg:
-            continue
         rms = math.sqrt(sum(x * x for x in seg) / len(seg)) / 32768
         if rms > 0 and 20 * math.log10(rms) > threshold_db:
-            voiced.append(i / rate)
-    if not voiced:
+            if first is None:
+                first = i
+            end = i + len(seg)
+    if first is None:
         return 0.0, len(a) / rate
-    return voiced[0], voiced[-1] + 0.02
+    return first / rate, end / rate
 
 
 # ------------------------------------------------------------- accounting
@@ -266,26 +267,29 @@ class Bench:
 
     async def client_up(self, log_path: Path, client: str = "headless"):
         before = set(self.hub.sessions)
-        fh = log_path.open("w", encoding="utf-8")
-        proc = await asyncio.create_subprocess_exec(
-            *self.client_args(client),
-            stdout=fh,
-            stderr=subprocess.STDOUT,
-        )
-        for _ in range(100):
-            await asyncio.sleep(0.1)
-            new = set(self.hub.sessions) - before
-            if new:
-                s = new.pop()
-                if await s.ring.wait_first(8):
-                    return proc, s, fh
-                break
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass  # the client already exited
-        await proc.wait()
-        fh.close()
+        async with AsyncExitStack() as startup:
+            fh = startup.enter_context(log_path.open("w", encoding="utf-8"))
+            proc = await asyncio.create_subprocess_exec(
+                *self.client_args(client),
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+            )
+
+            async def reap():
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+
+            startup.push_async_callback(reap)
+            for _ in range(100):
+                await asyncio.sleep(0.1)
+                new = set(self.hub.sessions) - before
+                if new:
+                    s = new.pop()
+                    if await s.ring.wait_first(8):
+                        startup.pop_all()  # run_one now owns the client and log
+                        return proc, s, fh
+                    break
         if "no capturable window" in log_path.read_text(encoding="utf-8", errors="replace"):
             raise RuntimeError(
                 "FixtureApp is not on screen (another Space?): the client captures nothing, so the bench cannot run"

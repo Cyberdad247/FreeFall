@@ -737,6 +737,12 @@ class ChatGPTProvider:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
 
+    async def warm(self) -> None:
+        """Start the shared app-server now (no thread, no turn, nothing sent
+        about the screen), so the first request does not wait for it. A
+        failure here changes nothing: the first request reports it as before."""
+        await self._client()
+
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
             "baseInstructions": instructions,

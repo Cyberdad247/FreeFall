@@ -20,14 +20,10 @@ TMP_PATH = "hard-codes /tmp, which Windows does not have"
 LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
-    # tests/test_bench_client.py
-    "tests/test_bench_client.py::test_client_up_closes_the_log_and_reaps_the_child_when_it_never_connects": "starts a shell script as the client; Windows cannot run it directly",
     # tests/test_chatgpt_provider.py
-    "tests/test_chatgpt_provider.py::test_a_cloned_repo_config_cannot_choose_the_codex_binary": "writes a Windows path into TOML unescaped",
     "tests/test_chatgpt_provider.py::test_a_codex_that_cannot_turn_off_the_shell_is_refused": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_a_hung_turn_times_out_and_is_interrupted": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_app_server_must_prove_no_mcp_server_is_on": POSIX_UID,
-    "tests/test_chatgpt_provider.py::test_chatgpt_needs_no_api_key_and_no_model": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_codex_gets_a_trimmed_environment_and_no_api_keys": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_codex_others_can_replace_is_refused": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_doctor_reports_presence_and_sign_in_without_tokens": POSIX_UID,
@@ -58,14 +54,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_elements.py::test_planner_gets_the_table_and_acts_by_id": TMP_PATH,
     "tests/test_elements.py::test_stale_element_result_replans_on_a_newer_frame": TMP_PATH,
     "tests/test_elements.py::test_tables_only_from_a_target_app_client": TMP_PATH,
-    # tests/test_firstrun.py
-    "tests/test_firstrun.py::test_cli_live_without_a_terminal_aborts_cleanly": "Windows refuses live input earlier, with its own message about the Esc hooks",
-    # tests/test_guide.py
-    "tests/test_guide.py::test_confirmations_off_cannot_let_guide_act": TMP_PATH,
-    "tests/test_guide.py::test_guide_needs_the_client_to_offer_it": TMP_PATH,
-    "tests/test_guide.py::test_guide_refuses_open_lines_from_act": TMP_PATH,
-    "tests/test_guide.py::test_instant_commands_are_refused_in_guide": TMP_PATH,
-    "tests/test_guide.py::test_where_do_i_search_points_at_the_search_field": TMP_PATH,
     # tests/test_instant.py
     "tests/test_instant.py::test_again_repeats_the_last_scroll_and_click_uses_the_pointer": LOOPBACK,
     "tests/test_instant.py::test_done_check_scroll_down_text_to_posted_event_under_50_ms_no_network": LOOPBACK,

@@ -21,6 +21,18 @@ import Testing
         #expect(ClientSession.grayJPEG(width: 0, height: 40) == nil)
     }
 
+    @Test func frameMetaSaysWhenThePixelsWereCapturedNeverAfterTs() throws {
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 40, scale: 1)
+        func meta(_ captured: Double?) throws -> [String: Any] {
+            let f = CapturedFrame(jpeg: Data(), seq: 3, ts: 2.0, width: 64, height: 40, display: display, changedRect: [],
+                                  captured: captured)
+            return try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(f.meta)) as? [String: Any])
+        }
+        #expect(try meta(1.75)["captured"] as? Double == 1.75)
+        #expect(try meta(2.5)["captured"] as? Double == 2.0)  // clamped to ts
+        #expect(try meta(nil)["captured"] == nil)  // older brains see the same meta as before
+    }
+
     // MARK: Executor, dry-run
 
     @Test func wireModeCannotUpgradeInput() {

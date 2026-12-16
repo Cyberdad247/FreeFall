@@ -65,5 +65,20 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
-    async def wait_change_after(self, t: float, timeout: float) -> Frame | None:
-        return await self.wait_for(lambda f: f.changed and f.t > t, timeout)
+    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+        """First frame marked changed that shows the screen after an action.
+
+        `t` is session time (for a client, when its acknowledgement arrived).
+        With `client_t`, when the client posted the input on its own clock, a
+        frame whose meta carries `captured` (when its pixels were captured, same
+        clock) is judged by that instead: such a frame can reach the brain
+        before the acknowledgement does, and one captured before the input
+        never counts, however late it arrives."""
+        return await self.wait_for(lambda f: f.changed and shows_after(f, t, client_t), timeout)
+
+
+def shows_after(f: Frame, t: float, client_t: float | None) -> bool:
+    captured = f.meta.get("captured")
+    if client_t is not None and isinstance(captured, (int, float)) and not isinstance(captured, bool):
+        return captured > client_t
+    return f.t > t

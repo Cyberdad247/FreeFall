@@ -66,7 +66,12 @@ pub struct Client<T: Transport> {
     last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
-    in_flight: Vec<String>,
+    /// Commands not finished yet, the running one first.
+    queue: VecDeque<WireCommand>,
+    /// When the `wait` at the front of the queue is over.
+    wake: Option<Instant>,
+    /// Results not sent yet.
+    finished: Vec<CommandResult>,
     stopped: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
@@ -96,7 +101,9 @@ impl<T: Transport> Client<T> {
             last_table: None,
             table_serial: 0,
             arbiter: InputArbiter::new(),
-            in_flight: Vec::new(),
+            queue: VecDeque::new(),
+            wake: None,
+            finished: Vec::new(),
             stopped: false,
             monitor: None,
             log: Vec::new(),
@@ -191,6 +198,9 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
+        // Commands run in this same loop, so every input acknowledged so far
+        // was posted before this instant and none during the grab.
+        let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -212,6 +222,7 @@ impl<T: Transport> Client<T> {
             changed_rect: None,
             region: private.then_some(plan.region),
             windows: plan.windows,
+            captured: Some(captured),
         };
         self.send(ev::FRAME_META, &meta)?;
         self.frames.push_back((
@@ -269,10 +280,15 @@ impl<T: Transport> Client<T> {
         )
     }
 
-    /// Receive and handle at most one message.
+    /// Receive and handle at most one message, and carry on after a `wait`
+    /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        let left = |t: Instant| t.saturating_duration_since(Instant::now());
+        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
-            None | Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            // Only when nothing has arrived: a stop already sent comes first.
+            None => return self.run_queue().map(|_| None),
+            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -284,32 +300,21 @@ impl<T: Transport> Client<T> {
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
-            BrainEvent::Label(l) => self.labels.push(l.label.clone()),
+            BrainEvent::Label(l) => {
+                if matches!(l.label.as_str(), "Paused" | "Listening") {
+                    // The task ended. As on macOS, what is left never runs and
+                    // nothing stays held; the brain forgets its holds here too.
+                    self.queue.clear();
+                    self.wake = None;
+                    self.release_input();
+                }
+                self.labels.push(l.label.clone());
+            }
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                let mut results: Vec<CommandResult> = Vec::new();
-                for (i, cmd) in c.cmds.iter().enumerate() {
-                    // In flight: this command and the ones after it.
-                    self.in_flight = c.cmds[i..].iter().map(|c| c.cmd_id.clone()).collect();
-                    // The user moves first: a takeover or Esc twice since the
-                    // last command NACKs the rest, which then never run.
-                    if self.poll_user()? != Decision::Ignore {
-                        let at = self.now();
-                        results.extend(c.cmds[i..].iter().map(|c| CommandResult {
-                            cmd_id: c.cmd_id.clone(),
-                            ok: false,
-                            at,
-                            error: Some("bad_command: interrupted by the user".into()),
-                            observed: None,
-                        }));
-                        break;
-                    }
-                    results.push(self.execute(cmd));
-                }
-                self.in_flight.clear();
-                self.results.extend(results.iter().cloned());
-                self.send(ev::COMMAND_RESULTS, &CommandResults { results })?;
+                self.queue.extend(c.cmds.iter().cloned());
+                self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -348,6 +353,40 @@ impl<T: Transport> Client<T> {
             BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
         }
         Ok(())
+    }
+
+    /// Run queued commands up to a `wait` that is not over, and send their
+    /// results. It never sleeps: frames, queries and stop go on meanwhile.
+    fn run_queue(&mut self) -> Result<(), String> {
+        while let Some(c) = self.queue.front().cloned() {
+            // The user moves first: a takeover or Esc twice since the last
+            // command NACKs the rest, which then never run.
+            if self.poll_user()? != Decision::Ignore {
+                break;
+            }
+            if let Ok(Line::Wait { ms }) = lines::parse(&c.line)
+                && !self.stopped
+            {
+                let now = Instant::now();
+                if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
+                    break;
+                }
+                self.wake = None;
+            }
+            let result = self.execute(&c);
+            self.finished.push(result);
+            self.queue.pop_front();
+        }
+        self.send_results()
+    }
+
+    fn send_results(&mut self) -> Result<(), String> {
+        if self.finished.is_empty() {
+            return Ok(());
+        }
+        let results = std::mem::take(&mut self.finished);
+        self.results.extend(results.iter().cloned());
+        self.send(ev::COMMAND_RESULTS, &CommandResults { results })
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
@@ -552,7 +591,7 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.in_flight.is_empty() || !self.b.input.held().is_empty());
+        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -563,12 +602,23 @@ impl<T: Transport> Client<T> {
             }
         };
         let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: interrupted by the user".into()),
+            observed: None,
+        }));
         let nack = InputNack {
             scope,
-            cmd_ids: self.in_flight.clone(),
+            cmd_ids,
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()?;
         Ok(d)
     }
 

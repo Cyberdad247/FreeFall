@@ -14,6 +14,7 @@ help:
 	@echo "make brain       run the brain on ws://127.0.0.1:8765 (the app starts one by itself)"
 	@echo "make dmg         dist/Freefall.dmg with the brain inside (scripts/build_dmg.sh)"
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
+	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make test        Python tests and Swift tests"
 	@echo "make test-all    brain, macOS, Windows and Linux clients, protocol (clients/MONOREPO.md)"
 	@echo "make check-windows  type-check the real Windows backends from any OS (rustup target add x86_64-pc-windows-msvc)"
@@ -251,4 +252,11 @@ ci-leaks: tools venv
 # Merge conflict markers in any tracked text file, docs/ included (stdlib only).
 ci-conflicts: venv
 	$(PY) scripts/ci/gate.py conflicts
+
+# End of speech to feedback, first action and first written answer, offline:
+# fake model, fixture audio, a simulated FixtureApp, fixed seed.
+# ARGS="--runs 5 --scenario search" for a quick look, ARGS="--replay" for the endpoint only.
+.PHONY: bench-speed
+bench-speed: venv
+	$(PY) scripts/bench_speed.py $(ARGS)
 

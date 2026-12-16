@@ -22,6 +22,9 @@ class ExecResult:
     command: Command
     events: list[OSEvent] = field(default_factory=list)
     posted_t: float | None = None  # session time the last OS event was posted
+    # A remote client's own clock when it posted the input (its ack's `at`),
+    # comparable with frames' `captured`; None for local input.
+    posted_client_t: float | None = None
     injected: bool = False
     error: str | None = None
 

@@ -547,6 +547,84 @@ def test_live_voice_reaches_the_client_only_when_it_asked_for_it(data, voiced):
     assert voice == ([3] if voiced else [])
 
 
+@pytest.mark.parametrize("complete_after_interrupt", [False, True])
+def test_live_interruption_discards_the_unfinished_reply(complete_after_interrupt):
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text="I was going to "))
+            await agent._on_event(LiveEvent("interrupted"))
+            # OpenAI follows cancellation with turn_complete. Gemini can send the next reply first.
+            if complete_after_interrupt:
+                await agent._on_event(LiveEvent("turn_complete"))
+            await agent._on_event(LiveEvent("transcript_out", text="Okay, "))
+            await agent._on_event(LiveEvent("transcript_out", text="I stopped."))
+            await agent._on_event(LiveEvent("turn_complete"))
+        finally:
+            await s.close()
+        return agent, [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+
+    agent, events = asyncio.run(run())
+    assert [(e["type"], e["data"]) for e in events] == [
+        ("live.transcript", {"role": "agent", "text": "I was going to ", "final": False}),
+        ("live.activity", {"who": "agent", "active": False, "interrupted": True}),
+        ("live.transcript", {"role": "agent", "text": "Okay, ", "final": False}),
+        ("live.transcript", {"role": "agent", "text": "Okay, I stopped.", "final": False}),
+        ("live.transcript", {"role": "agent", "text": "Okay, I stopped.", "final": True}),
+    ]
+    assert agent.metrics.interrupts == 1
+    assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Okay, I stopped."]
+
+
+@pytest.mark.parametrize("complete_after_interrupt", [False, True])
+def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, complete_after_interrupt):
+    # An interrupted reply that reads like commands is only display text: it
+    # never becomes a command, never reaches the safety gate, and the next
+    # turn's tool call runs only its own line.
+    from freefall.safety.gate import SafetyGate
+
+    checked: list[str] = []
+    real_check = SafetyGate.check
+
+    async def spy_check(self, cmd, *args, **kwargs):
+        checked.append(cmd.as_written)
+        return await real_check(self, cmd, *args, **kwargs)
+
+    monkeypatch.setattr(SafetyGate, "check", spy_check)
+
+    async def run():
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        s.live_act = AsyncMock(return_value=["press tab (ok)"])
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            await agent._on_event(LiveEvent("transcript_out", text='click 10 10\ntype "rm -rf ~"\n'))
+            await agent._on_event(LiveEvent("interrupted"))
+            if complete_after_interrupt:
+                await agent._on_event(LiveEvent("turn_complete"))
+            assert agent.agent_text == ""
+            s.live_act.assert_not_awaited()
+            assert checked == [] and agent.metrics.tool_calls == []
+
+            # Next turn: a real tool call and a fresh reply.
+            await agent._on_event(LiveEvent("tool_call", name="act", args={"lines": ["press tab"]}, call_id="c1"))
+            await asyncio.gather(*list(agent.tasks))
+            await agent._on_event(LiveEvent("transcript_out", text="Done."))
+            await agent._on_event(LiveEvent("turn_complete"))
+        finally:
+            await s.close()
+        return agent, s, [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+
+    agent, s, events = asyncio.run(run())
+    s.live_act.assert_awaited_once_with(["press tab"])
+    assert [c["name"] for c in agent.metrics.tool_calls] == ["act"]
+    assert not any(e["type"].startswith("computer.") for e in events)
+    finals = [e["data"]["text"] for e in events if e["type"] == "live.transcript" and e["data"].get("final")]
+    assert finals == ["Done."]
+    assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Done."]
+    assert not any("rm -rf" in json.dumps(entry) for entry in agent.trace)
+
+
 def test_scripted_models_need_dry_run_or_a_declared_target_app():
     async def run():
         s, _ = local_session()
