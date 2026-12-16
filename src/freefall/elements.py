@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -53,6 +54,14 @@ ACTIONABLE = {
 }
 
 
+def _printable_chars(text: str) -> Iterator[str]:
+    for ch in text:
+        if ch.isprintable():
+            yield ch
+        elif unicodedata.category(ch) != "Cf":
+            yield " "
+
+
 def _clean_text(v: Any) -> str | None:
     """One line of printable text, capped; None when empty or not a string.
     Format characters (zero-width space and joiners, soft hyphen, direction
@@ -60,9 +69,11 @@ def _clean_text(v: Any) -> str | None:
     the safety gate instead of "Se nd"."""
     if not isinstance(v, str):
         return None
-    kept = (ch for ch in v if unicodedata.category(ch) != "Cf")
-    s = " ".join("".join(ch if ch.isprintable() else " " for ch in kept).split())
-    return s[:MAX_TEXT] or None
+    # Format characters are never printable. A printable label still needs
+    # its spaces collapsed before applying the length cap.
+    if not v.isprintable():
+        v = "".join(_printable_chars(v))
+    return " ".join(v.split())[:MAX_TEXT] or None
 
 
 def _int(v: Any) -> int | None:

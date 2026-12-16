@@ -691,6 +691,16 @@ def cmd_doctor(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+def watch_user_input(brain, executor, loop):
+    """Connect the CLI input monitor to the brain. Returns the monitor's
+    on_user_input hook: each event goes to brain.interrupt on the loop. A
+    type line stops only on a takeover the brain did not ignore (not on the
+    keys that answer a terminal confirmation, which the raw monitor count
+    would include)."""
+    executor.user_event_count = lambda: brain.takeovers
+    return lambda kind, keycode=None: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode)
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -812,13 +822,13 @@ async def _run_async(args, cfg: Config) -> int:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
+        on_user_input = watch_user_input(brain, executor, loop)
         monitor = UserInputMonitor(
             killswitch,
-            on_user_input=(lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}")) if live else None,
+            on_user_input=on_user_input if live else None,
             on_kill=lambda: loop.call_soon_threadsafe(out, "KILL SWITCH: Esc x2, stopping"),
         ).start()
         brain.user_idle = monitor.idle_for
-        executor.user_event_count = lambda: monitor.user_events
         if monitor.error:
             out(f"warning: {monitor.error}; Esc x2 and user-input interruption are OFF")
             if live:

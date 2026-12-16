@@ -31,6 +31,15 @@ from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import Session
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
+
 
 W, H = 400, 300
 APP = (100, 80, 300, 220)  # the target app's window in frame px; black elsewhere
@@ -332,7 +341,7 @@ def brain_with(pointer, script):
         decider=decider,
         ring=ring,
         executor=Executor(backend, clock, ks),
-        gate=SafetyGate(decider),
+        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),

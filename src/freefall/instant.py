@@ -10,6 +10,7 @@
     (and Spanish: buscar en esta página, atrás, adelante, recargar, nueva pestaña, deshacer)
                                -> press cmd+f | cmd+[ | cmd+] | cmd+r | cmd+t | cmd+z
                                   (ctrl+f, alt+left, alt+right, ctrl+r, ctrl+t, ctrl+z off macOS)
+                                  all but undo only in a known browser (is_browser)
     press <key chord>          -> press <chord>
     click | double click | right click   -> at the pointer
     type <text>                -> type "<text>"
@@ -52,6 +53,9 @@ _TASKY = re.compile(
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+# For trailing words (also app, folder and key below), match only the last
+# separator and strip the rest. On a miss, \s+ retries at every space in a run.
+_PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -87,6 +91,54 @@ _SHORTCUT_PHRASES = {
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
+# These keys mean something else outside a browser: cmd+r is Run in Xcode and
+# Reply in Mail, cmd+[ outdents in code editors, cmd+t opens the Fonts panel
+# in Mail, cmd+f finds in the source, not on a page. They run locally only
+# when the app input goes to is a known browser; anywhere else (or when the
+# brain does not know the app) the phrase goes to the model. Undo is global.
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+# Browser app names as the clients report them (macOS localizedName, the
+# Windows and Linux target's name), lowercased, without ".exe".
+_BROWSER_NAMES = frozenset(
+    {
+        "chrome",
+        "msedge",
+        "edge",
+        "arc",
+        "orion",
+        "zen",
+        "zen browser",
+        "duckduckgo",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "vivaldi",
+        "sigmaos",
+        "dia",
+        "comet",
+        "thorium",
+        "yandex",
+        "whale",
+        "naver whale",
+        "epiphany",
+        "gnome web",
+        "konqueror",
+    }
+)
+# Families with channels and editions: "Google Chrome Canary", "Firefox
+# Developer Edition", "Safari Technology Preview", "Microsoft Edge Beta".
+_BROWSER_FAMILY = re.compile(
+    r"^(?:google\s+chrome|chromium|microsoft\s+edge|mozilla\s+firefox|firefox|safari|brave(?:\s+browser)?|opera)"
+    r"(?:\s.*)?$"
+)
+
+
+def is_browser(app: str | None) -> bool:
+    """True when `app` (a reported or target app name) is a known web browser."""
+    if not isinstance(app, str):
+        return False
+    name = re.sub(r"\.exe$", "", app.strip().lower()).strip()
+    return name in _BROWSER_NAMES or bool(_BROWSER_FAMILY.match(name))
 
 
 def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
@@ -138,19 +190,24 @@ def match(
     last_scroll: tuple[float, int, int] | None = None,
     now: float | None = None,
     platform: str | None = None,
+    app: str | None = None,
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
     session; "again" and "a little more" match only within 15 s of it.
     `platform` (session.create; None: the brain's own OS): zoom uses ctrl off macOS.
+    `app` is the app input goes to (the target app, else the frontmost app
+    the client reports; None: unknown). Find, back, forward, reload and new
+    tab match only when it is a known browser (BROWSER_ONLY).
     """
     if not isinstance(text, str) or "\n" in text.strip() or len(text) > MAX_TYPE_CHARS + 16:
         return None
     # Do this before stripping sentence punctuation: a final dot or ! may
     # belong to the address. Keep multi-part requests on the planner path.
     request = _POLITE.sub("", text.strip())
-    request = re.sub(r",?\s+please[.!]*$", "", request, flags=re.I)
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -169,6 +226,10 @@ def match(
     if not any(q in s for q in "\"'“”‘«»"):
         m = _SHORTCUT.match(low.lstrip("¡¿").strip())
         if m and m.lastgroup:
+            if m.lastgroup in BROWSER_ONLY and not is_browser(app):
+                # Not here, and not as anything else either: "open the find
+                # bar" must not become `open "find bar"`.
+                return None
             return Intent("press", keys=_shortcut_keys(m.lastgroup, platform))
 
     if verb == "type" and rest:
@@ -187,8 +248,8 @@ def match(
 
     if verb == "open" and rest:
         name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        name = re.sub(r"\s+(app|application)$", "", name, flags=re.I).strip()
-        name = re.sub(r"\s+folder$", "", name, flags=re.I).strip()
+        name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+        name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
         if (
             not name
             or len(name) > MAX_OPEN_CHARS
@@ -249,7 +310,7 @@ def match(
 
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
-        chord = re.sub(r"\s+(key|keys)$", "", chord, flags=re.I).strip()
+        chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
         words = chord.replace("+", " ").split()
         if not words or len(words) > 5:
             return None

@@ -94,6 +94,31 @@ def test_everything_else_goes_to_the_model(text):
     assert instant.match(text) is None
 
 
+@pytest.mark.parametrize("gap", [" \t\u00a0", " " * 600], ids=["mixed", "padded"])
+def test_strip_only_the_separators_of_trailing_words(gap):
+    assert instant.match(f"open my Rain  Notes{gap}APP,{gap}Please.!") == instant.Intent("open", text="Rain  Notes")
+    assert instant.match(f"open the Downloads{gap}folder{gap}application") == instant.Intent("open", text="Downloads")
+    assert instant.match(f"press the ctrl+t{gap}keys{gap}please") == instant.Intent("press", keys=("control", "t"))
+    assert instant.match(f'type "hello  there"{gap}please') == instant.Intent("type", text="hello  there")
+    assert instant.match(f"scroll down,,{gap}please!") is None
+
+
+def test_padded_requests_match_or_fall_through_promptly():
+    # Pasted columns can contain long runs of spaces. As in the safety
+    # timing test, take the best of three to tolerate a busy runner.
+    gap = " " * 1900
+    elapsed = []
+    for _ in range(3):
+        start = time.perf_counter()
+        assert instant.match(f'type "A{gap}B"') == instant.Intent("type", text=f"A{gap}B")
+        assert instant.match(f"press ctrl{gap}t") == instant.Intent("press", keys=("control", "t"))
+        assert instant.match(f"open Downloads{gap}folder") == instant.Intent("open", text="Downloads")
+        assert instant.match(f"open Notes{gap}and type hello") is None
+        assert instant.match(f"scroll down,{gap}please continue") is None
+        elapsed.append(time.perf_counter() - start)
+    assert min(elapsed) < 0.05, elapsed
+
+
 def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
     last = (100.0, 0, 360)
     again = instant.match("again", last_scroll=last, now=114.9)

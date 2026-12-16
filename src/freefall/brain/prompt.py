@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
 from ..platforms import PLATFORM_NAMES, local_platform, resolve_platform
 from ..types import Frame
 
@@ -81,8 +82,13 @@ Language: the user speaks {name}. Read the task and what they say in {name}. Com
 
 
 # Small models asked to draw a picture often answer "I can't draw". They can:
-# mouse drags draw in any canvas, paint app, whiteboard or signature box.
-DRAW_IN_APP = """- You can draw. To draw in an app (a canvas, paint program, whiteboard, diagram or signature box), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn. Never reply that you cannot draw."""
+# mouse drags draw in any canvas, paint app, whiteboard or diagram. A
+# signature is not a drawing: drawing one signs for the user, so it is never
+# an example here and never drawn without the user's explicit confirmation.
+# The stroke limits are enforced in the brain (commands.MAX_STROKES_PER_TURN,
+# MAX_STROKE_POINTS); the prompt only tells the model about them.
+DRAW_IN_APP = f"""- You can draw. To draw in an app (a canvas, paint program, whiteboard or diagram), use the mouse: pick the app's pen, brush or shape tool if it has one, then drag X1 Y1 X2 Y2 for each straight stroke; for a curve or a freehand shape write hold mouse left, then move X Y along the path (one point per line, close enough together to follow the shape), then release mouse. A drawing may take more than 6 lines in one turn, but at most {MAX_STROKES_PER_TURN} strokes and {MAX_STROKE_POINTS} move points in one stroke: lines past that are skipped, so finish a bigger drawing next turn. Never reply that you cannot draw.
+- Never draw a signature or initials, in a signature box or anywhere else: that signs for the user. Do it only after the user explicitly confirms they want you to sign for them; until then, ask with say "..." and stop."""
 
 
 # Drawing on the user's screen while acting (clients with the `draw`

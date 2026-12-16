@@ -12,7 +12,9 @@ src/freefall/          Python brain
 tests/                     brain tests
 app/                       macOS client (Swift app, headless client, FixtureApp)
 clients/
-  core/                    Rust: protocol, session, safety, privacy, fakes (Windows and Linux)
+  protocol/                Rust: the wire contract (events, envelope, payloads) for clients and the Rust brain
+  core/                    Rust: session, safety, privacy, fakes (Windows and Linux); re-exports protocol
+  brain/gate/              Rust brain, phase 1: the safety gate's deny and key-combination rules
   windows/                 Rust: Windows backends and the freefall-windows binary
   linux/                   Rust: Linux backends and the freefall-linux binary
   scripts/fake_brain.py    the real brain with the scripted fake model, for client tests

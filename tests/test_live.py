@@ -2,6 +2,7 @@
 
 import array
 import asyncio
+import base64
 import json
 import math
 from io import BytesIO
@@ -581,30 +582,40 @@ def test_live_interruption_discards_the_unfinished_reply(complete_after_interrup
 def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, complete_after_interrupt):
     # An interrupted reply that reads like commands is only display text: it
     # never becomes a command, never reaches the safety gate, and the next
-    # turn's tool call runs only its own line.
+    # turn's tool call runs only its own line. The act path scores every
+    # command with SafetyGate.assess (check is not on that path), so the spy
+    # sits on assess and the tool call runs the real Session.live_act.
     from freefall.safety.gate import SafetyGate
 
-    checked: list[str] = []
-    real_check = SafetyGate.check
+    assessed: list[str] = []
+    real_assess = SafetyGate.assess
 
-    async def spy_check(self, cmd, *args, **kwargs):
-        checked.append(cmd.as_written)
-        return await real_check(self, cmd, *args, **kwargs)
+    async def spy_assess(self, cmd, *args, **kwargs):
+        assessed.append(cmd.as_written)
+        return await real_assess(self, cmd, *args, **kwargs)
 
-    monkeypatch.setattr(SafetyGate, "check", spy_check)
+    monkeypatch.setattr(SafetyGate, "assess", spy_assess)
 
     async def run():
-        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
-        s.live_act = AsyncMock(return_value=["press tab (ok)"])
+        s, _ = local_session()
+        s.ws = AsyncMock()
+        acted: list[list[str]] = []
+        real_live_act = s.live_act
+
+        async def live_act(lines):
+            acted.append(list(lines))
+            return await real_live_act(lines)
+
+        s.live_act = live_act
         agent = LiveAgent(s, FakeLiveBackend(), None, None)
         try:
             await agent._on_event(LiveEvent("transcript_out", text='click 10 10\ntype "rm -rf ~"\n'))
             await agent._on_event(LiveEvent("interrupted"))
             if complete_after_interrupt:
                 await agent._on_event(LiveEvent("turn_complete"))
+            await asyncio.gather(*list(agent.tasks))
             assert agent.agent_text == ""
-            s.live_act.assert_not_awaited()
-            assert checked == [] and agent.metrics.tool_calls == []
+            assert acted == [] and assessed == [] and agent.metrics.tool_calls == []
 
             # Next turn: a real tool call and a fresh reply.
             await agent._on_event(LiveEvent("tool_call", name="act", args={"lines": ["press tab"]}, call_id="c1"))
@@ -613,16 +624,18 @@ def test_live_discarded_reply_never_runs_or_reaches_the_gate(monkeypatch, comple
             await agent._on_event(LiveEvent("turn_complete"))
         finally:
             await s.close()
-        return agent, s, [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
+        return agent, acted, [json.loads(c.args[0]) for c in s.ws.send.await_args_list]
 
-    agent, s, events = asyncio.run(run())
-    s.live_act.assert_awaited_once_with(["press tab"])
+    agent, acted, events = asyncio.run(run())
+    assert acted == [["press tab"]]
+    # The spy is live on the act path: the real tool call is assessed, alone.
+    assert assessed == ["press tab"]
     assert [c["name"] for c in agent.metrics.tool_calls] == ["act"]
-    assert not any(e["type"].startswith("computer.") for e in events)
     finals = [e["data"]["text"] for e in events if e["type"] == "live.transcript" and e["data"].get("final")]
     assert finals == ["Done."]
     assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Done."]
     assert not any("rm -rf" in json.dumps(entry) for entry in agent.trace)
+    assert not any("rm -rf" in json.dumps(e) for e in events if e["type"] != "live.transcript")
 
 
 def test_scripted_models_need_dry_run_or_a_declared_target_app():
@@ -807,6 +820,184 @@ def test_live_act_blocks_another_turn_until_it_finishes():
     assert busy[0].startswith("busy") and not busy[0].startswith("press")
 
 
+def test_live_batch_holds_the_turn_between_lines():
+    """Public #85 / #302: the turn is held across every line of one act call,
+    including the target lookup between two lines. Nothing else acts there."""
+
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        agent = s.live
+        between, release = asyncio.Event(), asyncio.Event()
+        real_resolve = agent._resolve_line
+        calls = []
+
+        async def resolve(line):
+            calls.append(line)
+            if len(calls) == 2:  # after line 1 ran, before line 2
+                between.set()
+                await release.wait()
+            return await real_resolve(line)
+
+        agent._resolve_line = resolve
+        batch = asyncio.create_task(agent.tool_act(["press escape", "press tab"]))
+        try:
+            async with asyncio.timeout(3):
+                await between.wait()
+                assert s.acting
+                for text in ("scroll down", "research cats"):  # an instant command, a planned task
+                    with pytest.raises(ValueError, match="busy"):
+                        await s.start(text, user=True)
+                assert not (await agent.tool_task("delegate", "research cats"))["ok"]
+                other = await asyncio.create_task(s.live_act(["press return"]))
+                assert other[0].startswith("busy")
+                with pytest.raises(ValueError, match="busy"):
+                    await s.insert_answer("hello")
+                release.set()
+                out = await batch
+            assert out["ok"] and len(out["done"]) == 2, out
+            assert not s.acting and s.acting_owner is None
+            s.idle()
+        finally:
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
+            await s.close()
+
+    asyncio.run(run())
+
+
+def live_confirm_session(monkeypatch):
+    """A Background session bound to FixtureApp whose gate asks about every
+    line, with a fake client that records what it is sent."""
+    from freefall.safety.gate import SafetyGate, Verdict
+    from freefall.server import dispatch
+
+    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=()):
+        return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
+
+    monkeypatch.setattr(SafetyGate, "assess", risky)
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set())
+    s, _ = local_session()
+    s.local, s.target_app, s.capture_mode = False, "FixtureApp", "app"
+    s.modes, s.mode = {"dry-run", "background"}, "background"
+    sent = asyncio.Queue()
+
+    async def emit(kind, **data):
+        sent.put_nowait((kind, data))
+
+    s.emit = emit
+    return s, sent
+
+
+async def next_of(sent, kind):
+    while True:
+        k, data = await sent.get()
+        if k == kind:
+            return data
+        assert k != "computer.commands", data  # nothing reaches the app first
+
+
+def test_a_pending_live_confirmation_blocks_every_other_action_and_stop_clears_it(monkeypatch):
+    async def run():
+        s, sent = live_confirm_session(monkeypatch)
+        await s.live_start()
+        try:
+            async with asyncio.timeout(5):
+                # Through Live's own tool dispatch, as the model calls it.
+                call = LiveEvent(
+                    "tool_call", call_id="a1", name="act", args={"lines": ['type "pay now"', "press return"]}
+                )
+                await s.live._on_event(call)
+                (act,) = s.live.tasks
+                ask = await next_of(sent, "confirm.request")
+                assert ask["confirm_id"] in s.pending and s.acting
+                # Typed request, instant command, delegate, another Live act or draw, insert, MCP act, mode change.
+                for text in ("scroll down", "send the invoice"):
+                    with pytest.raises(ValueError, match="busy"):
+                        await s.start(text, user=True)
+                assert not (await s.live.tool_task("delegate", "send the invoice"))["ok"]
+                assert (await asyncio.create_task(s.live_act(["press return"])))[0].startswith("busy")
+                assert not (await asyncio.create_task(s.live.tool_draw(["draw box 1 1 20 20"])))["ok"]
+                with pytest.raises(ValueError, match="busy"):
+                    await s.insert_answer("hello")
+                with pytest.raises(ValueError, match="busy"):
+                    await s.call("act", lines=["press return"])
+                with pytest.raises(ValueError, match="busy"):
+                    await s.call("set_mode", mode="dry-run")
+                await s.stop()
+                # Stop waited for the Live batch: the turn is free and the question is gone.
+                assert act.done() and not s.acting and ask["confirm_id"] not in s.pending
+                s.idle()
+                # A late "yes" for the dropped question runs nothing.
+                await s.receive(
+                    json.dumps(dict(type="confirm.reply", data=dict(confirm_id=ask["confirm_id"], approved=True)))
+                )
+                await asyncio.sleep(0.05)
+            assert not s.acted
+            assert all(k != "computer.commands" for k, _ in list(sent._queue))
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_live_stop_tool_cancels_delegated_job_and_allows_followup():
+    """Ported from public #287 (Theskr142): `task stop` is itself a Live tool;
+    stopping must not cancel the stop call and leave the session busy."""
+
+    async def run():
+        s, _ = local_session()
+        commands = asyncio.Queue()
+
+        async def emit(kind, **data):
+            if kind == "computer.commands":
+                commands.put_nowait(data["cmds"][0])
+
+        s.local, s.emit = False, emit  # Fake client, withhold the first acknowledgement.
+        await s.live_start()
+        try:
+            async with asyncio.timeout(3):
+                task = await s.live.tool_task("delegate", "scroll down")
+                first = await commands.get()
+                # Dispatch through Live so the stop call itself is in the set of active tools.
+                await s.live._on_event(LiveEvent("tool_call", call_id="stop", name="task", args={"op": "stop"}))
+                await asyncio.gather(*s.live.tasks, return_exceptions=True)
+                assert ("task", {"ok": True}) in s.live.backend.results
+                assert s.job.cancelled() and not s.pending and not s.stopping
+                assert (await s.call("task_status", id=task["task_id"]))["state"] == "stopped"
+
+                # The next action needs a frame strictly newer than the stop.
+                s.ring.push(Frame(jpeg(), 1280, 831, s.clock.now() + 0.1))
+                await s.start("scroll up")
+                second = await commands.get()
+                assert second["cmd_id"] != first["cmd_id"]
+                ack = dict(cmd_id=second["cmd_id"], at=1, ok=True)
+                await s.receive(json.dumps(dict(type="computer.command.results", data=dict(results=[ack]))))
+                await s.job
+                assert [line for _, _, line in s.acted] == [second["line"]]
+                s.idle()
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_stop_never_leaves_the_session_busy_when_its_caller_is_cancelled():
+    async def run():
+        s, _ = local_session()
+        s.job = asyncio.create_task(asyncio.Event().wait())
+        stopper = asyncio.create_task(s.stop(False))
+        await asyncio.sleep(0)
+        stopper.cancel()
+        await asyncio.gather(stopper, return_exceptions=True)
+        assert not s.stopping
+        await asyncio.gather(s.job, return_exceptions=True)
+        s.idle()
+        await s.close()
+
+    asyncio.run(run())
+
+
 def test_make_backend_specs():
     cfg = Config()
     assert make_backend("fake:fixture", cfg).name == "fake:fixture"
@@ -853,6 +1044,52 @@ def test_gemini_events_respects_interaction_status_and_tool_cancel():
         ("error", "closed", {}),
         ("closed", "", {}),
     ]
+
+
+def test_gemini_text_on_the_interrupted_message_does_not_start_the_next_reply():
+    # Gemini can put the tail of the cut-off reply on the same message as
+    # interrupted. That tail is dropped; audio on that message is untouched.
+    b = GeminiLiveBackend(api_key="k")
+    b.session = StubGeminiSession(
+        [
+            {"serverContent": {"outputTranscription": {"text": "I was going to "}}},
+            {
+                "serverContent": {
+                    "interrupted": True,
+                    "modelTurn": {
+                        "parts": [{"text": "click the "}, {"inlineData": {"data": base64.b64encode(b"ab").decode()}}]
+                    },
+                    "outputTranscription": {"text": "Send button"},
+                }
+            },
+            {"serverContent": {"outputTranscription": {"text": "Okay, I stopped."}}},
+            {"serverContent": {"turnComplete": True}},
+        ]
+    )
+
+    async def run():
+        backend_events = [e async for e in b.events()]
+        s = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=AsyncMock())
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        try:
+            for e in backend_events:
+                if e.kind in ("transcript_out", "interrupted", "turn_complete"):
+                    await agent._on_event(e)
+        finally:
+            await s.close()
+        return backend_events, agent
+
+    events, agent = asyncio.run(run())
+    assert [(e.kind, e.text) for e in events if e.kind != "audio_out"] == [
+        ("transcript_out", "I was going to "),
+        ("interrupted", ""),
+        ("transcript_out", "Okay, I stopped."),
+        ("turn_complete", ""),
+        ("error", "closed"),
+        ("closed", ""),
+    ]
+    assert [e.audio for e in events if e.kind == "audio_out"] == [b"ab"]
+    assert [entry["agent"] for entry in agent.trace if "agent" in entry] == ["Okay, I stopped."]
 
 
 def test_gemini_backend_resamples_audio_to_16khz():

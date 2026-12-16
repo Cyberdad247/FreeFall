@@ -160,18 +160,21 @@ class VoicePipeline:
             async for pcm, rate in chunks:
                 if vad is None:
                     vad = EnergyVAD(rate=rate)
-                for ev in vad.feed(pcm):
+                # Copy the utterance so far only when we can submit it.
+                partial_due = (
+                    accept_partials
+                    and (pending is None or pending.done())
+                    and time.monotonic() - last_partial >= self.partial_every_s
+                )
+                for ev in vad.feed(pcm, emit_speech=partial_due):
                     if ev.kind == "start":
                         accept_partials = True
                         last_partial = time.monotonic()
                         self._fired = False
                     elif ev.kind == "speech":
-                        if time.monotonic() - last_partial >= self.partial_every_s and (
-                            pending is None or pending.done()
-                        ):
-                            last_partial = time.monotonic()
-                            pending_fired = False
-                            pending = asyncio.create_task(partial(ev.pcm, rate))
+                        last_partial = time.monotonic()
+                        pending_fired = False
+                        pending = asyncio.create_task(partial(ev.pcm, rate))
                     elif ev.kind == "end":
                         await finish_utterance(ev.pcm, rate)
             if vad is not None:

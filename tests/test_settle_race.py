@@ -198,3 +198,31 @@ def test_session_drops_a_captured_time_after_the_frame_ts(monkeypatch):
 
     seen = asyncio.run(go())
     assert seen[18] is None and seen[19] == 2.9
+
+
+def test_capture_time_that_arrives_after_the_frame_wakes_a_waiting_settle(monkeypatch):
+    # Readers wake on a push, not a timer. The frame's pixels land first and
+    # only its later metadata places it after the input, so that metadata
+    # must wake the reader too, or it would wait for the next frame.
+    async def go():
+        async with client("background", platform="macos") as (ws, s):
+            await ws.send(HEADER.pack(1, 2.0, 18) + jpeg("black"))
+            await until_frame(s, 18)
+            waiter = asyncio.create_task(s.ring.wait_change_after(1e9, 5, client_t=1.5))
+            await asyncio.sleep(0.05)
+            assert not waiter.done()
+            start = time.monotonic()
+            await send(ws, "media.frame.meta", seq=18, display=7, captured=1.9)
+            found = await asyncio.wait_for(waiter, 5)
+            return found and found.seq, time.monotonic() - start
+
+    seq, took = asyncio.run(go())
+    assert seq == 18 and took < 1
+
+
+async def until_frame(s, seq):
+    for _ in range(200):
+        if any(f.seq == seq for f in s.ring.latest(4)):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"frame {seq} never reached the ring")

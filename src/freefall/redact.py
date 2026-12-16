@@ -149,3 +149,53 @@ def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
     return text
+
+
+_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>()]+")
+
+
+def _url_origin(match: re.Match[str]) -> str:
+    """A URL cut to scheme://host[:port]: no user, password, path or query."""
+    from urllib.parse import urlsplit
+
+    url = match.group(0)
+    scheme_end = url.find("://")
+    at = url.rfind("@")
+    if at > scheme_end:  # user:password@ (already scrubbed by redact) is dropped
+        url = url[: scheme_end + 3] + url[at + 1 :]
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "[url]"
+    if not host:
+        return "[url]"
+    rest = "/…" if parts.path.strip("/") or parts.query else ""
+    return f"{parts.scheme}://{host}{f':{port}' if port else ''}{rest}"
+
+
+def error_text(exc: BaseException, limit: int = 300) -> str:
+    """One line that names what went wrong in `exc`, safe to show and log.
+
+    Keys, proxy passwords and token shapes are scrubbed (`redact`) before the
+    text is cut, so a key is never left half visible at the limit; every URL is
+    cut to its scheme and host, so a path or query that carries a key never
+    shows; a network error that names no host gets the host it was talking to;
+    a reply that was not JSON says so. Line breaks become spaces."""
+    name = type(exc).__name__
+    detail = str(exc).strip()
+    if name == "JSONDecodeError":
+        detail = f"the reply was not valid JSON ({detail})"
+    try:  # httpx errors carry the request; .request raises when it has none
+        request = getattr(exc, "request", None)
+    except RuntimeError:
+        request = None
+    url = getattr(request, "url", None)
+    host = getattr(url, "host", None) if url is not None else None
+    # A ProviderError's message is written to be shown as is.
+    text = detail if name == "ProviderError" and detail else f"{name}: {detail}" if detail else name
+    if host and host not in detail:
+        text += f" ({host})"
+    text = _URL.sub(_url_origin, redact(text))
+    return " ".join(text.split())[:limit]

@@ -287,9 +287,16 @@ class LiveAgent:
         await asyncio.gather(*others, return_exceptions=True)
         await self.backend.close()
 
-    def cancel_tools(self) -> None:
-        for t in list(self.tasks):
+    def cancel_tools(self) -> list[asyncio.Task]:
+        """Cancel the running tool calls and return them, so a caller can wait
+        until they have let go of the session. The calling task is left
+        alone: `task stop` is itself a tool and has to finish Session.stop
+        and send its reply."""
+        caller = asyncio.current_task()
+        cancelled = [t for t in list(self.tasks) if t is not caller and not t.done()]
+        for t in cancelled:
             t.cancel()
+        return cancelled
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
@@ -544,16 +551,26 @@ class LiveAgent:
             return {"ok": False, "error": "no lines"}
         done: list[str] = []
         async with self.act_lock:
-            for line in lines[:12]:
-                resolved, err = await self._resolve_line(line.strip())
-                if err:
-                    return {"ok": False, "done": done, "error": err}
-                out = await self.s.live_act([resolved])
-                status = out[-1] if out else "no result"
-                done.append(status)
-                self.last_act_t = self.s.clock.now()
-                if act_failed(status):
-                    return {"ok": False, "done": done, "error": status}
+            # One turn for the whole batch: a typed request, an instant
+            # command or a delegated task cannot start between two lines
+            # (while the next target is looked up) and act in the middle.
+            with self.s.live_turn() as held:
+                if not held:
+                    return {
+                        "ok": False,
+                        "done": done,
+                        "error": "busy: another action is running (task stop to cancel it)",
+                    }
+                for line in lines[:12]:
+                    resolved, err = await self._resolve_line(line.strip())
+                    if err:
+                        return {"ok": False, "done": done, "error": err}
+                    out = await self.s.live_act([resolved])
+                    status = out[-1] if out else "no result"
+                    done.append(status)
+                    self.last_act_t = self.s.clock.now()
+                    if act_failed(status):
+                        return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
@@ -629,7 +646,7 @@ class LiveAgent:
         if op == "stop":
             await s.stop()
             return {"ok": True}
-        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.list()][-8:]}
+        return {"ok": True, "tasks": [s.describe(t) for t in s.tasks.recent(8)]}
 
     async def _watch_delegate(self, task_id: int) -> None:
         job = self.s.job

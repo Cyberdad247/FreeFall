@@ -7,6 +7,10 @@ unchanged.
 """
 
 import asyncio
+import threading
+import time
+
+import pytest
 
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -14,52 +18,125 @@ from freefall.decide.fake import FakeDecider
 from test_brain import make
 
 
-def test_user_takeover_during_typing_stops_the_line_and_queued_enter():
+def run_with_the_cli_monitor(brain, task, setup=None):
+    """brain.run with the CLI's input monitor wiring (cli.watch_user_input):
+    monitor events reach brain.interrupt on the loop, and a type line stops
+    only on a takeover the brain did not ignore. Fake input only."""
     from freefall.act.interrupt import UserInputMonitor
+    from freefall.cli import watch_user_input
 
+    monitor = UserInputMonitor(brain.killswitch)
+
+    async def go():
+        monitor.on_user_input = watch_user_input(brain, brain.executor, asyncio.get_running_loop())
+        if setup:
+            setup(monitor)
+        return await brain.run(task)
+
+    return asyncio.run(go()), monitor
+
+
+def test_user_takeover_during_typing_stops_the_line_and_queued_enter():
     script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
     brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
     provider.chunk = len(script)
     brain.executor.live = True
     output = []
     brain.print = output.append
-    monitor = UserInputMonitor(brain.killswitch)
-    brain.executor.user_event_count = lambda: monitor.user_events
     post = backend.post
+    holder = {}
 
     def take_over(event):
         post(event)
         if event.kind == "unicode":
-            monitor.handle("mouse_down", None, tagged=False)
+            holder["monitor"].handle("mouse_down", None, tagged=False)
 
     backend.post = take_over
-    result = asyncio.run(brain.run("fill the form"))
+    result, _ = run_with_the_cli_monitor(brain, "fill the form", lambda m: holder.update(monitor=m))
     assert result.status == "stopped" and "typing interrupted" in result.summary
     assert [(e.kind, e.text) for e in backend.posted] == [("unicode", "x" * 20)]
     assert [line for line in output if line.startswith("  posted:")] == [f"  posted: {backend.posted[0].describe()}"]
 
 
 def test_esc_twice_during_typing_still_stops_the_run_with_its_own_reason():
-    from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
+    from freefall.act.interrupt import ESC_KEYCODE
 
     script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
     brain, provider, backend, _ = make(script, dry_run=False, app_response_timeout_s=0.01)
     provider.chunk = len(script)
     brain.executor.live = True
-    monitor = UserInputMonitor(brain.killswitch)
-    brain.executor.user_event_count = lambda: monitor.user_events
     post = backend.post
+    holder = {}
 
     def esc_twice(event):
         post(event)
         if event.kind == "unicode":
-            monitor.handle("key_down", ESC_KEYCODE, tagged=False, now=10.0)
-            monitor.handle("key_down", ESC_KEYCODE, tagged=False, now=10.3)
+            holder["monitor"].handle("key_down", ESC_KEYCODE, tagged=False, now=10.0)
+            holder["monitor"].handle("key_down", ESC_KEYCODE, tagged=False, now=10.3)
 
     backend.post = esc_twice
-    result = asyncio.run(brain.run("fill the form"))
+    result, _ = run_with_the_cli_monitor(brain, "fill the form", lambda m: holder.update(monitor=m))
     assert result.status == "stopped" and result.summary == "Esc pressed twice"
     assert [(e.kind, e.text) for e in backend.posted] == [("unicode", "x" * 20)]
+
+
+def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s):
+    """
+    Return). The monitor's callback for one more key runs delay_s after the
+    prompt returned, on the tap thread as on a real Mac, while the backend
+    types 20 characters per paced chunk. Fake input only."""
+    script = 'type "' + "x" * 45 + '"\n'
+    brain, provider, backend, _ = make(
+        script, decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
+    )
+    brain.executor.live = True
+    brain.gate.live = True
+    timers = []
+    holder = {}
+
+    async def confirm(cmd, verdict):
+        # terminal_confirm waits on input() in a thread: the loop handles the
+        # "y" while the prompt is still open.
+        holder["monitor"].handle("key_down", 16, tagged=False)
+        await asyncio.sleep(0.005)
+        timer = threading.Timer(delay_s, holder["monitor"].handle, ("key_down", keycode, False))
+        timers.append(timer)
+        timer.start()
+        return True
+
+    brain.gate.confirm = confirm
+    post = backend.post
+
+    def paced(event):
+        post(event)
+        if event.kind == "unicode":
+            time.sleep(0.03)
+
+    backend.post = paced
+    try:
+        result, _ = run_with_the_cli_monitor(brain, "fill the field", lambda m: holder.update(monitor=m))
+    finally:
+        for timer in timers:
+            timer.join()
+    return brain, backend, result
+
+
+@pytest.mark.parametrize("delay_s", [0.01, 0.02, 0.03])
+@pytest.mark.parametrize("keycode", [36, 76])
+def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(keycode, delay_s):
+    # code-keeper's probe: with the raw monitor count this typed 20 or 40
+    # of 45 characters and stopped with "typing interrupted by user input".
+    brain, backend, result = approved_type_line_with_a_key_after_the_prompt(keycode, delay_s)
+    assert "".join(e.text for e in backend.posted) == "x" * 45
+    assert brain.takeovers == 0 and "typing interrupted" not in (result.summary or "")
+
+
+@pytest.mark.parametrize("delay_s", [0.01, 0.03])
+def test_another_key_just_after_the_prompt_still_interrupts_the_line(delay_s):
+    # "a" (keycode 0) inside the 0.1 s window is a takeover, not the answer.
+    brain, backend, result = approved_type_line_with_a_key_after_the_prompt(0, delay_s)
+    assert len("".join(e.text for e in backend.posted)) < 45
+    assert brain.takeovers == 1 and result.status == "stopped"
 
 
 def test_failed_cli_open_cannot_type_in_the_previous_app():
@@ -214,3 +291,27 @@ def test_a_release_all_line_still_lets_go_where_the_pointer_is():
     kinds = [e.kind for e in backend.posted]
     assert kinds == ["mouse_move", "mouse_down", "mouse_drag", "mouse_up"], kinds
     assert backend.posted[-1].x is None  # up where the drag ended, as planned
+
+
+def test_takeover_while_the_gate_decides_skips_the_typing_line():
+    # From dev #202 (Platform): the user takes over while the safety gate is
+    # still judging a `type` line. Fake input and a fake decider only;
+    # nothing reaches the OS.
+    class TakeoverDuringRisk(FakeDecider):
+        brain = None
+
+        async def decide(self, questions, **kw):
+            if self.brain is not None and any(q.name == "risk" for q in questions):
+                self.brain.interrupt("user mouse_move")
+                await asyncio.sleep(0)
+            return await super().decide(questions, **kw)
+
+    decider = TakeoverDuringRisk({"risk": 0, "step_done": 0.9})
+    script = 'type "' + "x" * 45 + '"\npress return\ndone "filled"\n'
+    brain, provider, backend, _ = make(script, decider=decider, dry_run=False, app_response_timeout_s=0.01)
+    decider.brain = brain
+    provider.chunk = len(script)
+    brain.executor.live = True
+    asyncio.run(brain.run("fill the form"))
+    assert backend.posted == []
+    assert any(line.endswith("(skipped: interrupted)") and line.startswith("type") for line in brain.confirmed)

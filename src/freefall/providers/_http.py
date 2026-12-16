@@ -66,7 +66,9 @@ def _safe_error_text(body: bytes, limit: int = 400) -> str:
             text = str(err.get("message") or err.get("type") or err.get("status") or err)
             code = err.get("code") or err.get("status")
             if isinstance(code, (str, int)) and str(code) not in text:
-                text = f"{code}: {text}"
+                # After the message, not before: "invalid_api_key: Incorrect..."
+                # reads to redact() as "api_key: <value>" and loses a word.
+                text = f"{text} ({code})"
         else:
             text = str(err)
     except (ValueError, AttributeError):

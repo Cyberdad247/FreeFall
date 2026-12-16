@@ -23,7 +23,7 @@ class UserInputMonitor:
     def __init__(
         self,
         killswitch: KillSwitch,
-        on_user_input: Callable[[str], None] | None = None,
+        on_user_input: Callable[[str, int | None], None] | None = None,
         on_kill: Callable[[], None] | None = None,
     ):
         self.killswitch = killswitch
@@ -48,7 +48,7 @@ class UserInputMonitor:
         self.last_user_input = now
         self.user_events += 1
         if self.on_user_input:
-            self.on_user_input(kind)
+            self.on_user_input(kind, keycode)
 
     def idle_for(self) -> float:
         if self.last_user_input is None:
