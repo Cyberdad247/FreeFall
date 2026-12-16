@@ -11,16 +11,122 @@
 //!
 //! A difference where Rust is stricter (Rust denies, Python lets the text
 //! through) is accepted only when `reviewed_stricter` names it, with the
-//! reason; any other difference fails.
+//! reason. A difference where Python is stricter is accepted only while
+//! `tests/pending_rust.json` lists the case with the PR that made Python
+//! stricter (a Python gate fix not ported yet); the failure message prints
+//! the entries to add. Any other difference fails, and so does a listed case
+//! that matches again (`pending_entries_still_differ`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use fancy_regex::Regex;
 use freefall_gate::pattern::{Flags, translate};
 use freefall_gate::pyclass;
 use freefall_gate::{Command, Platform, Rules, deny_text, normalize_for_deny, windows_deny_text};
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// `tests/pending_rust.json`: rule cases (by input) and texts where Python
+/// is stricter until a Python gate fix is ported, each with its PR.
+struct Pending {
+    rules: BTreeMap<String, String>,
+    texts: BTreeMap<String, String>,
+}
+
+fn pending() -> Pending {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/pending_rust.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let pr = |e: &Value| -> String {
+        e["pr"]
+            .as_str()
+            .filter(|s| s.len() > 1 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or_else(|| panic!("pending_rust.json entry without its PR (\"#123\"): {e}"))
+            .to_string()
+    };
+    let mut out = Pending {
+        rules: BTreeMap::new(),
+        texts: BTreeMap::new(),
+    };
+    for e in v["rules"].as_array().unwrap() {
+        assert!(out.rules.insert(rule_key(e), pr(e)).is_none(), "listed twice: {e}");
+    }
+    for e in v["texts"].as_array().unwrap() {
+        let text = e["text"].as_str().unwrap().to_string();
+        assert!(out.texts.insert(text, pr(e)).is_none(), "listed twice: {e}");
+    }
+    out
+}
+
+/// A rule case's input: platform, command, keys the gate holds, keys held
+/// by earlier lines (the fixture leaves g and h out when empty).
+fn rule_key(c: &Value) -> String {
+    let or_empty = |k: &str| c.get(k).cloned().unwrap_or_else(|| json!([]));
+    json!([c["p"], c["c"], or_empty("g"), or_empty("h")]).to_string()
+}
+
+fn rule_entry(c: &Value) -> String {
+    let mut e = json!({"pr": "#?", "p": c["p"], "c": c["c"]});
+    for k in ["g", "h"] {
+        if let Some(v) = c.get(k) {
+            e[k] = v.clone();
+        }
+    }
+    e.to_string()
+}
+
+/// The Rust gate's answers for one rule case: rule_check's [action,
+/// reason], needs_risk_check with mode mutating, and with mode off.
+type RuleOut = (Option<(String, String)>, bool, bool);
+
+fn rust_rule(c: &Value) -> RuleOut {
+    let platform = Platform::parse(c["p"].as_str().unwrap()).unwrap();
+    let held = strings(&c["h"]);
+    let cmd = command(&c["c"]);
+    let mut rules = Rules::new(platform);
+    rules.held = strings(&c["g"]).into_iter().collect();
+    let v = rules
+        .rule_check(&cmd, &held)
+        .map(|v| (v.action.as_str().to_string(), v.reason));
+    let r = rules.needs_risk_check(&cmd, &held);
+    rules.mode = "off".into();
+    (v, r, rules.needs_risk_check(&cmd, &held))
+}
+
+fn python_rule(c: &Value) -> RuleOut {
+    let v = c["v"]
+        .as_array()
+        .map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_str().unwrap().to_string()));
+    (v, c["r"] == 1, c["o"] == 1)
+}
+
+/// Python is the stricter side: at least as strict on every answer and
+/// stricter on one (deny > confirm > no verdict; a risk check > none).
+fn python_stricter_rule(py: &RuleOut, rust: &RuleOut) -> bool {
+    let rank = |v: &Option<(String, String)>| match v.as_ref().map(|v| v.0.as_str()) {
+        Some("deny") => 2,
+        Some("confirm") => 1,
+        _ => 0,
+    };
+    let (p, r) = (
+        [rank(&py.0), py.1 as u8, py.2 as u8],
+        [rank(&rust.0), rust.1 as u8, rust.2 as u8],
+    );
+    p.iter().zip(&r).all(|(a, b)| a >= b) && p != r
+}
+
+/// The Rust gate's text answers: its normalized form and the deny flags
+/// (bit 0 DENY_TEXT on the normalized text, bit 1 WINDOWS_DENY_TEXT).
+fn rust_text(text: &str) -> (String, u64) {
+    let norm = normalize_for_deny(text);
+    let flags = deny_text(&norm) as u64 | (windows_deny_text(text) as u64) << 1;
+    (norm, flags)
+}
+
+/// Python denies with a pattern Rust does not, and Rust denies nothing
+/// Python allows.
+fn python_stricter_text(py_flags: u64, rust_flags: u64) -> bool {
+    rust_flags & !py_flags == 0 && py_flags & !rust_flags != 0
+}
 
 /// Why Rust may deny a text Python allows, after review, or None.
 ///
@@ -29,13 +135,37 @@ use serde_json::Value;
 /// then `\s*` splits the run in quadratically many ways, fancy-regex stops
 /// at its backtrack limit, and that denies (fails closed). Python finishes
 /// and allows. Reviewed by code-keeper on #206.
+///
+/// Only the shell name as a whole word counts (not `cmdlet` or `xcmd`), and
+/// only the run of whitespace and switches right after it.
 fn reviewed_stricter(text: &str) -> Option<&'static str> {
-    let lower = text.to_lowercase();
-    let after = ["powershell", "pwsh", "cmd"]
-        .iter()
-        .find_map(|s| lower.find(s).map(|i| &lower[i + s.len()..]))?;
-    let spaces = after.chars().filter(|c| c.is_whitespace()).count();
+    let shell = Regex::new(r"(?i)(?<!\w)(?:cmd|pwsh|powershell)(?:\.exe)?(\s(?:\s|[/-]\w+)*)").unwrap();
+    let spaces = shell
+        .captures_iter(text)
+        .filter_map(|c| c.ok()?.get(1))
+        .map(|run| run.as_str().chars().filter(|c| c.is_whitespace()).count())
+        .max()?;
     (spaces >= 1_000).then_some("backtrack limit on long whitespace after a Windows shell name")
+}
+
+#[test]
+fn reviewed_stricter_names_only_a_shell_name_followed_by_long_whitespace() {
+    let pad = " ".repeat(1_500);
+    for yes in [
+        "cmd",
+        "pwsh",
+        "powershell",
+        "CMD.exe",
+        "cmd /c",
+        "powershell -noprofile",
+        "x; pwsh",
+    ] {
+        assert!(reviewed_stricter(&format!("{yes}{pad}x")).is_some(), "{yes}");
+    }
+    for no in ["cmdlet", "xcmd", "pwshx", "my-powershellish", "cmd x"] {
+        assert!(reviewed_stricter(&format!("{no}{pad}x")).is_none(), "{no}");
+    }
+    assert!(reviewed_stricter(&format!("cmd{}x", " ".repeat(999))).is_none());
 }
 
 /// What code-keeper found on #206 and one direct text per deny rule; each
@@ -106,18 +236,54 @@ fn show(s: &str) -> String {
     format!("{s:?}").chars().take(160).collect()
 }
 
-/// Normalization and both deny patterns against Python's:
-/// (differences, reviewed stricter cases).
-fn check_texts(cases: &[Value]) -> (Vec<String>, Vec<String>) {
-    let mut diffs = vec![];
-    let mut stricter = vec![];
+/// The outcome of comparing one section of the fixture.
+#[derive(Default)]
+struct Outcome {
+    diffs: Vec<String>,
+    /// Rust stricter, accepted by `reviewed_stricter`.
+    stricter: Vec<String>,
+    /// Python stricter, listed in pending_rust.json.
+    waiting: usize,
+    /// Python stricter and not listed: the entries to add if the PR meant it.
+    to_list: Vec<String>,
+}
+
+impl Outcome {
+    fn report(&self, what: &str) -> String {
+        let mut s = format!("{what}: {} differences:\n{}", self.diffs.len(), self.diffs.join("\n"));
+        if !self.to_list.is_empty() {
+            s.push_str(&format!(
+                "\n\nPython is stricter than Rust on {} of them. If a Python gate fix made it so on purpose, \
+                 add these to clients/brain/gate/tests/pending_rust.json under \"{}\" with its PR number:\n{}",
+                self.to_list.len(),
+                if what.starts_with("rule") { "rules" } else { "texts" },
+                self.to_list.join(",\n")
+            ));
+        }
+        s
+    }
+}
+
+/// Normalization and both deny patterns against Python's.
+fn check_texts(cases: &[Value], pending: &Pending) -> Outcome {
+    let mut out = Outcome::default();
     for t in cases {
         let text = t[0].as_str().unwrap();
         let flags = t[1].as_u64().unwrap();
         let want_norm = t.get(2).and_then(Value::as_str).unwrap_or(text);
-        let norm = normalize_for_deny(text);
+        let (norm, got_flags) = rust_text(text);
+        if norm == want_norm && got_flags == flags {
+            continue;
+        }
+        if python_stricter_text(flags, got_flags) {
+            if pending.texts.contains_key(text) {
+                out.waiting += 1;
+                continue;
+            }
+            out.to_list.push(json!({"pr": "#?", "text": text}).to_string());
+        }
         if norm != want_norm {
-            diffs.push(format!(
+            out.diffs.push(format!(
                 "normalize {}: rust {} python {}",
                 show(text),
                 show(&norm),
@@ -125,20 +291,20 @@ fn check_texts(cases: &[Value]) -> (Vec<String>, Vec<String>) {
             ));
             continue;
         }
-        for (got, want, which) in [
-            (deny_text(&norm), flags & 1 == 1, "DENY_TEXT"),
-            (windows_deny_text(text), flags & 2 == 2, "WINDOWS_DENY_TEXT"),
-        ] {
+        for (bit, which) in [(1, "DENY_TEXT"), (2, "WINDOWS_DENY_TEXT")] {
+            let (got, want) = (got_flags & bit != 0, flags & bit != 0);
             if got == want {
                 continue;
             }
             match reviewed_stricter(text) {
-                Some(why) if got => stricter.push(format!("{which} {}: {why}", show(text))),
-                _ => diffs.push(format!("{which} {}: rust {got} python {want}", show(text))),
+                Some(why) if got => out.stricter.push(format!("{which} {}: {why}", show(text))),
+                _ => out
+                    .diffs
+                    .push(format!("{which} {}: rust {got} python {want}", show(text))),
             }
         }
     }
-    (diffs, stricter)
+    out
 }
 
 #[test]
@@ -160,68 +326,126 @@ fn probes_and_fuzz_match_python() {
     let fuzz = f["fuzz"]["cases"].as_array().unwrap();
     assert!(fuzz.len() >= 5_000, "fuzz too small: {}", fuzz.len());
     let all: Vec<Value> = probes.iter().chain(fuzz).cloned().collect();
-    let (diffs, stricter) = check_texts(&all);
+    let out = check_texts(&all, &pending());
     eprintln!(
-        "probe parity: {} probes, {} fuzz texts (seed {}), {} differences, {} reviewed stricter",
+        "probe parity: {} probes, {} fuzz texts (seed {}), {} differences, {} reviewed stricter, {} pending Rust port",
         probes.len(),
         fuzz.len(),
         f["fuzz"]["seed"],
-        diffs.len(),
-        stricter.len()
+        out.diffs.len(),
+        out.stricter.len(),
+        out.waiting
     );
-    for s in &stricter {
+    for s in &out.stricter {
         eprintln!("  reviewed stricter: {s}");
     }
-    assert!(diffs.is_empty(), "{} differences:\n{}", diffs.len(), diffs.join("\n"));
+    assert!(out.diffs.is_empty(), "{}", out.report("probe and fuzz texts"));
 }
 
 #[test]
 fn deny_text_matches_python_on_every_text() {
     let f = fixture();
     let texts = f["texts"].as_array().unwrap();
-    let (diffs, stricter) = check_texts(texts);
+    let out = check_texts(texts, &pending());
     eprintln!(
-        "deny parity: {} texts, {} differences, {} reviewed stricter",
+        "deny parity: {} texts, {} differences, {} reviewed stricter, {} pending Rust port",
         texts.len(),
-        diffs.len(),
-        stricter.len()
+        out.diffs.len(),
+        out.stricter.len(),
+        out.waiting
     );
-    assert!(diffs.is_empty(), "{} differences:\n{}", diffs.len(), diffs.join("\n"));
+    assert!(out.diffs.is_empty(), "{}", out.report("texts"));
     assert!(texts.len() > 5_000, "fixture too small: {}", texts.len());
 }
 
 #[test]
 fn rule_layer_matches_python_on_every_case() {
     let f = fixture();
+    let pending = pending();
     let cases = f["cases"].as_array().unwrap();
-    let mut diffs = vec![];
+    let mut out = Outcome::default();
     for c in cases {
-        let platform = Platform::parse(c["p"].as_str().unwrap()).unwrap();
-        let gate_held: BTreeSet<String> = strings(&c["g"]).into_iter().collect();
-        let held = strings(&c["h"]);
-        let cmd = command(&c["c"]);
-        let mut rules = Rules::new(platform);
-        rules.held = gate_held;
-        let got = rules
-            .rule_check(&cmd, &held)
-            .map(|v| (v.action.as_str().to_string(), v.reason));
-        let want = c["v"]
-            .as_array()
-            .map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_str().unwrap().to_string()));
-        if got != want {
-            diffs.push(format!("rule_check {c}: rust {got:?}"));
+        let (got, want) = (rust_rule(c), python_rule(c));
+        if got == want {
+            continue;
         }
-        if rules.needs_risk_check(&cmd, &held) != (c["r"] == 1) {
-            diffs.push(format!("needs_risk_check mutating {c}"));
+        if python_stricter_rule(&want, &got) {
+            if pending.rules.contains_key(&rule_key(c)) {
+                out.waiting += 1;
+                continue;
+            }
+            out.to_list.push(rule_entry(c));
         }
-        rules.mode = "off".into();
-        if rules.needs_risk_check(&cmd, &held) != (c["o"] == 1) {
-            diffs.push(format!("needs_risk_check off {c}"));
+        let mut what = vec![];
+        if got.0 != want.0 {
+            what.push(format!("rule_check rust {:?}", got.0));
+        }
+        if got.1 != want.1 {
+            what.push(format!("needs_risk_check mutating rust {}", got.1));
+        }
+        if got.2 != want.2 {
+            what.push(format!("needs_risk_check off rust {}", got.2));
+        }
+        out.diffs.push(format!("{c}: {}", what.join(", ")));
+    }
+    eprintln!(
+        "rule parity: {} cases, {} differences, {} pending Rust port",
+        cases.len(),
+        out.diffs.len(),
+        out.waiting
+    );
+    assert!(out.diffs.is_empty(), "{}", out.report("rule cases"));
+    assert!(cases.len() > 5_000, "fixture too small: {}", cases.len());
+}
+
+/// Every pending_rust.json entry is a fixture case where Python is still
+/// the stricter side. One that matches again was ported: remove it, so the
+/// list shrinks as the Rust gate catches up.
+#[test]
+fn pending_entries_still_differ() {
+    let f = fixture();
+    let pending = pending();
+    let mut stale = vec![];
+    let cases: BTreeMap<String, &Value> = f["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (rule_key(c), c))
+        .collect();
+    for (key, pr) in &pending.rules {
+        match cases.get(key) {
+            None => stale.push(format!("{pr} rule case not in the fixture: {key}")),
+            Some(c) if !python_stricter_rule(&python_rule(c), &rust_rule(c)) => {
+                stale.push(format!("{pr} rule case matches Python now (ported?): {key}"))
+            }
+            Some(_) => {}
         }
     }
-    eprintln!("rule parity: {} cases, {} differences", cases.len(), diffs.len());
-    assert!(diffs.is_empty(), "{} differences:\n{}", diffs.len(), diffs.join("\n"));
-    assert!(cases.len() > 5_000, "fixture too small: {}", cases.len());
+    let texts: BTreeMap<&str, &Value> = ["texts", "probes"]
+        .iter()
+        .flat_map(|k| f[*k].as_array().unwrap())
+        .chain(f["fuzz"]["cases"].as_array().unwrap())
+        .map(|t| (t[0].as_str().unwrap(), t))
+        .collect();
+    for (text, pr) in &pending.texts {
+        match texts.get(text.as_str()) {
+            None => stale.push(format!("{pr} text not in the fixture: {}", show(text))),
+            Some(t) if !python_stricter_text(t[1].as_u64().unwrap(), rust_text(text).1) => {
+                stale.push(format!("{pr} text matches Python now (ported?): {}", show(text)))
+            }
+            Some(_) => {}
+        }
+    }
+    eprintln!(
+        "pending Rust port: {} rule cases, {} texts",
+        pending.rules.len(),
+        pending.texts.len()
+    );
+    assert!(
+        stale.is_empty(),
+        "remove these from clients/brain/gate/tests/pending_rust.json:\n{}",
+        stale.join("\n")
+    );
 }
 
 #[test]

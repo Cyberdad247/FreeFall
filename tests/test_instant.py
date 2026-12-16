@@ -48,6 +48,10 @@ from ws_test_server import socket_dir, ws_connection
         ("zoom in", "press", dict(keys=("cmd", "="))),
         ("zoom out", "press", dict(keys=("cmd", "-"))),
         ("press cmd+t", "press", dict(keys=("cmd", "t"))),
+        # Any whitespace after the verb, not just a literal space (#422):
+        # pasted text with a tab or nonbreaking space is still this command.
+        ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
+        ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
@@ -55,9 +59,22 @@ from ws_test_server import socket_dir, ws_connection
         ("double\tclick", "click", dict(count=2)),
         ("right-click here", "click", dict(button="right")),
         ("right\u00a0click", "click", dict(button="right")),
+        # A run of whitespace between the modifier and "click" is still that
+        # click (#422): pasted text often carries tabs, double spaces or
+        # nonbreaking spaces, and none of them may downgrade the action.
+        ("double  click", "click", dict(count=2)),
+        ("right  click", "click", dict(button="right")),
+        ("double\u00a0\u00a0click", "click", dict(count=2)),
+        ("right \t click", "click", dict(button="right")),
+        ("double \u00a0 click", "click", dict(count=2)),
+        ("right\u2003click", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
+        ("type\thello", "type", dict(text="hello")),
+        ("type\u00a0hello", "type", dict(text="hello")),
         ("open Safari", "open", dict(text="Safari")),
+        ("open\tSafari", "open", dict(text="Safari")),
+        ("open\u00a0Safari", "open", dict(text="Safari")),
         ("open the Downloads folder", "open", dict(text="Downloads")),
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),

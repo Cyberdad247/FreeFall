@@ -34,11 +34,7 @@ One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
 curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
 ```
 
-Homebrew:
-
-```bash
-brew install --cask walidboulanouar/freefall/freefall
-```
+Homebrew is not published yet. Use the one-line installer or the DMG above.
 
 From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
 
@@ -375,6 +371,8 @@ Pointer lane (optional): with `FREEFALL_POINTER=dexter` and `FREEFALL_DEXTER_URL
 - **Commands dispatched line by line.** The first click runs while the model is still writing the second line.
 - **Quick judgments on a decision model.** Yes/no and pick-one questions go to a model built for them instead of the planner. On one screenshot, five typed judgments took 736 ms on the OpenAI Decisions API versus 2,619 ms to first text on the Responses API (single run, not a benchmark).
 - **Risk checks overlap with streaming.** Each command is assessed as soon as its line arrives, so safety does not wait for the whole reply.
+
+Measured from the end of speech to feedback, the first action and the first answer: [BENCHMARKS.md](BENCHMARKS.md). The benchmark runs offline with no model or network (`make bench-speed`), and the page is rendered from the committed raw runs.
 
 ## Freefall compared
 

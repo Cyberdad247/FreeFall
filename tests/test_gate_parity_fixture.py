@@ -5,7 +5,10 @@ verdicts for every rule-layer input of the test suite and more; the Rust gate
 (clients/brain/gate/tests/parity.rs) must give the same ones. This test runs
 each case through the Python gate again, so a change to the Python rules
 fails here until the fixture is regenerated (dev repo: `make
-parity-fixtures`) and the Rust gate follows. The code point sweeps depend on
+parity-fixtures`). A Python gate fix need not wait for the Rust port: after
+regenerating, `make test-gate-parity` prints each case where Python is now
+stricter; list them in clients/brain/gate/tests/pending_rust.json with the
+PR number, and they leave the list when the Rust gate follows. The code point sweeps depend on
 the Unicode tables, so each code point is checked when this Python reads it
 the way the fixture's Python (3.13, the brain the DMG ships) did.
 """
@@ -25,6 +28,10 @@ from freefall.safety import gate as g
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "clients/brain/gate/tests/fixtures/gate_cases.json"
 PYCLASS = ROOT / "clients/brain/gate/src/pyclass.rs"
+REGENERATE = (
+    "regenerate the fixture (dev repo: make parity-fixtures), then make test-gate-parity and list"
+    " the cases where Python is now stricter in clients/brain/gate/tests/pending_rust.json"
+)
 
 
 @lru_cache(maxsize=1)
@@ -51,7 +58,7 @@ def test_every_text_gets_the_same_deny_verdicts():
         got = int(bool(g.DENY_TEXT.search(n))) | int(bool(g.WINDOWS_DENY_TEXT.search(text))) << 1
         if n != want_n or got != flags:
             bad.append((text, flags, got))
-    assert not bad, f"{len(bad)} texts changed verdict; regenerate the fixture: {bad[:5]}"
+    assert not bad, f"{len(bad)} texts changed verdict; {REGENERATE}: {bad[:5]}"
     assert len(fixture()["texts"]) > 5_000
 
 
@@ -68,7 +75,7 @@ def test_every_rule_case_gets_the_same_verdict(monkeypatch):
         o = int(_gate(p, gh, "off").needs_risk_check(_command(cmd), list(h)))
         if [got, r, o] != [c["v"], c["r"], c["o"]]:
             bad.append((c, got, r, o))
-    assert not bad, f"{len(bad)} cases changed; regenerate the fixture: {bad[:5]}"
+    assert not bad, f"{len(bad)} cases changed; {REGENERATE}: {bad[:5]}"
 
 
 def _rust_raw(name: str) -> str:

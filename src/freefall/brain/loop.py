@@ -298,9 +298,10 @@ class Brain:
         self.timings: list[ActionTiming] = []
         self.extra_images: list[Frame] = []
         self.interrupted = asyncio.Event()
-        # A terminal confirmation is open, and when the last one closed
-        # (time.monotonic): see ANSWER_KEY.
+        # A terminal confirmation is open, and when the last one opened and
+        # closed (time.monotonic): see ANSWER_KEY and _answers_prompt.
         self._answering = False
+        self._asked_t = float("inf")
         self._answered_t = float("-inf")
         # User takeovers that were not ignored: the CLI stops a type line
         # when this changes while it types (Executor.user_event_count).
@@ -344,11 +345,26 @@ class Brain:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
 
-    def interrupt(self, reason: str = "user input", keycode: int | None = None) -> None:
-        """Called from the input monitor (on the loop) when the user takes over."""
-        if reason == ANSWER_KEY and (
-            self._answering or (keycode in RETURN_KEYCODES and time.monotonic() - self._answered_t < ANSWER_GRACE_S)
-        ):
+    def _answers_prompt(self, keycode: int | None, at: float) -> bool:
+        """Was a key pressed at `at` (time.monotonic, on the monitor's
+        thread) part of the answer to a terminal confirmation? The loop may
+        handle the key's callback long after it was pressed (it is busy
+        posting a typed chunk), so the window is judged by when the key was
+        pressed, never by when the loop got to it."""
+        if self._answering:
+            return True
+        if at < self._asked_t:
+            return False  # pressed before the last prompt opened
+        # Any key pressed while the prompt was open, or a Return or keypad
+        # Enter that came up to ANSWER_GRACE_S after it closed (also one that
+        # reads the same time as the close on a 15.6 ms Windows clock). Any
+        # other key at or after the close is a takeover.
+        return at < self._answered_t or (keycode in RETURN_KEYCODES and at - self._answered_t < ANSWER_GRACE_S)
+
+    def interrupt(self, reason: str = "user input", keycode: int | None = None, at: float | None = None) -> None:
+        """Called from the input monitor (on the loop) when the user takes
+        over. `at`: time.monotonic when the key was pressed (None: now)."""
+        if reason == ANSWER_KEY and self._answers_prompt(keycode, time.monotonic() if at is None else at):
             # The user is typing the answer to a terminal confirmation (y,
             # Return), or its Return arrived late: not a takeover. The kill
             # switch (Esc twice) and a mouse takeover still stop the line.
@@ -836,6 +852,7 @@ class Brain:
 
         async def answered(c: Command, v: Verdict) -> bool:
             self._answering = True
+            self._asked_t = time.monotonic()
             try:
                 return await confirm(c, v)
             finally:

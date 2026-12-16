@@ -259,19 +259,24 @@ class GeminiLiveSession:
             proxy=ws_proxy(url),
         )
         self._ws = await self._ws_cm.__aenter__()
-        if timing is not None:
-            timing.mark_headers()
+        try:
+            if timing is not None:
+                timing.mark_headers()
 
-        setup_msg = build_setup_message(
-            self.model,
-            self.config,
-            system_instruction=self.system_instruction,
-            tools=self.tools,
-            max_tokens=self.max_tokens,
-            resumption_handle=self.state.valid_handle(self._clock()),
-        )
-        await self._send_json(setup_msg)
-        await self._await_setup_complete()
+            setup_msg = build_setup_message(
+                self.model,
+                self.config,
+                system_instruction=self.system_instruction,
+                tools=self.tools,
+                max_tokens=self.max_tokens,
+                resumption_handle=self.state.valid_handle(self._clock()),
+            )
+            await self._send_json(setup_msg)
+            await self._await_setup_complete()
+        except BaseException:
+            # A socket that never finished setup is closed, not left in self._ws.
+            await self.close()
+            raise
 
     def _ws_closed_error(self, exc: ConnectionClosed) -> ProviderError:
         close = exc.rcvd or exc.sent
@@ -283,9 +288,13 @@ class GeminiLiveSession:
     async def _await_setup_complete(self) -> None:
         deadline = self._clock() + self.config.recv_timeout_s
         while True:
-            remaining = max(0.1, deadline - self._clock())
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise ProviderError("Gemini Live setup timed out")
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
+            except TimeoutError as exc:
+                raise ProviderError("Gemini Live setup timed out") from exc
             except ConnectionClosed as exc:
                 raise self._ws_closed_error(exc) from exc
             msg = _decode_ws_message(raw)
@@ -347,7 +356,8 @@ class GeminiLiveSession:
         """
         while True:
             if self.state.go_away_received and self.state.valid_handle(self._clock()):
-                await self._rotate()
+                if not await self._rotate():
+                    raise ProviderError("Gemini Live WebSocket rotation failed")
             ws = self._ws
             if ws is None:
                 raise ProviderError("Gemini Live WebSocket is not connected")

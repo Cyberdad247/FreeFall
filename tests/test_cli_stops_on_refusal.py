@@ -7,14 +7,19 @@ unchanged.
 """
 
 import asyncio
+import sys
 import threading
 import time
 
 import pytest
 
+from freefall.act import windows
+from freefall.brain import loop
+from freefall.brain.loop import RETURN_KEYCODES
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 
+from coarse_clock import as_windows_clock
 from test_brain import make
 
 
@@ -80,11 +85,12 @@ def test_esc_twice_during_typing_still_stops_the_run_with_its_own_reason():
     assert [(e.kind, e.text) for e in backend.posted] == [("unicode", "x" * 20)]
 
 
-def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s):
+def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s, pace_s=0.03):
     """
     Return). The monitor's callback for one more key runs delay_s after the
     prompt returned, on the tap thread as on a real Mac, while the backend
-    types 20 characters per paced chunk. Fake input only."""
+    types 20 characters per chunk, pace_s apart (the event loop is blocked
+    while it posts one). Fake input only."""
     script = 'type "' + "x" * 45 + '"\n'
     brain, provider, backend, _ = make(
         script, decider=FakeDecider({"risk": 4}), dry_run=False, max_turns=1, app_response_timeout_s=0.01
@@ -110,7 +116,7 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s):
     def paced(event):
         post(event)
         if event.kind == "unicode":
-            time.sleep(0.03)
+            time.sleep(pace_s)
 
     backend.post = paced
     try:
@@ -121,14 +127,53 @@ def approved_type_line_with_a_key_after_the_prompt(keycode, delay_s):
     return brain, backend, result
 
 
+# The Return keys the input monitor reports on each OS: Return and keypad
+# Enter (kVK_Return, kVK_ANSI_KeypadEnter) on a Mac, VK_RETURN (both Enter
+# keys) on Windows, which brain/loop.py's RETURN_KEYCODES picks by host.
+RETURN_KEYS = {"macos": [36, 76], "windows": [windows.VK_NAMES["return"]]}
+
+
+def test_the_brain_reads_the_return_keys_of_its_own_os():
+    assert RETURN_KEYCODES == frozenset(RETURN_KEYS["windows" if sys.platform == "win32" else "macos"])
+
+
+@pytest.mark.parametrize("clock", ["fine", "windows"])
 @pytest.mark.parametrize("delay_s", [0.01, 0.02, 0.03])
-@pytest.mark.parametrize("keycode", [36, 76])
-def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(keycode, delay_s):
+@pytest.mark.parametrize(("host", "keycode"), [(h, k) for h, keys in RETURN_KEYS.items() for k in keys])
+def test_a_late_return_after_the_prompt_does_not_cut_the_approved_line(host, keycode, delay_s, clock, monkeypatch):
     # code-keeper's probe: with the raw monitor count this typed 20 or 40
     # of 45 characters and stopped with "typing interrupted by user input".
+    # The brain reads the late key as `host` does, so a Windows Return is
+    # checked on every runner; "windows" also ticks the clock in 15.6 ms
+    # steps, as on the Windows runner.
+    monkeypatch.setattr(loop, "RETURN_KEYCODES", frozenset(RETURN_KEYS[host]))
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
     brain, backend, result = approved_type_line_with_a_key_after_the_prompt(keycode, delay_s)
     assert "".join(e.text for e in backend.posted) == "x" * 45
     assert brain.takeovers == 0 and "typing interrupted" not in (result.summary or "")
+
+
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_late_return_the_busy_loop_handles_after_the_grace_window_is_still_the_answer(clock, monkeypatch):
+    # The Return comes 20 ms after the prompt closed, but the loop is busy
+    # posting the first chunk for 0.25 s and handles its callback only then,
+    # past ANSWER_GRACE_S. The window counts from when the key was pressed
+    # (on the monitor's thread), not from when the loop got to it: a slow
+    # or loaded machine must not cut the approved line.
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
+    keycode = min(RETURN_KEYCODES)
+    brain, backend, result = approved_type_line_with_a_key_after_the_prompt(keycode, 0.02, pace_s=0.25)
+    assert "".join(e.text for e in backend.posted) == "x" * 45
+    assert brain.takeovers == 0 and "typing interrupted" not in (result.summary or "")
+
+
+def test_another_key_the_busy_loop_handles_late_is_still_a_takeover():
+    # The same late handling for a key that is not Return: still a takeover.
+    brain, backend, result = approved_type_line_with_a_key_after_the_prompt(0, 0.02, pace_s=0.25)
+    assert len("".join(e.text for e in backend.posted)) < 45
+    assert brain.takeovers == 1 and result.status == "stopped"
 
 
 @pytest.mark.parametrize("delay_s", [0.01, 0.03])

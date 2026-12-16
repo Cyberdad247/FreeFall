@@ -784,3 +784,55 @@ def test_live_ws_closed_includes_redacted_reason():
     assert "code=1007" in msg
     assert "Invalid key" in msg
     assert "AIzaSySecretValue" not in msg
+
+
+def test_live_failed_goaway_rotation_closes_socket_and_raises():
+    first, second = AsyncMock(), AsyncMock()
+    first.__aenter__.return_value.recv.side_effect = [
+        json.dumps({"setupComplete": {}}),
+        json.dumps({"sessionResumptionUpdate": {"newHandle": "h1", "resumable": True}}),
+        json.dumps({"goAway": {"timeLeft": "30s"}}),
+    ]
+    second_calls = 0
+
+    async def second_recv():
+        nonlocal second_calls
+        second_calls += 1
+        if second_calls == 1:
+            return json.dumps({"error": {"status": "INVALID_ARGUMENT"}})
+        await asyncio.Future()
+
+    second.__aenter__.return_value.recv.side_effect = second_recv
+
+    async def _run():
+        provider = GeminiLiveProvider(api_key="k")
+        with patch("freefall.providers.gemini_live.connect", side_effect=[first, second]):
+            async with provider.open_session() as session:
+                await session.recv_message()  # sessionResumptionUpdate
+                await session.recv_message()  # goAway
+                with pytest.raises(ProviderError, match="rotation failed"):
+                    await asyncio.wait_for(session.recv_message(), timeout=0.5)
+                assert second.__aexit__.await_count == 1
+                assert session._ws is None
+
+    asyncio.run(_run())
+
+
+def test_live_setup_timeout_closes_socket_and_raises_provider_error():
+    cm = AsyncMock()
+
+    async def block_recv():
+        await asyncio.Future()
+
+    cm.__aenter__.return_value.recv.side_effect = block_recv
+
+    async def _run():
+        provider = GeminiLiveProvider(api_key="k", config=LiveSessionConfig(recv_timeout_s=0.05))
+        session = provider.open_session()
+        with patch("freefall.providers.gemini_live.connect", return_value=cm):
+            with pytest.raises(ProviderError, match="timed out"):
+                await session.connect()
+        assert cm.__aexit__.await_count == 1
+        assert session._ws is None
+
+    asyncio.run(_run())

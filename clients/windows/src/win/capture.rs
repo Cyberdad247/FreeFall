@@ -167,20 +167,27 @@ impl Stream {
             }
             if let Some(f) = newest {
                 let content = f.ContentSize().map_err(err("content size"))?;
-                let surface = f.Surface().map_err(err("surface"))?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
-                // SAFETY: the surface wraps a D3D11 texture on our device.
-                let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
-                let img = d3d.read(&texture, content);
-                let _ = f.Close();
-                if content.Width != self.size.Width || content.Height != self.size.Height {
-                    // The window or monitor changed size: new buffers for the next frames.
-                    self.pool
-                        .Recreate(&d3d.winrt, FORMAT, 2, content)
-                        .map_err(err("recreate"))?;
-                    self.size = content;
+                if !frame::has_pixels(content.Width, content.Height) {
+                    // A minimized or mid-resize window sends an empty frame:
+                    // skip it (Recreate would fail with E_INVALIDARG) and keep
+                    // the last frame, as for an unchanged screen.
+                    let _ = f.Close();
+                } else {
+                    let surface = f.Surface().map_err(err("surface"))?;
+                    let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(err("surface access"))?;
+                    // SAFETY: the surface wraps a D3D11 texture on our device.
+                    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(err("texture"))?;
+                    let img = d3d.read(&texture, content);
+                    let _ = f.Close();
+                    if content.Width != self.size.Width || content.Height != self.size.Height {
+                        // The window or monitor changed size: new buffers for the next frames.
+                        self.pool
+                            .Recreate(&d3d.winrt, FORMAT, 2, content)
+                            .map_err(err("recreate"))?;
+                        self.size = content;
+                    }
+                    self.last = Some(img?);
                 }
-                self.last = Some(img?);
             }
             if self.last.is_some() || Instant::now() >= deadline {
                 break;

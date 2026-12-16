@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from freefall import config
@@ -33,3 +35,33 @@ def test_explicit_config_expands_home(monkeypatch, tmp_path):
     monkeypatch.delenv("FREEFALL_MAX_TURNS", raising=False)
     (tmp_path / "freefall-test.toml").write_text("max_turns = 29\n", encoding="utf-8")
     assert config.load_config("~/freefall-test.toml").max_turns == 29
+
+
+@pytest.mark.parametrize(
+    ("env", "value"),
+    [
+        ("FREEFALL_MAX_TURNS", "abc"),
+        ("FREEFALL_FPS", "fast"),
+        ("FREEFALL_DISPLAY", "main"),
+    ],
+)
+def test_invalid_env_var_raises_config_error(env, value, monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "absent.toml"])
+    monkeypatch.setenv(env, value)
+    with pytest.raises(config.ConfigError, match=env):
+        config.load_config()
+
+
+def test_cli_reports_invalid_env_var_cleanly(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "absent.toml"])
+    monkeypatch.setenv("FREEFALL_MAX_TURNS", "abc")
+
+    assert main(["doctor"]) == 2
+    captured = capsys.readouterr()
+    assert "FREEFALL_MAX_TURNS" in captured.err
+    assert captured.out == ""
+
+    assert main(["notes", "--json"]) == 2
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert "FREEFALL_MAX_TURNS" in payload["error"]

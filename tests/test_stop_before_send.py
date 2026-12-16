@@ -28,6 +28,7 @@ from freefall.clock import SessionClock
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
+from coarse_clock import as_windows_clock
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import AX_FOCUS_FAILED, SafetyGate
 from freefall.safety.killswitch import KillSwitch
@@ -274,6 +275,31 @@ def test_any_other_key_just_after_the_prompt_closes_is_a_takeover(keycode):
     assert brain.interrupted.is_set() and brain.takeovers == 1
 
 
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_key_is_judged_by_when_it_was_pressed_not_when_the_loop_handles_it(clock, monkeypatch):
+    # The monitor stamps each key on its own thread (cli.watch_user_input);
+    # the loop can handle it long after the prompt closed.
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
+
+    async def confirm(cmd, verdict):
+        await asyncio.sleep(0.05)  # the user reads the prompt and types y, Return
+        return True
+
+    brain, gate, sink, _ = build(risk=4, confirm=confirm)
+    before = time.monotonic() - 1.0
+    dispatch(brain, "click 10 10")
+    asked, answered = brain._asked_t, brain._answered_t
+    assert before < asked < answered
+    late = answered + 2 * ANSWER_GRACE_S  # the loop gets to the keys only now
+    monkeypatch.setattr(time, "monotonic", lambda: late)
+    brain.interrupt("user key_down", 16, at=asked)  # "y", typed while the prompt was open
+    brain.interrupt("user key_down", min(RETURN_KEYCODES), at=answered + 0.02)  # its late Return
+    assert not brain.interrupted.is_set() and brain.takeovers == 0
+    brain.interrupt("user key_down", 16, at=before)  # pressed before the prompt opened
+    assert brain.interrupted.is_set() and brain.takeovers == 1
+
+
 def test_keys_while_the_prompt_is_open_are_the_answer_whatever_they_are():
     holder = {}
     keys = [("user key_down", 16), ("user key_down", 0), ("user key_down", 36)]
@@ -373,11 +399,19 @@ def test_a_skipped_click_is_not_the_turns_click_for_the_no_change_done_check():
     assert not any("No visible screen change" in f for f in brain.feedback)
 
 
-def test_a_skipped_click_does_not_move_the_click_time():
+@pytest.mark.parametrize("clock", ["fine", "windows"])
+def test_a_skipped_click_does_not_move_the_click_time(clock, monkeypatch):
+    if clock == "windows":
+        as_windows_clock(monkeypatch)
     brain, gate, sink, _ = build()
     first = dispatch(brain, "click 10 10")
     changes = brain._changes_at_mutation
     assert brain._last_dispatch_t == first.dispatched_t
+    # On a 15.6 ms clock both clicks often read the same time, and then the
+    # checks below could not tell them apart. The click that ran is put one
+    # second in the past, so the skipped click's time differs from it on
+    # any clock and moving the click time to it would show.
+    first.dispatched_t = brain._last_dispatch_t = first.dispatched_t - 1.0
     gate.hook = lambda kw: stop_on(brain, "interrupt")
     skipped = dispatch(brain, "click 20 20")
     assert skipped.extra["skipped"] == "interrupted" and skipped.dispatched_t > first.dispatched_t

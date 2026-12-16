@@ -444,13 +444,20 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
-    for f in fields(cfg):
-        raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
-        if raw is not None and not isinstance(getattr(cfg, f.name), dict):
-            setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
-    for env, name in FREEFALL_ENVS.items():
-        if os.environ.get(env):
-            setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
+    # A malformed number in the environment is a ConfigError (a clean exit 2,
+    # JSON for `notes --json`), not a ValueError traceback.
+    env_overrides = [
+        (f"FREEFALL_{f.name.upper()}", f.name, os.environ.get(f"FREEFALL_{f.name.upper()}"))
+        for f in fields(cfg)
+        if not isinstance(getattr(cfg, f.name), dict)
+    ] + [(env, name, os.environ.get(env) or None) for env, name in FREEFALL_ENVS.items()]
+    for env, name, raw in env_overrides:
+        if raw is None:
+            continue
+        try:
+            setattr(cfg, name, _coerce(getattr(cfg, name), raw))
+        except ValueError as exc:
+            raise ConfigError(f"invalid {env}={raw!r}: {exc}") from exc
     if overrides:
         _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
     # Path("") is the current directory. Only store notes, tasks or logs
