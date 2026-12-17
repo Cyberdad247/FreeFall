@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Optional
 
-from freefall.engine import DurableAgentRunner, PermissionPolicy
+from freefall.engine import DurableAgentRunner, PermissionPolicy, TaskManager, analyze_intent
 from freefall.hud_theme import (
     TOKENS,
     apply_windows_rounded_corners,
@@ -1841,24 +1841,19 @@ class FreefallHUD:
 
     def _should_use_durable_engine(self, task: str) -> bool:
         low = task.lower()
-        ui_terms = ("open chrome", "chrome profile", "browser", "youtube", "gmail", "click ", "screenshot")
+        ui_terms = ("open chrome", "chrome profile", "youtube", "gmail", "click ", "screenshot")
         if any(t in low for t in ui_terms):
             return False
-        engine_terms = (
-            "codebase",
-            "index ",
-            "pytest",
-            "unit test",
-            "run test",
-            "validate syntax",
-            "git status",
-            "git diff",
-            "terminal",
-            "debug ",
-            "build ",
-            "refactor ",
-        )
-        return any(t in low for t in engine_terms)
+        intent = analyze_intent(task)
+        return intent.primary_domain in {
+            "coding",
+            "fullstack",
+            "website",
+            "data",
+            "filesystem",
+            "research",
+            "hybrid_parallel",
+        }
 
     def _start_durable_engine_task(self, task: str) -> None:
         self.overlay.clear()
@@ -1871,6 +1866,9 @@ class FreefallHUD:
         self._set_status(self._running_status_text(), AMBER)
         self._show_reply(f"Planning & executing: {task}")
 
+        if not hasattr(self, "_task_manager"):
+            self._task_manager = TaskManager(max_workers=4)
+
         policy = PermissionPolicy(
             user_id="local",
             workspace_root=REPO_DIR,
@@ -1882,7 +1880,7 @@ class FreefallHUD:
             allow_browser=bool(self.settings.get("input_access", True)),
             confirm_irreversible=bool(self.safe_checks.get()),
         )
-        runner = DurableAgentRunner(policy=policy)
+        runner = DurableAgentRunner(policy=policy, desktop_lease=self._task_manager.desktop_lease)
         self._active_engine_runner = runner
         self._active_engine_task_id = None
 

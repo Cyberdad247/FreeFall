@@ -514,10 +514,10 @@ def test_19_benchmark_metrics_summary(tmp_path: Path) -> None:
         completable_total += 1
         t0 = time.perf_counter()
         r = _make_runner(tmp_path, custom_handlers={
-            "desktop_execute": lambda s, st: {"ok": True, "summary": "ok"},
-            "desktop_verify": lambda s, st: {"ok": True, "summary": "ok"},
-            "browser_execute": lambda s, st: {"ok": True, "summary": "ok"},
-            "browser_verify": lambda s, st: {"ok": True, "summary": "ok"},
+            "desktop_execute": lambda s, st, _i=i: {"ok": True, "summary": f"Opened window {_i}", "window_title": f"Window {_i}"},
+            "desktop_verify": lambda s, st, _i=i: {"ok": True, "summary": f"Verified window {_i}"},
+            "browser_execute": lambda s, st, _i=i: {"ok": True, "summary": f"Navigated example.com/{_i}", "url": f"https://example.com/{_i}"},
+            "browser_verify": lambda s, st, _i=i: {"ok": True, "summary": f"Verified example.com/{_i}"},
         })
         if i % 3 == 0:
             out = r.run(f"Create file f{i}.txt", context={"target_file": f"f{i}.txt", "content": f"v{i}"})

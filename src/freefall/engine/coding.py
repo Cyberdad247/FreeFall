@@ -1,4 +1,4 @@
-"""Dedicated authorized coding execution engine (FS, index, git, syntax, tests, build)."""
+"""Autonomous software engineering execution engine (FS, AST/symbol index, git, builds, tests, process supervision)."""
 
 from __future__ import annotations
 
@@ -6,16 +6,40 @@ import ast
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .security import AuthorizationGuard, redact_secrets
 
-SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "runs", "target"})
-CODE_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".html", ".css", ".md", ".toml", ".rs"})
+SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "runs", "target", "dist", "build"})
+CODE_EXTS = frozenset({
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs",
+    ".java", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs",
+    ".rs", ".go", ".swift", ".sql", ".html", ".htm", ".css",
+    ".json", ".toml", ".yaml", ".yml", ".md",
+})
+
+EXT_TO_LANG: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "typescript", ".tsx": "typescript",
+    ".java": "java",
+    ".c": "c", ".h": "c",
+    ".cpp": "cpp", ".hpp": "cpp", ".cc": "cpp",
+    ".cs": "csharp",
+    ".rs": "rust",
+    ".go": "go",
+    ".swift": "swift",
+    ".sql": "sql",
+    ".html": "html", ".htm": "html",
+    ".css": "css",
+}
 
 
 @dataclass
@@ -40,42 +64,162 @@ class CodebaseIndex:
     root: Path
     files: list[str] = field(default_factory=list)
     symbols: dict[str, list[str]] = field(default_factory=dict)
+    imports: dict[str, list[str]] = field(default_factory=dict)
+    languages: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RepoDiscovery:
+    root: str
+    languages: list[str]
+    frameworks: list[str]
+    package_managers: list[str]
+    test_commands: list[str]
+    build_commands: list[str]
+    file_count: int
+
+
+@dataclass
+class ManagedProcess:
+    pid_key: str
+    command: str
+    proc: subprocess.Popen[str]
+    output_lines: list[str] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class CodingEngine:
-    """Authorized direct filesystem, codebase, git, terminal, and test execution."""
+    """Authorized direct filesystem, AST/repository intelligence, git, build, test, and process supervision."""
 
     def __init__(self, guard: AuthorizationGuard) -> None:
         self.guard = guard
         self.root = guard.workspace_root
+        self._processes: dict[str, ManagedProcess] = {}
 
-    def index_codebase(self, max_files: int = 500) -> CodebaseIndex:
+    def list_dir(self, path: str | Path = ".") -> list[dict[str, Any]]:
+        safe = self.guard.resolve_safe_path(path, write=False)
+        if not safe.is_dir():
+            raise NotADirectoryError(f"{safe} is not a directory")
+        entries: list[dict[str, Any]] = []
+        for item in sorted(safe.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if item.name in SKIP_DIRS:
+                continue
+            entries.append({
+                "name": item.name,
+                "type": "dir" if item.is_dir() else "file",
+                "size": item.stat().st_size if item.is_file() else 0,
+            })
+        return entries
+
+    def index_codebase(self, max_files: int = 800) -> CodebaseIndex:
         self.guard.check_capability("coding")
         idx = CodebaseIndex(root=self.root)
-        sym_re = re.compile(r"^\s*(?:def|async\s+def|class|function|export\s+(?:function|class|const))\s+([A-Za-z_][A-Za-z0-9_]*)")
+        langs: set[str] = set()
+        sym_re = re.compile(
+            r"^\s*(?:public\s+|private\s+|async\s+)?(?:def|class|function|fn|func|struct|interface|enum|export\s+(?:function|class|const))\s+([A-Za-z_][A-Za-z0-9_]*)"
+        )
         for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
             for fn in filenames:
                 p = Path(dirpath) / fn
-                if p.suffix.lower() not in CODE_EXTS:
+                ext = p.suffix.lower()
+                if ext not in CODE_EXTS:
                     continue
+                if ext in EXT_TO_LANG:
+                    langs.add(EXT_TO_LANG[ext])
                 rel = str(p.relative_to(self.root)).replace("\\", "/")
                 idx.files.append(rel)
-                if p.suffix.lower() in {".py", ".ts", ".tsx", ".js", ".jsx"}:
+                if ext == ".py":
+                    info = self._inspect_python_ast_safe(p)
+                    if info["symbols"]:
+                        idx.symbols[rel] = info["symbols"]
+                    if info["imports"]:
+                        idx.imports[rel] = info["imports"]
+                elif ext in {".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".java", ".cs", ".cpp", ".c", ".swift"}:
                     try:
                         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:300]
-                        found = []
-                        for line in lines:
-                            m = sym_re.match(line)
-                            if m:
-                                found.append(m.group(1))
+                        found = [m.group(1) for line in lines if (m := sym_re.match(line))]
                         if found:
                             idx.symbols[rel] = found
                     except OSError:
                         pass
                 if len(idx.files) >= max_files:
+                    idx.languages = sorted(langs)
                     return idx
+        idx.languages = sorted(langs)
         return idx
+
+    @staticmethod
+    def _inspect_python_ast_safe(path: Path) -> dict[str, list[str]]:
+        symbols: list[str] = []
+        imports: list[str] = []
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    symbols.append(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imports.append(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imports.append(node.module)
+        except Exception:
+            pass
+        return {"symbols": symbols, "imports": sorted(set(imports))}
+
+    def inspect_ast(self, path: str | Path) -> dict[str, Any]:
+        safe = self.guard.resolve_safe_path(path, write=False)
+        if safe.suffix.lower() != ".py":
+            return {"file": safe.name, "symbols": [], "imports": []}
+        info = self._inspect_python_ast_safe(safe)
+        return {"file": safe.name, **info}
+
+    def discover_repository(self) -> RepoDiscovery:
+        idx = self.index_codebase()
+        pkg_managers: list[str] = []
+        frameworks: list[str] = []
+        test_cmds: list[str] = []
+        build_cmds: list[str] = []
+
+        if (self.root / "pyproject.toml").exists() or (self.root / "requirements.txt").exists() or "python" in idx.languages:
+            pkg_managers.append("pip/uv")
+            if (self.root / "pytest.ini").exists() or (self.root / "pyproject.toml").exists() or any("test_" in f for f in idx.files):
+                test_cmds.append(f'"{sys.executable}" -m pytest -q')
+        if (self.root / "package.json").exists():
+            pkg_managers.append("npm")
+            try:
+                pkg = json.loads((self.root / "package.json").read_text(encoding="utf-8"))
+                scripts = pkg.get("scripts", {})
+                if "test" in scripts:
+                    test_cmds.append("npm test")
+                if "build" in scripts:
+                    build_cmds.append("npm run build")
+                deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+                for fw in ("react", "next", "vue", "express", "fastapi", "vite", "tailwindcss"):
+                    if fw in deps:
+                        frameworks.append(fw)
+            except Exception:
+                pass
+        if (self.root / "Cargo.toml").exists():
+            pkg_managers.append("cargo")
+            test_cmds.append("cargo test")
+            build_cmds.append("cargo build")
+        if (self.root / "go.mod").exists():
+            pkg_managers.append("go")
+            test_cmds.append("go test ./...")
+            build_cmds.append("go build ./...")
+        if any(f.endswith(".html") for f in idx.files):
+            frameworks.append("html/css")
+
+        return RepoDiscovery(
+            root=str(self.root),
+            languages=idx.languages,
+            frameworks=sorted(set(frameworks)),
+            package_managers=pkg_managers,
+            test_commands=test_cmds,
+            build_commands=build_cmds,
+            file_count=len(idx.files),
+        )
 
     def search_code(self, pattern: str, max_hits: int = 40) -> list[dict[str, str | int]]:
         self.guard.check_capability("coding")
@@ -112,7 +256,19 @@ class CodingEngine:
         safe.write_text(text.replace(target, replacement, 1), encoding="utf-8")
         return safe
 
-    def run_terminal(self, command: str, timeout_s: float = 60.0) -> TerminalResult:
+    def apply_patch(self, path: str | Path, edits: list[dict[str, str]]) -> Path:
+        safe = self.guard.resolve_safe_path(path, write=True)
+        text = safe.read_text(encoding="utf-8")
+        for edit in edits:
+            t = edit["target"]
+            r = edit["replacement"]
+            if t not in text:
+                raise ValueError(f"Patch target not found in {safe.name}: {t[:60]}")
+            text = text.replace(t, r, 1)
+        safe.write_text(text, encoding="utf-8")
+        return safe
+
+    def run_terminal(self, command: str, timeout_s: float = 120.0) -> TerminalResult:
         cmd = self.guard.check_terminal_command(command)
         try:
             proc = subprocess.run(
@@ -140,6 +296,58 @@ class CodingEngine:
                 timed_out=True,
             )
 
+    def start_background_process(self, command: str) -> dict[str, Any]:
+        cmd = self.guard.check_terminal_command(command)
+        pid_key = f"proc_{uuid.uuid4().hex[:8]}"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.root),
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        mp = ManagedProcess(pid_key=pid_key, command=redact_secrets(cmd), proc=proc)
+        self._processes[pid_key] = mp
+
+        def _pump() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                with mp.lock:
+                    mp.output_lines.append(redact_secrets(line.rstrip("\r\n")))
+                    if len(mp.output_lines) > 500:
+                        mp.output_lines = mp.output_lines[-500:]
+
+        threading.Thread(target=_pump, daemon=True).start()
+        return {"pid_key": pid_key, "pid": proc.pid, "running": proc.poll() is None}
+
+    def read_process_output(self, pid_key: str) -> dict[str, Any]:
+        mp = self._processes.get(pid_key)
+        if mp is None:
+            raise ValueError(f"Unknown process {pid_key}")
+        with mp.lock:
+            lines = list(mp.output_lines)
+        rc = mp.proc.poll()
+        return {"pid_key": pid_key, "running": rc is None, "exit_code": rc, "output": "\n".join(lines)}
+
+    def stop_background_process(self, pid_key: str) -> dict[str, Any]:
+        mp = self._processes.pop(pid_key, None)
+        if mp is None:
+            return {"stopped": False, "reason": "not_found"}
+        if mp.proc.poll() is None:
+            mp.proc.terminate()
+            try:
+                mp.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                mp.proc.kill()
+        return {"stopped": True, "exit_code": mp.proc.poll()}
+
+    def cleanup_processes(self) -> None:
+        for k in list(self._processes.keys()):
+            self.stop_background_process(k)
+
     def git_status(self) -> TerminalResult:
         self.guard.check_capability("git")
         return self.run_terminal("git status --short")
@@ -164,12 +372,42 @@ class CodingEngine:
                 return True, f"JSON syntax OK: {safe.name}"
             except ValueError as exc:
                 return False, f"JSON error in {safe.name}: {exc}"
-        if suffix in {".js", ".mjs"}:
+        if suffix in {".js", ".mjs"} and shutil.which("node"):
             res = self.run_terminal(f'node --check "{safe}"', timeout_s=15.0)
             return res.exit_code == 0, res.stderr or res.stdout or f"JS syntax checked: {safe.name}"
+        if suffix in {".html", ".htm"}:
+            has_tag = "<html" in text.lower() or "<!doctype" in text.lower() or "<body" in text.lower()
+            return has_tag, f"HTML structure {'OK' if has_tag else 'missing root tags'}: {safe.name}"
         return True, f"File readable ({len(text)} chars): {safe.name}"
 
-    def run_tests(self, test_cmd: Optional[str] = None, timeout_s: float = 90.0) -> TestRunResult:
+    def install_dependencies(self, packages: list[str] | None = None, timeout_s: float = 180.0) -> TerminalResult:
+        self.guard.check_capability("terminal")
+        if packages:
+            safe_pkgs = [p for p in packages if re.match(r"^[A-Za-z0-9_.\-\[\]=<>!]+$", p)]
+            if not safe_pkgs:
+                raise ValueError("No valid package names provided")
+            return self.run_terminal(f'"{sys.executable}" -m pip install ' + " ".join(safe_pkgs), timeout_s=timeout_s)
+        if (self.root / "requirements.txt").exists():
+            return self.run_terminal(f'"{sys.executable}" -m pip install -r requirements.txt', timeout_s=timeout_s)
+        if (self.root / "package.json").exists():
+            return self.run_terminal("npm install", timeout_s=timeout_s)
+        return TerminalResult(command="noop", exit_code=0, stdout="No dependency manifest found", stderr="")
+
+    def run_build(self, build_cmd: Optional[str] = None, timeout_s: float = 180.0) -> TerminalResult:
+        if build_cmd:
+            return self.run_terminal(build_cmd, timeout_s=timeout_s)
+        disc = self.discover_repository()
+        if disc.build_commands:
+            return self.run_terminal(disc.build_commands[0], timeout_s=timeout_s)
+        # Validate syntax of all Python/JSON/HTML files as deterministic build check
+        idx = self.index_codebase()
+        for rel in idx.files:
+            ok, msg = self.validate_syntax(rel)
+            if not ok:
+                return TerminalResult(command="syntax_build_check", exit_code=1, stdout="", stderr=msg)
+        return TerminalResult(command="syntax_build_check", exit_code=0, stdout=f"Validated {len(idx.files)} files", stderr="")
+
+    def run_tests(self, test_cmd: Optional[str] = None, timeout_s: float = 180.0) -> TestRunResult:
         if test_cmd:
             res = self.run_terminal(test_cmd, timeout_s=timeout_s)
         elif (self.root / "pytest.ini").exists() or (self.root / "pyproject.toml").exists() or any(self.root.glob("test_*.py")) or (self.root / "tests").exists():
@@ -185,10 +423,35 @@ class CodingEngine:
 
     @staticmethod
     def diagnose_runtime_error(output: str) -> dict[str, str]:
-        """Extract structured error diagnosis from test/build/runtime output."""
+        """Extract structured error diagnosis and suggested repair from test/build/runtime output."""
         text = output or ""
-        for kind in ("SyntaxError", "ModuleNotFoundError", "ImportError", "AssertionError", "TypeError", "NameError", "FileNotFoundError", "PermissionError", "TimeoutError"):
+        file_m = re.search(r'File "([^"]+)", line (\d+)', text)
+        mod_m = re.search(r"No module named ['\"]([^'\"]+)['\"]", text)
+        for kind in (
+            "SyntaxError",
+            "IndentationError",
+            "ModuleNotFoundError",
+            "ImportError",
+            "AssertionError",
+            "TypeError",
+            "NameError",
+            "FileNotFoundError",
+            "PermissionError",
+            "TimeoutError",
+        ):
             m = re.search(rf"({kind}:[^\n]+)", text)
             if m:
-                return {"kind": kind, "detail": m.group(1).strip()}
-        return {"kind": "RuntimeError", "detail": text.strip().splitlines()[-1] if text.strip() else "unknown error"}
+                return {
+                    "kind": kind,
+                    "detail": m.group(1).strip(),
+                    "file": file_m.group(1) if file_m else "",
+                    "line": file_m.group(2) if file_m else "",
+                    "missing_module": mod_m.group(1) if mod_m else "",
+                }
+        return {
+            "kind": "RuntimeError",
+            "detail": text.strip().splitlines()[-1] if text.strip() else "unknown error",
+            "file": file_m.group(1) if file_m else "",
+            "line": file_m.group(2) if file_m else "",
+            "missing_module": "",
+        }
