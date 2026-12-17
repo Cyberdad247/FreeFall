@@ -75,6 +75,23 @@ def key_event(wparam: int, info: KBDLLHOOKSTRUCT) -> tuple[str, int, bool] | Non
     return "key_down", int(info.vkCode), int(info.dwExtraInfo) == OUR_TAG
 
 
+MOUSE_MOVE_DEADZONE_PX = 40
+
+
+def should_report_mouse_move(
+    last_pt: tuple[int, int] | None,
+    x: int,
+    y: int,
+    deadzone_px: int = MOUSE_MOVE_DEADZONE_PX,
+) -> bool:
+    """True only when pointer moved deliberately beyond the jitter deadzone."""
+    if last_pt is None:
+        return False
+    dx = x - last_pt[0]
+    dy = y - last_pt[1]
+    return (dx * dx + dy * dy) >= (deadzone_px * deadzone_px)
+
+
 def mouse_event(wparam: int, info: MSLLHOOKSTRUCT) -> tuple[str, bool] | None:
     """(kind, tagged) for the mouse messages the tap cares about, else None."""
     kind = MOUSE_KINDS.get(wparam)
@@ -129,12 +146,24 @@ def run_hook(monitor) -> None:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
+    last_mouse_pt: list[tuple[int, int] | None] = [None]
+
     def mouse_proc(n_code, wparam, lparam):
         if n_code >= 0:
             try:
-                parsed = mouse_event(int(wparam), MSLLHOOKSTRUCT.from_address(int(lparam)))
+                info = MSLLHOOKSTRUCT.from_address(int(lparam))
+                parsed = mouse_event(int(wparam), info)
                 if parsed:
                     kind, tagged = parsed
+                    if kind == "mouse_move" and not tagged:
+                        x, y = int(info.pt.x), int(info.pt.y)
+                        if not should_report_mouse_move(last_mouse_pt[0], x, y):
+                            if last_mouse_pt[0] is None:
+                                last_mouse_pt[0] = (x, y)
+                            return user32.CallNextHookEx(None, n_code, wparam, lparam)
+                        last_mouse_pt[0] = (x, y)
+                    elif kind == "mouse_move" and tagged:
+                        last_mouse_pt[0] = (int(info.pt.x), int(info.pt.y))
                     monitor.handle(kind, None, tagged)
             except Exception:
                 pass

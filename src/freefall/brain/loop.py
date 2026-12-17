@@ -1524,7 +1524,7 @@ class Brain:
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
-            if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
+            if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 2.2:
                 continue
             checked_seq = f.seq
             if self._small_change(f, base):
