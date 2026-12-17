@@ -270,6 +270,11 @@ class CodingEngine:
 
     def run_terminal(self, command: str, timeout_s: float = 120.0) -> TerminalResult:
         cmd = self.guard.check_terminal_command(command)
+        # Avoid Windows Microsoft Store stub 'python.exe' when bare python/python3/pytest is invoked
+        if re.match(r"^(?:python3?|py)\s+", cmd):
+            cmd = re.sub(r"^(?:python3?|py)\s+", lambda _m: f'"{sys.executable}" ', cmd, count=1)
+        elif re.match(r"^pytest(?:\s+|$)", cmd):
+            cmd = re.sub(r"^pytest(?:\s+|$)", lambda _m: f'"{sys.executable}" -m pytest ', cmd, count=1).strip()
         try:
             proc = subprocess.run(
                 cmd,

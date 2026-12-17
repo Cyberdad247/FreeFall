@@ -21,7 +21,7 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Optional
 
-from freefall.engine import DurableAgentRunner, PermissionPolicy, TaskManager, analyze_intent
+from freefall.engine import DurableAgentRunner, PermissionPolicy, TaskManager, analyze_intent, resolve_task_workspace
 from freefall.hud_theme import (
     TOKENS,
     apply_windows_rounded_corners,
@@ -1869,9 +1869,20 @@ class FreefallHUD:
         if not hasattr(self, "_task_manager"):
             self._task_manager = TaskManager(max_workers=4)
 
+        workspace = resolve_task_workspace(task, install_repo_dir=REPO_DIR)
+        openrouter_key = load_openrouter_key()
+        deepseek_key = load_deepseek_key()
+        openai_key = load_openai_key()
+        if openrouter_key:
+            os.environ["OPENROUTER_API_KEY"] = openrouter_key
+        if deepseek_key:
+            os.environ["DEEPSEEK_API_KEY"] = deepseek_key
+        if openai_key:
+            os.environ["OPENAI_API_KEY"] = openai_key
+
         policy = PermissionPolicy(
             user_id="local",
-            workspace_root=REPO_DIR,
+            workspace_root=workspace,
             allow_fs_read=True,
             allow_fs_write=bool(self.settings.get("input_access", True)),
             allow_terminal=bool(self.settings.get("input_access", True)),
@@ -1880,7 +1891,12 @@ class FreefallHUD:
             allow_browser=bool(self.settings.get("input_access", True)),
             confirm_irreversible=bool(self.safe_checks.get()),
         )
-        runner = DurableAgentRunner(policy=policy, desktop_lease=self._task_manager.desktop_lease)
+        pref_model = str(self.settings.get("provider", "auto") or "auto")
+        runner = DurableAgentRunner(
+            policy=policy,
+            preferred_model=pref_model,
+            desktop_lease=self._task_manager.desktop_lease,
+        )
         self._active_engine_runner = runner
         self._active_engine_task_id = None
 
@@ -1888,14 +1904,17 @@ class FreefallHUD:
             def _on_progress(kind: str, data: dict) -> None:
                 if kind == "planned":
                     self._active_engine_task_id = data.get("task_id")
-                    self.events.put({"kind": "plan", "text": f"Planned {data.get('subtasks', 0)} steps"})
+                    self.events.put({"kind": "plan", "text": f"Planned {data.get('subtasks', 0)} steps in {workspace}"})
+                elif kind == "model_call":
+                    self.events.put({"kind": "thought", "text": f"AI reasoning turn {data.get('turn', 1)} ({data.get('workload', 'coding')})…"})
                 elif kind == "subtask_start":
-                    self.events.put({"kind": "thought", "text": f"Step: {data.get('title', '')}"})
+                    self.events.put({"kind": "thought", "text": f"Running: {data.get('title', '')}"})
 
             try:
                 outcome = runner.run(task, on_progress=_on_progress)
                 if outcome.verified:
-                    self.events.put({"kind": "done", "text": outcome.summary})
+                    models = ", ".join(outcome.models_invoked) or "auto"
+                    self.events.put({"kind": "done", "text": f"{outcome.summary} [Models: {models}]"})
                     self.events.put({"kind": "exit", "code": 0})
                 else:
                     self.events.put({"kind": "error", "text": outcome.summary})

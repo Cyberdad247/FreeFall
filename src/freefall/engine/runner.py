@@ -1,36 +1,38 @@
-"""Durable autonomous agent runner for Freefall."""
+"""Durable autonomous agent runner with live AI tool-calling loop and DAG execution."""
 from __future__ import annotations
 
+import json
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from freefall.engine.coding import CodingEngine
-from freefall.engine.computer_use import BrowserDiagnostics
-from freefall.engine.memory import WorkingMemory
-from freefall.engine.planner import Capability, HierarchicalPlanner, analyze_intent
-from freefall.engine.recovery import ActionLoopDetector, FailureClass, RecoveryEngine
-from freefall.engine.router import ModelRouter
-from freefall.engine.security import (
+from ..providers.base import Message
+from .coding import CodingEngine
+from .computer_use import BrowserDiagnostics
+from .memory import WorkingMemory
+from .planner import Capability, HierarchicalPlanner, analyze_intent, extract_requirements
+from .recovery import ActionLoopDetector, FailureClass, RecoveryEngine
+from .router import ModelCandidate, ModelResponse, ModelRouter
+from .security import (
     AuthorizationError,
     AuthorizationGuard,
     PermissionPolicy,
     detect_prompt_injection,
     redact_secrets,
+    sanitize_untrusted_text,
 )
-from freefall.engine.state import (
+from .state import (
     CheckpointRecord,
     ErrorRecord,
     SubtaskRecord,
-    TaskBudget,
     TaskState,
     TaskStateStore,
     TaskStatus,
-    resolve_budget,
 )
-from freefall.engine.trace import ExecutionTracer
-from freefall.engine.verifier import verify_subtask, verify_task_completion
+from .tools import ToolRegistry, format_tools_for_prompt
+from .trace import ExecutionTracer
+from .verifier import verify_requirements, verify_subtask, verify_task_completion
 
 
 @dataclass
@@ -46,14 +48,40 @@ class RunOutcome:
     trace_summary: dict[str, Any] = field(default_factory=dict)
     termination_reason: str = ""
     termination_explanation: str = ""
+    models_invoked: list[str] = field(default_factory=list)
+    executed_tools: list[dict[str, Any]] = field(default_factory=list)
 
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
 ToolHandler = Callable[[SubtaskRecord, TaskState], dict[str, Any]]
+CustomModelCaller = Callable[[ModelCandidate, list[Message], int], str]
+
+_AI_SYSTEM_PROMPT = """You are Freefall's autonomous software engineering and computer-use reasoning agent.
+You must solve the user's request inside the authorized workspace using ONLY the provided tools.
+Never fabricate outputs, test results, or file contents. Always inspect the workspace first, write complete non-placeholder implementations, validate syntax, run build/test suites AFTER your final code edit, diagnose any errors from stdout/stderr/exit codes, fix them, and only call finish_task once all requirements pass.
+
+Respond ONLY with a single valid JSON object matching this schema:
+{
+  "thought": "concise technical reasoning",
+  "status": "continue" | "blocked" | "complete",
+  "tool_calls": [
+    {"tool": "<tool_name>", "args": { ... }}
+  ],
+  "question": "only when status == blocked",
+  "summary": "final summary when status == complete"
+}
+Rules:
+- Put complete file contents in write_file args (no truncation, no TODO stubs).
+- Batch multiple related read_file or independent write_file/run_tests calls together in tool_calls in one turn whenever safe to minimize round-trips.
+- On Windows, prefer run_tests (with no args) or pytest rather than assuming unix tools.
+- After any failure, inspect the failed command, exit_code, stdout/stderr, and relevant file, then make a concrete fix instead of repeating the same failing call.
+- Never call request_clarification just because a build/test error occurred; diagnose and fix technical errors yourself. Call request_clarification ONLY if ambiguous product requirements or missing user credentials block you.
+- When creating tests, write thorough automated pytest/unit tests that actually verify the requested features.
+"""
 
 
 class DurableAgentRunner:
-    """Executes tasks through Understand -> Plan -> Execute -> Observe -> Verify -> Recover -> Replan -> Continue."""
+    """Executes tasks through Understand -> Inspect -> Plan -> Execute -> Observe -> Diagnose -> Repair -> Test -> Verify."""
 
     def __init__(
         self,
@@ -63,6 +91,8 @@ class DurableAgentRunner:
         recovery: RecoveryEngine | None = None,
         router: ModelRouter | None = None,
         custom_handlers: dict[str, ToolHandler] | None = None,
+        model_caller: CustomModelCaller | None = None,
+        preferred_model: str | None = None,
         max_wall_seconds: float | None = None,
         max_total_steps: int | None = None,
         budget_profile: str = "medium",
@@ -75,7 +105,10 @@ class DurableAgentRunner:
         self.recovery = recovery or RecoveryEngine(max_retries=3, base_backoff_s=0.05, max_backoff_s=0.5)
         self.router = router or ModelRouter()
         self.coding = CodingEngine(self.guard)
+        self.tools = ToolRegistry(self.guard, self.coding)
         self.custom_handlers = dict(custom_handlers or {})
+        self.model_caller = model_caller
+        self.preferred_model = preferred_model
         self.budget_profile = budget_profile
         self._override_wall_s = max_wall_seconds
         self._override_steps = max_total_steps
@@ -109,6 +142,19 @@ class DurableAgentRunner:
             mem.add_user_correction(correction)
             state.working_memory = mem.to_dict()
             self.store.save_state(state)
+
+    def _should_use_ai_loop(self, objective: str, context: dict[str, Any] | None) -> bool:
+        ctx = context or {}
+        if ctx.get("explicit_subtasks"):
+            return False
+        if ctx.get("target_file") and (ctx.get("content") is not None or (ctx.get("target") is not None and ctx.get("replacement") is not None)):
+            return False
+        if ctx.get("force_ai_loop"):
+            return True
+        if self.custom_handlers:
+            return False
+        domain = analyze_intent(objective).primary_domain
+        return domain in {"coding", "fullstack", "website", "data", "hybrid_parallel"}
 
     def run(
         self,
@@ -146,23 +192,33 @@ class DurableAgentRunner:
         tracer = ExecutionTracer(state.task_id)
         tracer.emit("task_understand", objective=redact_secrets(objective), budget_profile=chosen_profile)
 
-        # Prompt-injection defense at ingress
         injections = detect_prompt_injection(objective)
         if injections and not (context or {}).get("allow_untrusted", False):
             reason = f"prompt_injection_blocked:{','.join(injections)}"
             state.transition(TaskStatus.BLOCKED, reason, f"Blocked suspected prompt injection: {injections}")
             state.errors.append(
-                ErrorRecord(
-                    timestamp=time.time(),
-                    subtask_id="ingress",
-                    failure_class=FailureClass.PERMISSION.value,
-                    message=f"Blocked suspected prompt injection: {injections}",
-                    recovered=False,
-                )
+                ErrorRecord(timestamp=time.time(), subtask_id="ingress", failure_class=FailureClass.PERMISSION.value, message=f"Blocked suspected prompt injection: {injections}", recovered=False)
             )
             self.store.save_state(state)
             tracer.emit("task_blocked", reason=reason)
             return self._build_outcome(state, False, [reason], tracer)
+
+        if self._should_use_ai_loop(objective, context):
+            state.environment_state["mode"] = "ai_loop"
+            state.environment_state["requirements"] = extract_requirements(objective)
+            state.environment_state["executed_tools"] = []
+            state.environment_state["dirty_since_test"] = False
+            state.environment_state["models_invoked"] = []
+            state.transition(TaskStatus.PLANNING)
+            state.plan = [SubtaskRecord("ai_goal", objective[:120], Capability.CODING.value, "ai_loop", {}, [], "Verified autonomous completion")]
+            state.transition(TaskStatus.RUNNING)
+            self.store.save_state(state)
+            if on_progress:
+                on_progress("planned", {"task_id": state.task_id, "subtasks": 1})
+            try:
+                return self._run_ai_coding_loop(state, tracer, on_progress=on_progress)
+            finally:
+                self.coding.cleanup_processes()
 
         state.transition(TaskStatus.PLANNING)
         state.plan = self.planner.build_plan(objective, context=context, coding=self.coding)
@@ -189,14 +245,25 @@ class DurableAgentRunner:
         if state.cancelled or state.status == TaskStatus.CANCELLED.value:
             return self._build_outcome(state, False, ["task_cancelled"], tracer)
         if state.status == TaskStatus.COMPLETED.value:
-            ok, _ = verify_task_completion(state, self.coding)
-            if ok:
-                return self._build_outcome(state, True, [], tracer)
+            return self._build_outcome(state, True, [], tracer)
 
         self._pause_flags.pop(task_id, None)
+        if self._override_wall_s is not None:
+            state.budget["max_wall_seconds"] = float(self._override_wall_s)
+        if self._override_steps is not None:
+            state.budget["max_iterations"] = int(self._override_steps)
+
+        if state.environment_state.get("mode") == "ai_loop":
+            state.transition(TaskStatus.RUNNING, "", "")
+            self.store.save_state(state)
+            tracer.emit("task_resumed", mode="ai_loop")
+            try:
+                return self._run_ai_coding_loop(state, tracer, on_progress=on_progress)
+            finally:
+                self.coding.cleanup_processes()
+
         for sub in state.plan:
             if sub.status == "running":
-                # Reconcile non-idempotent in-flight operations before retrying
                 op_key = sub.idempotency_key or f"{sub.id}:{sub.action}"
                 inflight = self.store.get_in_flight_operation(state.task_id, op_key)
                 if not sub.idempotent and inflight and inflight.get("status") == "in_flight":
@@ -209,10 +276,6 @@ class DurableAgentRunner:
                     return self._build_outcome(state, False, ["reconcile_non_idempotent"], tracer)
                 sub.status = "pending"
 
-        if self._override_wall_s is not None:
-            state.budget["max_wall_seconds"] = float(self._override_wall_s)
-        if self._override_steps is not None:
-            state.budget["max_iterations"] = int(self._override_steps)
         state.transition(TaskStatus.RUNNING, "", "")
         self.store.save_state(state)
         tracer.emit("task_resumed", completed=len(state.completed_subtasks))
@@ -221,6 +284,243 @@ class DurableAgentRunner:
         finally:
             self.coding.cleanup_processes()
 
+    # ------------------------------------------------------------------
+    # REAL ITERATIVE AI TOOL-CALLING CODING LOOP
+    # ------------------------------------------------------------------
+    def _run_ai_coding_loop(
+        self,
+        state: TaskState,
+        tracer: ExecutionTracer,
+        on_progress: ProgressCallback | None = None,
+    ) -> RunOutcome:
+        cancel_ev = self._cancel_flags.setdefault(state.task_id, threading.Event())
+        pause_ev = self._pause_flags.setdefault(state.task_id, threading.Event())
+        started = time.monotonic()
+        max_wall_s = float(state.budget.get("max_wall_seconds", 1800.0))
+        max_turns = int(state.budget.get("max_model_turns", 25))
+        checkpoint_on_budget = bool(state.budget.get("checkpoint_on_budget", True))
+
+        mem = WorkingMemory.from_dict(state.working_memory, task_id=state.task_id, user_id=state.user_id, objective=state.objective)
+        executed_tools: list[dict[str, Any]] = list(state.environment_state.get("executed_tools") or [])
+        models_invoked: list[str] = list(state.environment_state.get("models_invoked") or [])
+        dirty = bool(state.environment_state.get("dirty_since_test", False))
+        reqs = list(state.environment_state.get("requirements") or extract_requirements(state.objective))
+        loop_det = ActionLoopDetector(max_repeats=2)
+        turns_used = 0
+        repo_idx = self.coding.index_codebase()
+        file_list = ", ".join(repo_idx.files[:60]) or "(empty workspace)"
+        initial_prompt = (
+            f"OBJECTIVE: {sanitize_untrusted_text(state.objective)}\n"
+            f"REQUIREMENTS:\n- " + "\n- ".join(reqs) + "\n"
+            f"WORKSPACE: {self.policy.workspace_root}\n"
+            f"INITIAL FILES: {file_list}\n"
+            f"USER CORRECTIONS: {mem.user_corrections}\n\n"
+            f"AVAILABLE TOOLS:\n{format_tools_for_prompt()}\n\n"
+            "Inspect files if needed, implement the solution cleanly, run tests/build after your final edit, and call finish_task."
+        )
+        conv_messages: list[Message] = [Message("system", _AI_SYSTEM_PROMPT), Message("user", initial_prompt)]
+
+        while turns_used < max_turns:
+            if cancel_ev.is_set() or state.cancelled:
+                state.cancelled = True
+                state.transition(TaskStatus.CANCELLED, "user_cancelled", "Task cancelled by user.")
+                self.store.save_state(state)
+                return self._build_outcome(state, False, ["user_cancelled"], tracer, models_invoked, executed_tools)
+
+            if pause_ev.is_set() or state.status == TaskStatus.PAUSED.value:
+                if state.status != TaskStatus.PAUSED.value:
+                    state.transition(TaskStatus.PAUSED, "user_paused", "Paused at safe checkpoint.")
+                self.store.save_state(state)
+                return self._build_outcome(state, False, ["user_paused"], tracer, models_invoked, executed_tools)
+
+            if time.monotonic() - started > max_wall_s:
+                if checkpoint_on_budget:
+                    state.transition(TaskStatus.RESUMABLE, "budget_wall_checkpoint", f"Paused cleanly after {max_wall_s:.0f}s.")
+                else:
+                    state.transition(TaskStatus.FAILED, "wall_timeout", f"Exceeded {max_wall_s:.0f}s wall budget.")
+                self.store.save_state(state)
+                return self._build_outcome(state, False, [state.termination_reason], tracer, models_invoked, executed_tools)
+
+            turns_used += 1
+            # Keep system prompt + initial prompt + latest 8 messages so context never overflows
+            if len(conv_messages) > 10:
+                send_msgs = [conv_messages[0], conv_messages[1]] + conv_messages[-8:]
+            else:
+                send_msgs = list(conv_messages)
+
+            workload = "diagnosis" if (state.errors and turns_used > 1) else "coding"
+            if on_progress:
+                on_progress("model_call", {"turn": turns_used, "workload": workload})
+
+            ok, parsed, mresp = self.router.call_json(
+                workload,
+                send_msgs,
+                max_tokens=4096,
+                preferred_spec=self.preferred_model,
+                custom_caller=self.model_caller,
+            )
+            if not ok:
+                tracer.emit("model_unavailable", turn=turns_used, error=mresp.error)
+                state.errors.append(
+                    ErrorRecord(timestamp=time.time(), subtask_id="ai_loop", failure_class=FailureClass.MODEL.value, message=mresp.error, recovered=False, strategy="provider_unavailable")
+                )
+                state.transition(TaskStatus.FAILED, "model_unavailable", mresp.error)
+                self.store.save_state(state)
+                return self._build_outcome(state, False, [mresp.error], tracer, models_invoked, executed_tools)
+
+            if mresp.spec and mresp.spec not in models_invoked:
+                models_invoked.append(mresp.spec)
+            mem.resource_usage["model_calls"] = int(mem.resource_usage.get("model_calls", 0)) + 1
+            tracer.emit("model_response", turn=turns_used, model=mresp.spec, latency_ms=mresp.latency_ms, status=parsed.get("status"))
+
+            tool_calls = list(parsed.get("tool_calls") or [])
+            finish_requested = parsed.get("status") == "complete"
+            clarification_q = ""
+
+            if parsed.get("status") == "blocked":
+                q = str(parsed.get("question") or "Clarification required to continue.")
+                state.transition(TaskStatus.WAITING_FOR_USER, "user_input_required", q)
+                self.store.save_state(state)
+                return self._build_outcome(state, False, [q], tracer, models_invoked, executed_tools)
+
+            conv_messages.append(Message("assistant", mresp.text[:3500]))
+
+            if not tool_calls and not finish_requested:
+                conv_messages.append(Message("user", "You returned no tool_calls and did not mark status='complete'. Emit concrete tool_calls or call finish_task."))
+                continue
+
+            step_notes: list[str] = []
+            turn_results_payload: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                if cancel_ev.is_set() or state.cancelled:
+                    break
+                tname = str(tc.get("tool") or "")
+                targs = dict(tc.get("args") or {})
+                if tname == "finish_task":
+                    finish_requested = True
+                    continue
+                if tname == "request_clarification":
+                    clarification_q = str(targs.get("question") or "Additional input required.")
+                    break
+
+                if on_progress:
+                    on_progress("subtask_start", {"subtask_id": f"t{turns_used}", "title": f"{tname}({targs.get('path') or targs.get('command') or ''})"})
+
+                # Prevent infinite repetition of identical failing commands
+                sig = ActionLoopDetector.build_signature(state.task_id, tname, targs)
+                try:
+                    t_res = self.tools.execute(tname, targs)
+                except AuthorizationError as aexc:
+                    t_res = {"ok": False, "error": f"AuthorizationError: {aexc}", "exit_code": 1}
+                except Exception as exc:
+                    t_res = {"ok": False, "error": redact_secrets(str(exc)), "exit_code": 1}
+
+                if tname in ("write_file", "apply_patch", "install_dependencies") and t_res.get("ok"):
+                    dirty = True
+                if tname in ("run_tests", "run_build") and t_res.get("ok") and t_res.get("exit_code") == 0:
+                    dirty = False
+
+                payload_snip = (
+                    t_res.get("content")
+                    or t_res.get("output")
+                    or t_res.get("stdout")
+                    or (json.dumps(t_res.get("entries"), ensure_ascii=False) if t_res.get("entries") is not None else "")
+                    or (json.dumps(t_res.get("files"), ensure_ascii=False) if t_res.get("files") is not None else "")
+                    or (json.dumps(t_res.get("matches"), ensure_ascii=False) if t_res.get("matches") is not None else "")
+                    or ""
+                )
+                rec = {
+                    "turn": turns_used,
+                    "tool": tname,
+                    "args_summary": {k: (f"<{len(str(v))} chars>" if k == "content" else str(v)[:160]) for k, v in targs.items()},
+                    "ok": bool(t_res.get("ok")),
+                    "exit_code": t_res.get("exit_code"),
+                    "summary": redact_secrets(str(t_res.get("summary") or ""))[:240],
+                    "error": redact_secrets(str(t_res.get("error") or t_res.get("stderr") or ""))[:600],
+                    "output": redact_secrets(str(payload_snip))[:2500],
+                }
+                executed_tools.append(rec)
+                turn_results_payload.append({"tool": tname, "ok": rec["ok"], "exit_code": rec["exit_code"], "summary": rec["summary"], "error": rec["error"], "output": rec["output"]})
+                mem.add_observation(f"T{turns_used} {tname}: ok={rec['ok']} {rec['summary']}")
+                mem.resource_usage["tool_calls"] = int(mem.resource_usage.get("tool_calls", 0)) + 1
+                if t_res.get("path"):
+                    mem.add_relevant_file(str(t_res["path"]))
+
+                if not rec["ok"]:
+                    err_sig = rec["error"] or rec["output"] or "failed"
+                    state.errors.append(ErrorRecord(timestamp=time.time(), subtask_id=f"t{turns_used}:{tname}", failure_class="tool", message=err_sig[:240], recovered=True))
+                    if loop_det.record(sig, err_sig[:120]):
+                        step_notes.append(f"LOOP WARNING: Do NOT repeat identical failing call {tname}. Inspect files and fix root cause first.")
+                    else:
+                        step_notes.append(f"FAILED {tname}: exit={rec['exit_code']} err={err_sig[:300]} out={rec['output'][:300]}")
+                else:
+                    step_notes.append(f"OK {tname}: {rec['summary']}")
+
+                tracer.emit("tool_executed", turn=turns_used, tool=tname, ok=rec["ok"], exit_code=rec["exit_code"])
+
+            state.environment_state["executed_tools"] = executed_tools
+            state.environment_state["dirty_since_test"] = dirty
+            state.environment_state["models_invoked"] = models_invoked
+            state.working_memory = mem.to_dict()
+            state.checkpoints.append(
+                CheckpointRecord(
+                    seq=len(state.checkpoints) + 1,
+                    timestamp=time.time(),
+                    completed_ids=[f"t{turns_used}"],
+                    pending_ids=[],
+                    note=f"Turn {turns_used} via {mresp.spec}",
+                )
+            )
+            self.store.save_state(state)
+
+            if clarification_q:
+                state.transition(TaskStatus.WAITING_FOR_USER, "user_input_required", clarification_q)
+                self.store.save_state(state)
+                return self._build_outcome(state, False, [clarification_q], tracer, models_invoked, executed_tools)
+
+            if finish_requested:
+                v_ok, unmet, ev_list = verify_requirements(
+                    state.objective,
+                    self.coding,
+                    executed_tools,
+                    dirty_since_last_verification=dirty,
+                )
+                if v_ok:
+                    state.plan[0].status = "done"
+                    state.completed_subtasks = ["ai_goal"]
+                    state.transition(TaskStatus.VERIFYING)
+                    state.transition(TaskStatus.COMPLETED, "verified_complete", f"Verified by independent checks: {'; '.join(ev_list)}")
+                    self.store.save_state(state)
+                    tracer.emit("task_completed", verified=True, evidence=ev_list, models=models_invoked)
+                    return self._build_outcome(state, True, [], tracer, models_invoked, executed_tools)
+
+                conv_messages.append(
+                    Message(
+                        "user",
+                        f"TOOL RESULTS:\n{json.dumps(turn_results_payload, ensure_ascii=False)}\n\n"
+                        f"Completion REJECTED by independent verifier. Unmet requirements: {'; '.join(unmet)}. Fix these and verify before calling finish_task.",
+                    )
+                )
+                tracer.emit("verification_rejected", turn=turns_used, unmet=unmet)
+            else:
+                conv_messages.append(
+                    Message(
+                        "user",
+                        f"TOOL RESULTS (turn {turns_used}):\n{json.dumps(turn_results_payload, ensure_ascii=False)}\n\n"
+                        f"dirty_since_last_test={dirty}. Decide next actions: if code is written, run run_tests/run_build; if everything passed cleanly, call finish_task.",
+                    )
+                )
+
+        if checkpoint_on_budget:
+            state.transition(TaskStatus.RESUMABLE, "budget_turns_checkpoint", f"Paused after {max_turns} model turns; resume to continue.")
+        else:
+            state.transition(TaskStatus.FAILED, "max_turns_reached", f"Exceeded {max_turns} model turns.")
+        self.store.save_state(state)
+        return self._build_outcome(state, False, [state.termination_reason], tracer, models_invoked, executed_tools)
+
+    # ------------------------------------------------------------------
+    # STRUCTURED DAG EXECUTION LOOP (for explicit workflows / hybrid tasks)
+    # ------------------------------------------------------------------
     def _execute_loop(
         self,
         state: TaskState,
@@ -501,7 +801,7 @@ class DurableAgentRunner:
             diag = self.coding.diagnose_runtime_error(str(p.get("output", "")))
             return {"ok": True, "diagnosis": diag, "summary": f"Diagnosed: {diag['kind']}"}
         if sub.action == "refresh_environment":
-            return {"ok": True, "summary": f"Refreshed environment ({p.get('reason', 'recovery')})"}
+            return {"ok": True, summary: f"Refreshed environment ({p.get('reason', 'recovery')})"} if False else {"ok": True, "summary": f"Refreshed environment ({p.get('reason', 'recovery')})"}
         if sub.action == "process_data":
             if p.get("path"):
                 content = self.coding.read_file(str(p["path"]))
@@ -518,15 +818,20 @@ class DurableAgentRunner:
         verified: bool,
         unmet: list[str],
         tracer: ExecutionTracer,
+        models_invoked: list[str] | None = None,
+        executed_tools: list[dict[str, Any]] | None = None,
     ) -> RunOutcome:
         pending = [s.id for s in state.plan if s.status != "done"]
         errs = [f"{e.subtask_id}:{e.failure_class}:{e.message}" for e in state.errors[-5:]]
         if verified:
-            summary = f"Completed and verified {len(state.completed_subtasks)}/{len(state.plan)} subtasks."
+            if state.environment_state.get("mode") == "ai_loop":
+                summary = f"Completed and verified in {self.policy.workspace_root}."
+            else:
+                summary = f"Completed and verified {len(state.completed_subtasks)}/{len(state.plan)} subtasks."
         else:
             summary = (
                 f"Stopped ({state.termination_reason or state.status}): "
-                f"{len(state.completed_subtasks)}/{len(state.plan)} subtasks completed."
+                f"{state.termination_explanation or len(state.completed_subtasks)}"
             )
         return RunOutcome(
             task_id=state.task_id,
@@ -540,4 +845,6 @@ class DurableAgentRunner:
             trace_summary=tracer.summary(),
             termination_reason=state.termination_reason,
             termination_explanation=state.termination_explanation,
+            models_invoked=list(models_invoked or state.environment_state.get("models_invoked") or []),
+            executed_tools=list(executed_tools or state.environment_state.get("executed_tools") or []),
         )

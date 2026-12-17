@@ -1,7 +1,8 @@
-"""Strict independent completion verification (never trusts bare model self-claims)."""
+"""Strict independent & requirement-based completion verification."""
 
 from __future__ import annotations
 
+import ast
 import csv
 import json
 from typing import Any
@@ -25,7 +26,6 @@ def verify_subtask(
     result: dict[str, Any],
     coding: CodingEngine,
 ) -> VerificationEvidence:
-    """Independently verify a subtask using actual disk state, syntax, exit codes, and acceptance criteria."""
     if not result.get("ok", False):
         return VerificationEvidence(
             subtask_id=subtask.id,
@@ -37,7 +37,6 @@ def verify_subtask(
     criteria = dict(subtask.acceptance_criteria or {})
     checked: list[str] = []
 
-    # 1. Enforce explicit file_exists / non_empty_file / file_contains / format criteria
     target_file = criteria.get("file_exists") or criteria.get("non_empty_file")
     if target_file:
         try:
@@ -66,7 +65,6 @@ def verify_subtask(
                 return VerificationEvidence(subtask.id, False, "valid_csv", "CSV must contain header and at least one row")
         checked.append(f"file:{safe.name}")
 
-    # 2. Verify any returned/declared artifacts exist on disk and pass syntax checks
     artifacts = list(dict.fromkeys(list(subtask.artifacts) + list(result.get("artifacts", []))))
     if subtask.capability in {"coding", "filesystem", "document", "data"} and artifacts:
         for art in artifacts:
@@ -81,7 +79,6 @@ def verify_subtask(
                 return VerificationEvidence(subtask.id, False, "syntax_check", msg)
             checked.append(f"artifact:{safe.name}")
 
-    # 3. Terminal / build / test commands MUST provide explicit exit_code == 0
     requires_exit = (
         "exit_code" in criteria
         or subtask.capability == "terminal"
@@ -93,12 +90,7 @@ def verify_subtask(
         expected_rc = int(criteria.get("exit_code", 0))
         actual_rc = int(result["exit_code"])
         if actual_rc != expected_rc:
-            return VerificationEvidence(
-                subtask.id,
-                False,
-                "exit_code",
-                f"Expected exit_code={expected_rc}, got {actual_rc}: {result.get('summary', '')}",
-            )
+            return VerificationEvidence(subtask.id, False, "exit_code", f"Expected exit_code={expected_rc}, got {actual_rc}: {result.get('summary', '')}")
         checked.append(f"exit_code:{actual_rc}")
 
     if checked:
@@ -110,7 +102,6 @@ def verify_subtask(
             criteria_checked=checked,
         )
 
-    # 4. Desktop / browser / research / recovery: require concrete observed evidence, reject generic claims
     evidence_str = str(result.get("evidence") or result.get("summary") or "").strip()
     if not evidence_str or evidence_str.lower() in _GENERIC_ONLY_SUMMARIES:
         return VerificationEvidence(
@@ -133,8 +124,101 @@ def verify_subtask(
     )
 
 
+def verify_requirements(
+    objective: str,
+    coding: CodingEngine,
+    executed_tools: list[dict[str, Any]],
+    *,
+    dirty_since_last_verification: bool = False,
+) -> tuple[bool, list[str], list[str]]:
+    """Independently verify that a live AI coding session actually satisfies the user's requirements."""
+    unmet: list[str] = []
+    evidence: list[str] = []
+    low = objective.lower()
+
+    idx = coding.index_codebase()
+    if not idx.files:
+        unmet.append("No source or project files exist in the workspace.")
+        return False, unmet, evidence
+
+    # Check meaningful non-placeholder implementations across code files
+    meaningful_code = False
+    for rel in idx.files:
+        p = coding.guard.resolve_safe_path(rel, write=False)
+        text = p.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            continue
+        ok, syn_msg = coding.validate_syntax(p)
+        if not ok:
+            unmet.append(f"Syntax/validation error in {rel}: {syn_msg}")
+        elif len(text) >= 40 and "TODO: implement" not in text:
+            if p.suffix.lower() == ".py":
+                info = coding.inspect_ast(rel)
+                if info["symbols"] or len(text.splitlines()) >= 4:
+                    meaningful_code = True
+            else:
+                meaningful_code = True
+
+    if not meaningful_code:
+        unmet.append("Workspace contains no meaningful non-placeholder implementation.")
+
+    if dirty_since_last_verification:
+        unmet.append("Code was modified after the last test/build verification; run run_tests or run_build before finishing.")
+
+    passed_tests = [
+        t for t in executed_tools
+        if t.get("tool") in ("run_tests", "run_build", "run_terminal") and t.get("ok") and t.get("exit_code") == 0
+    ]
+    if not passed_tests and any(k in low for k in ("test", "pytest", "calculator", "build", "fix", "bug", "react", "full-stack", "fullstack", "app", "application", "solve")):
+        unmet.append("No passing run_tests or run_build (exit_code=0) has been observed yet.")
+    elif passed_tests:
+        evidence.append(f"{len(passed_tests)} passing test/build/command verification(s)")
+
+    if any(k in low for k in ("react", "responsive", "frontend", "website", "portfolio")):
+        has_web = any(f.endswith((".tsx", ".jsx", ".html", ".css", ".js")) for f in idx.files)
+        if not has_web:
+            unmet.append("Requested web/frontend implementation, but no HTML/CSS/JS/JSX/TSX files exist.")
+        else:
+            evidence.append("Frontend source files present & validated")
+
+    if any(k in low for k in ("gui", "tkinter")):
+        gui_ok = False
+        for f in idx.files:
+            if f.endswith(".py"):
+                txt = coding.read_file(f).lower()
+                if any(ui in txt for ui in ("tkinter", "pyqt", "pyside", "customtkinter", "ttk")):
+                    gui_ok = True
+                    break
+        if not gui_ok:
+            unmet.append("Requested Python GUI, but no GUI toolkit (tkinter/ttk/PyQt) implementation was found.")
+        else:
+            evidence.append("GUI implementation verified")
+
+    if any(k in low for k in ("database", "sqlite", "persistence", "crud", "storage")) and "react" not in low:
+        db_ok = any(
+            any(k in coding.read_file(f).lower() for k in ("sqlite", "sql", "localstorage", "json", "db"))
+            for f in idx.files if f.endswith((".py", ".js", ".ts", ".tsx", ".jsx", ".sql"))
+        )
+        if not db_ok:
+            unmet.append("Requested persistent storage/database, but no persistence code was found.")
+        else:
+            evidence.append("Persistence implementation verified")
+
+    if any(k in low for k in ("authentication", "auth", "login", "password")):
+        auth_ok = any(
+            any(k in coding.read_file(f).lower() for k in ("hash", "pbkdf2", "bcrypt", "token", "session", "password", "login"))
+            for f in idx.files if f.endswith((".py", ".js", ".ts", ".tsx", ".jsx"))
+        )
+        if not auth_ok:
+            unmet.append("Requested authentication, but no credential hashing/login validation code was found.")
+        else:
+            evidence.append("Authentication implementation verified")
+
+    evidence.append(f"Indexed {len(idx.files)} valid files ({', '.join(idx.languages)})")
+    return len(unmet) == 0, unmet, evidence
+
+
 def verify_task_completion(state: TaskState, coding: CodingEngine) -> tuple[bool, list[str]]:
-    """Verify the entire task has completed all subtasks with independent evidence and met objective criteria."""
     reasons: list[str] = []
     if state.cancelled:
         reasons.append("Task was cancelled by user.")
@@ -148,7 +232,6 @@ def verify_task_completion(state: TaskState, coding: CodingEngine) -> tuple[bool
     if unverified:
         reasons.append(f"Subtasks lack independent verification: {', '.join(unverified)}")
 
-    # Re-verify any declared file_exists acceptance criteria on disk at final completion
     for sub in state.plan:
         fpath = (sub.acceptance_criteria or {}).get("file_exists")
         if fpath:
