@@ -21,6 +21,7 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Optional
 
+from freefall.engine import DurableAgentRunner, PermissionPolicy
 from freefall.hud_theme import (
     TOKENS,
     apply_windows_rounded_corners,
@@ -1689,6 +1690,10 @@ class FreefallHUD:
             self._show_reply(f"Could not find {FREEFALL_EXE}")
             return
 
+        if self._should_use_durable_engine(task) and mode == "live":
+            self._start_durable_engine_task(task)
+            return
+
         self.overlay.clear()
         clear_stale_tasks()
         self.current_task = task
@@ -1834,9 +1839,88 @@ class FreefallHUD:
         code = proc.wait()
         self.events.put({"kind": "exit", "code": code})
 
+    def _should_use_durable_engine(self, task: str) -> bool:
+        low = task.lower()
+        ui_terms = ("open chrome", "chrome profile", "browser", "youtube", "gmail", "click ", "screenshot")
+        if any(t in low for t in ui_terms):
+            return False
+        engine_terms = (
+            "codebase",
+            "index ",
+            "pytest",
+            "unit test",
+            "run test",
+            "validate syntax",
+            "git status",
+            "git diff",
+            "terminal",
+            "debug ",
+            "build ",
+            "refactor ",
+        )
+        return any(t in low for t in engine_terms)
+
+    def _start_durable_engine_task(self, task: str) -> None:
+        self.overlay.clear()
+        self.current_task = task
+        self._user_stopped = False
+        self.running = True
+        self.start_t = time.monotonic()
+        self.last_error = ""
+        self._draw_input_row()
+        self._set_status(self._running_status_text(), AMBER)
+        self._show_reply(f"Planning & executing: {task}")
+
+        policy = PermissionPolicy(
+            user_id="local",
+            workspace_root=REPO_DIR,
+            allow_fs_read=True,
+            allow_fs_write=bool(self.settings.get("input_access", True)),
+            allow_terminal=bool(self.settings.get("input_access", True)),
+            allow_git=True,
+            allow_desktop=bool(self.settings.get("input_access", True)),
+            allow_browser=bool(self.settings.get("input_access", True)),
+            confirm_irreversible=bool(self.safe_checks.get()),
+        )
+        runner = DurableAgentRunner(policy=policy)
+        self._active_engine_runner = runner
+        self._active_engine_task_id = None
+
+        def _worker() -> None:
+            def _on_progress(kind: str, data: dict) -> None:
+                if kind == "planned":
+                    self._active_engine_task_id = data.get("task_id")
+                    self.events.put({"kind": "plan", "text": f"Planned {data.get('subtasks', 0)} steps"})
+                elif kind == "subtask_start":
+                    self.events.put({"kind": "thought", "text": f"Step: {data.get('title', '')}"})
+
+            try:
+                outcome = runner.run(task, on_progress=_on_progress)
+                if outcome.verified:
+                    self.events.put({"kind": "done", "text": outcome.summary})
+                    self.events.put({"kind": "exit", "code": 0})
+                else:
+                    self.events.put({"kind": "error", "text": outcome.summary})
+                    self.events.put({"kind": "exit", "code": 1})
+            except Exception as exc:
+                self.events.put({"kind": "error", "text": f"Engine error: {exc}"})
+                self.events.put({"kind": "exit", "code": 1})
+            finally:
+                self._active_engine_runner = None
+                self._active_engine_task_id = None
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _stop_task(self) -> None:
         self._user_stopped = True
         self._candidate_models.clear()
+        engine_runner = getattr(self, "_active_engine_runner", None)
+        engine_task_id = getattr(self, "_active_engine_task_id", None)
+        if engine_runner is not None and engine_task_id:
+            try:
+                engine_runner.cancel(engine_task_id)
+            except Exception:
+                pass
         if self._launch_job is not None:
             try:
                 self.root.after_cancel(self._launch_job)
