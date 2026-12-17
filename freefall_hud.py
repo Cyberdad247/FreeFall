@@ -22,12 +22,16 @@ from tkinter import messagebox
 from typing import Optional
 
 from freefall.hud_theme import (
-    GlassTheme,
-    apply_windows_glass,
-    cubic_bezier,
+    TOKENS,
+    apply_windows_rounded_corners,
+    draw_app_icon,
+    draw_fluent_toggle,
+    draw_ghost_icon,
+    draw_primary_button,
     draw_rounded_rect,
-    get_theme,
-    lerp_color,
+    draw_secondary_button,
+    draw_small_toggle,
+    draw_text_field,
 )
 from freefall.win_apps import (
     clear_stale_tasks,
@@ -792,12 +796,12 @@ class WindowsVoiceListener:
 
 
 class FreefallHUD:
-    """OpenAI Sky frosted-glass floating bar controlling Freefall."""
+    """Native Windows 11 Fluent main bar controlling Freefall."""
 
-    WIDTH = 620
-    BASE_HEIGHT = 188
-    PAD_X = 18
-    PLACEHOLDER = "Ask Freefall to do something…"
+    WIDTH = 600
+    BASE_HEIGHT = 178
+    PAD_X = 16
+    PLACEHOLDER = "Type a task, or press Ctrl+D to speak"
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -806,8 +810,7 @@ class FreefallHUD:
         self.root.attributes("-topmost", True)
 
         self.settings = load_settings()
-        self.theme: GlassTheme = get_theme(str(self.settings.get("theme", "light")))
-        self.acrylic_active = False
+        self.t = TOKENS
 
         self.mode = tk.StringVar(value="live" if self.settings.get("input_access", True) else "dry-run")
         self.speed_mode = tk.StringVar(value=str(self.settings.get("speed_mode", "fastest")))
@@ -833,17 +836,14 @@ class FreefallHUD:
         self._active_mode: str = "live"
         self._user_stopped: bool = False
 
-        # Visual state
+        # Visual state (no blur, no sliding animations, hover/pressed only)
         self._status_text = "Ready"
         self._status_state = "ready"  # ready | busy | mic | error
         self._reply_text = ""
         self._has_placeholder = True
-        self._run_pressed = False
-        self._hovered_icon: Optional[str] = None
-        self._thumb_idx = self._mode_index(self.mode.get())
-        self._thumb_pos = float(self._thumb_idx)
-        self._thumb_anim_job: Optional[str] = None
-        self._pulse_phase = 0.0
+        self._entry_focused = False
+        self._run_state = "normal"  # normal | hover | pressed
+        self._hovered_id: Optional[str] = None
 
         self.overlay = AnnotationOverlay(root)
         self.voice = WindowsVoiceListener(
@@ -851,7 +851,7 @@ class FreefallHUD:
             on_error=lambda err: self.events.put({"kind": "error", "text": err}),
         )
         self._build_ui()
-        self._apply_window_glass()
+        apply_windows_rounded_corners(self.root)
         self._position_top_center()
         exclude_from_capture(self.root)
         self._poll_events()
@@ -863,44 +863,27 @@ class FreefallHUD:
         if not self.settings.get("permissions_granted") or not load_openrouter_key():
             self.root.after(150, self._open_permissions)
 
-    @staticmethod
-    def _mode_index(mode: str) -> int:
-        return {"live": 0, "dry-run": 1, "guide": 2}.get(mode, 0)
-
-    def _surface_bg(self) -> str:
-        return self.theme.transparent_key if self.acrylic_active else self.theme.panel_bg
-
-    def _apply_window_glass(self) -> None:
-        self.acrylic_active = apply_windows_glass(self.root, self.theme)
-        bg = self._surface_bg()
-        try:
-            self.root.attributes("-alpha", 0.87 if self.theme.name == "light" else 0.85)
-        except tk.TclError:
-            pass
-        self.root.configure(bg=bg)
-        self.canvas.configure(bg=bg)
-        self._redraw_all()
-
     def _build_ui(self) -> None:
+        t = self.t
+        self.root.configure(bg=t.bar_bg)
         self.canvas = tk.Canvas(
             self.root,
             width=self.WIDTH,
             height=self.BASE_HEIGHT,
-            bg=self.theme.panel_bg,
+            bg=t.bar_bg,
             highlightthickness=0,
             bd=0,
         )
         self.canvas.pack(fill="both", expand=True)
 
-        # Embedded borderless Entry inside the frosted input field
         self.entry = tk.Entry(
             self.canvas,
-            bg=self.theme.field_bg,
-            fg=self.theme.text_placeholder,
-            insertbackground=self.theme.text,
+            bg=t.card_bg,
+            fg=t.text_placeholder,
+            insertbackground=t.text_primary,
             relief="flat",
             bd=0,
-            font=("Segoe UI", 11),
+            font=(t.font_family, 10),
             highlightthickness=0,
         )
         self.entry.insert(0, self.PLACEHOLDER)
@@ -913,7 +896,7 @@ class FreefallHUD:
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<Motion>", self._on_canvas_motion)
-        self.canvas.bind("<Leave>", lambda _e: self._set_hovered_icon(None))
+        self.canvas.bind("<Leave>", lambda _e: self._set_hovered(None))
 
         self._redraw_all()
 
@@ -928,293 +911,292 @@ class FreefallHUD:
         if self.root.focus_get() != self.entry:
             self._has_placeholder = True
             self.entry.insert(0, self.PLACEHOLDER)
-            self.entry.configure(fg=self.theme.text_placeholder)
+            self.entry.configure(fg=self.t.text_placeholder)
         else:
             self._has_placeholder = False
-            self.entry.configure(fg=self.theme.text)
+            self.entry.configure(fg=self.t.text_primary)
         self._draw_input_row()
 
-    def _on_entry_focus_in(self, _e: tk.Event) -> None:
+    def _on_entry_focus_in(self, _e: Optional[tk.Event] = None) -> None:
+        self._entry_focused = True
         if self._has_placeholder:
             self._has_placeholder = False
             self.entry.delete(0, tk.END)
-            self.entry.configure(fg=self.theme.text)
-            self._draw_input_row()
+            self.entry.configure(fg=self.t.text_primary)
+        self._draw_input_row()
 
-    def _on_entry_focus_out(self, _e: tk.Event) -> None:
+    def _on_entry_focus_out(self, _e: Optional[tk.Event] = None) -> None:
+        self._entry_focused = False
         if not self.entry.get().strip():
             self._has_placeholder = True
             self.entry.delete(0, tk.END)
             self.entry.insert(0, self.PLACEHOLDER)
-            self.entry.configure(fg=self.theme.text_placeholder)
-            self._draw_input_row()
+            self.entry.configure(fg=self.t.text_placeholder)
+        self._draw_input_row()
 
     def _redraw_all(self) -> None:
-        t = self.theme
+        t = self.t
         w = self.WIDTH
         reply_h = self._reply_height()
         h = self.BASE_HEIGHT + reply_h
-        self.canvas.configure(width=w, height=h)
+        self.canvas.configure(width=w, height=h, bg=t.bar_bg)
         self.canvas.delete("all")
 
-        # Outer 1px glass border highlight
+        # Window surface + 1px border
         draw_rounded_rect(
-            self.canvas, 1, 1, w - 1, h - 1, 22,
-            fill=self._surface_bg(), outline=t.panel_border, width=1,
+            self.canvas, 0, 0, w - 1, h - 1, t.radius_window,
+            fill=t.bar_bg, outline=t.border_window, width=1,
         )
 
         self._draw_header()
-        self._draw_segmented()
+        self._draw_mode_group()
         self._draw_input_row()
         self._draw_footer()
         self._draw_reply()
 
-        # Position the Entry inside the input field (between mic and Run button)
-        self.entry.configure(bg=t.field_bg, insertbackground=t.text)
-        self.entry.configure(fg=t.text_placeholder if self._has_placeholder else t.text)
+        self.entry.configure(bg=t.card_bg, insertbackground=t.text_primary)
+        self.entry.configure(fg=t.text_placeholder if self._has_placeholder else t.text_primary)
         self.canvas.create_window(
-            self.PAD_X + 48, 123,
-            width=w - (self.PAD_X * 2) - 140,
-            height=26,
+            self.PAD_X + 42, 118,
+            width=w - (self.PAD_X * 2) - 130,
+            height=24,
             anchor="w",
             window=self.entry,
         )
         self.root.geometry(f"{w}x{h}")
 
     def _draw_header(self) -> None:
-        t = self.theme
+        t = self.t
         self.canvas.delete("header")
-        y_mid = 29
+        y_mid = 25
+        x = self.PAD_X
 
-        # Status dot + soft pulsing ring
-        if self._status_state == "busy":
-            dot, ring = t.dot_busy, t.dot_busy_ring
-        elif self._status_state == "mic":
-            dot, ring = t.dot_mic, t.dot_mic_ring
-        elif self._status_state == "error":
-            dot, ring = t.dot_err, t.dot_mic_ring
-        else:
-            dot, ring = t.dot_ready, t.dot_ready_ring
-
-        pulse = 0.0
-        if self._status_state in {"busy", "mic"}:
-            import math
-            pulse = 0.5 + 0.5 * math.sin(self._pulse_phase)
-        ring_r = 7.5 + pulse * 3.0
-        cx = self.PAD_X + 6
-        self.canvas.create_oval(
-            cx - ring_r, y_mid - ring_r, cx + ring_r, y_mid + ring_r,
-            fill=ring, outline="", tags="header",
+        # 22px App Icon + "Freefall" 14px bold
+        draw_app_icon(self.canvas, x, y_mid - 11, 22, t=t, tags="header")
+        self.canvas.create_text(
+            x + 30, y_mid, text="Freefall", anchor="w",
+            fill=t.text_primary, font=(t.font_family, 11, "bold"), tags="header",
         )
+
+        # Status: 8px dot + 12.5px secondary text
+        if self._status_state == "busy":
+            dot = t.busy
+        elif self._status_state in ("mic", "error"):
+            dot = t.danger
+        else:
+            dot = t.success
+
+        dot_cx = x + 98
         self.canvas.create_oval(
-            cx - 4.5, y_mid - 4.5, cx + 4.5, y_mid + 4.5,
+            dot_cx - 4, y_mid - 4, dot_cx + 4, y_mid + 4,
             fill=dot, outline="", tags="header",
         )
-
-        # Title + 8px gap + status text
         self.canvas.create_text(
-            cx + 13, y_mid, text="Freefall", anchor="w",
-            fill=t.text, font=("Segoe UI", 11, "bold"), tags="header",
-        )
-        self.canvas.create_text(
-            cx + 75, y_mid, text=self._status_text, anchor="w",
-            fill=t.text_muted, font=("Segoe UI", 10), tags="header",
+            dot_cx + 10, y_mid, text=self._status_text, anchor="w",
+            fill=t.text_secondary, font=(t.font_family, 9), tags="header",
         )
 
-        # Right-side 28x28 ghost icon buttons: gear, minimize, close
+        # Right ghost buttons: settings, minimize, close
         rx = self.WIDTH - self.PAD_X
         self._icon_boxes: dict[str, tuple[int, int, int, int]] = {}
         for key, glyph in (("close", "×"), ("min", "–"), ("gear", "⚙")):
             x1, y1, x2, y2 = rx - 28, y_mid - 14, rx, y_mid + 14
             self._icon_boxes[key] = (x1, y1, x2, y2)
-            hovered = self._hovered_icon == key
-            if hovered:
-                draw_rounded_rect(self.canvas, x1, y1, x2, y2, 8, fill=t.icon_hover_bg, outline="", tags="header")
-            self.canvas.create_text(
-                (x1 + x2) / 2, y_mid, text=glyph,
-                fill=t.text if hovered else t.icon_muted,
-                font=("Segoe UI", 12 if key == "close" else 11),
-                tags="header",
+            draw_ghost_icon(
+                self.canvas, x1, y1, x2, y2, glyph,
+                hovered=(self._hovered_id == key),
+                is_close=(key == "close"),
+                t=t, tags="header",
             )
-            rx -= 32
+            rx -= 30
 
-    def _draw_segmented(self) -> None:
-        t = self.theme
-        self.canvas.delete("segmented")
-        x1, y1 = self.PAD_X, 54
-        x2, y2 = self.WIDTH - self.PAD_X, 88
-        draw_rounded_rect(self.canvas, x1, y1, x2, y2, 17, fill=t.track_bg, outline="", tags="segmented")
+    def _draw_mode_group(self) -> None:
+        t = self.t
+        self.canvas.delete("mode_group")
+        x1, y1 = self.PAD_X, 50
+        x2, y2 = self.WIDTH - self.PAD_X, 83
+        draw_rounded_rect(
+            self.canvas, x1, y1, x2, y2, t.radius_mode_group,
+            fill=t.card_bg, outline=t.border_control, width=1, tags="mode_group",
+        )
 
-        pad = 3
-        seg_w = (x2 - x1 - pad * 2) / 3.0
-        tx1 = x1 + pad + self._thumb_pos * seg_w
-        tx2 = tx1 + seg_w
-        # Subtle shadow under white thumb
-        draw_rounded_rect(self.canvas, tx1, y1 + pad + 1, tx2, y2 - pad + 1, 14, fill=t.thumb_shadow, outline="", tags="segmented")
-        draw_rounded_rect(self.canvas, tx1, y1 + pad, tx2, y2 - pad, 14, fill=t.thumb_bg, outline="", tags="segmented")
-
+        seg_w = (x2 - x1) / 3.0
+        current = self.mode.get()
         self._mode_boxes: dict[str, tuple[float, float, float, float]] = {}
+
         for idx, (value, label) in enumerate((("live", "Act"), ("dry-run", "Dry-run"), ("guide", "Guide"))):
-            sx1 = x1 + pad + idx * seg_w
+            sx1 = x1 + idx * seg_w
             sx2 = sx1 + seg_w
             self._mode_boxes[value] = (sx1, y1, sx2, y2)
-            active = self.mode.get() == value
+            active = current == value
+            hovered = self._hovered_id == f"mode:{value}"
+
+            if active:
+                fill = t.accent_hover if hovered else t.accent
+                # Crisp inset fill respecting outer 6px corners
+                pad_l = 1 if idx == 0 else 0
+                pad_r = 1 if idx == 2 else 0
+                r = t.radius_mode_group - 1 if idx in (0, 2) else 0
+                draw_rounded_rect(
+                    self.canvas, sx1 + pad_l, y1 + 1, sx2 - pad_r, y2 - 1, r,
+                    fill=fill, outline="", tags="mode_group",
+                )
+                fg, weight = "#FFFFFF", "bold"
+            else:
+                if hovered:
+                    r = t.radius_mode_group - 1 if idx in (0, 2) else 0
+                    draw_rounded_rect(
+                        self.canvas, sx1 + 1, y1 + 1, sx2 - 1, y2 - 1, r,
+                        fill=t.secondary_hover, outline="", tags="mode_group",
+                    )
+                fg, weight = t.text_primary, "normal"
+
             self.canvas.create_text(
-                (sx1 + sx2) / 2, (y1 + y2) / 2,
-                text=label,
-                fill=t.thumb_text if active else t.text_muted,
-                font=("Segoe UI", 10, "bold" if active else "normal"),
-                tags="segmented",
+                (sx1 + sx2) / 2.0, (y1 + y2) / 2.0,
+                text=label, fill=fg, font=(t.font_family, 10, weight), tags="mode_group",
             )
 
-    def _draw_input_row(self) -> None:
-        t = self.theme
-        self.canvas.delete("input_row")
-        x1, y1 = self.PAD_X, 100
-        x2, y2 = self.WIDTH - self.PAD_X, 146
-        draw_rounded_rect(self.canvas, x1, y1 + 1, x2, y2 + 1, 16, fill=t.field_inset, outline="", tags="input_row")
-        draw_rounded_rect(self.canvas, x1, y1, x2, y2, 16, fill=t.field_bg, outline=t.field_border, width=1, tags="input_row")
+            if idx < 2:
+                self.canvas.create_line(
+                    sx2, y1 + 1, sx2, y2 - 1, fill=t.mode_divider, width=1, tags="mode_group",
+                )
 
-        # Left 34x34 Mic button (crisp vector outline matching OpenAI Sky mockup)
-        mx1, my1, mx2, my2 = x1 + 6, y1 + 6, x1 + 40, y1 + 40
+    def _draw_input_row(self) -> None:
+        t = self.t
+        self.canvas.delete("input_row")
+        x1, y1 = self.PAD_X, 95
+        x2, y2 = self.WIDTH - self.PAD_X, 141
+        draw_text_field(self.canvas, x1, y1, x2, y2, focused=self._entry_focused, t=t, tags="input_row")
+
+        # Left 32x32 ghost mic button
+        mx1, my1, mx2, my2 = x1 + 6, y1 + 7, x1 + 38, y1 + 39
         self._mic_box = (mx1, my1, mx2, my2)
         if self.voice.listening:
-            draw_rounded_rect(self.canvas, mx1, my1, mx2, my2, 11, fill=t.dot_mic, outline="", tags="input_row")
-            mic_fg = "#ffffff"
+            draw_rounded_rect(self.canvas, mx1, my1, mx2, my2, t.radius_control, fill=t.danger, outline="", tags="input_row")
+            mic_fg = "#FFFFFF"
         else:
-            mic_fg = t.icon_muted
-        mcx, mcy = (mx1 + mx2) / 2, (my1 + my2) / 2
-        # Capsule body
-        draw_rounded_rect(self.canvas, mcx - 3, mcy - 8, mcx + 3, mcy + 2, 3, fill="", outline=mic_fg, width=1.6, tags="input_row")
-        # U-shaped cradle + stem + base
-        self.canvas.create_arc(mcx - 6, mcy - 4, mcx + 6, mcy + 5, start=180, extent=180, style="arc", outline=mic_fg, width=1.6, tags="input_row")
-        self.canvas.create_line(mcx, mcy + 5, mcx, mcy + 9, fill=mic_fg, width=1.6, tags="input_row")
-        self.canvas.create_line(mcx - 3.5, mcy + 9, mcx + 3.5, mcy + 9, fill=mic_fg, width=1.6, tags="input_row")
+            if self._hovered_id == "mic":
+                draw_rounded_rect(self.canvas, mx1, my1, mx2, my2, t.radius_control, fill=t.ghost_hover, outline="", tags="input_row")
+            mic_fg = t.text_secondary
+        mcx, mcy = (mx1 + mx2) / 2.0, (my1 + my2) / 2.0
+        draw_rounded_rect(self.canvas, mcx - 3, mcy - 7, mcx + 3, mcy + 2, 3, fill="", outline=mic_fg, width=1.5, tags="input_row")
+        self.canvas.create_arc(mcx - 5.5, mcy - 3, mcx + 5.5, mcy + 5, start=180, extent=180, style="arc", outline=mic_fg, width=1.5, tags="input_row")
+        self.canvas.create_line(mcx, mcy + 5, mcx, mcy + 8.5, fill=mic_fg, width=1.5, tags="input_row")
+        self.canvas.create_line(mcx - 3, mcy + 8.5, mcx + 3, mcy + 8.5, fill=mic_fg, width=1.5, tags="input_row")
 
-        # Right Run / Stop pill button (radius 12px)
-        bw, bh = (78, 34) if not self._run_pressed else (75, 32)
+        # Right Run / Stop primary button inside field
         bx2 = x2 - 6
-        bx1 = bx2 - bw
-        by1 = (y1 + y2 - bh) / 2
-        by2 = by1 + bh
-        self._run_box = (x2 - 84, y1 + 5, x2 - 5, y2 - 5)
+        bx1 = bx2 - 76
+        by1 = y1 + 6
+        by2 = y2 - 6
+        self._run_box = (bx1, by1, bx2, by2)
 
         if self.running:
-            btn_bg, btn_fg, btn_label = t.run_bg, t.run_fg, "Stop"
+            draw_primary_button(self.canvas, bx1, by1, bx2, by2, "Stop", state=self._run_state, t=t, tags="input_row")
         elif self._has_user_text():
-            btn_bg, btn_fg, btn_label = t.run_bg, t.run_fg, "Run"
+            draw_primary_button(self.canvas, bx1, by1, bx2, by2, "Run", state=self._run_state, t=t, tags="input_row")
         else:
-            btn_bg, btn_fg, btn_label = t.run_dim_bg, t.run_dim_fg, "Run"
-
-        draw_rounded_rect(self.canvas, bx1, by1, bx2, by2, 12, fill=btn_bg, outline="", tags="input_row")
-        self.canvas.create_text(
-            (bx1 + bx2) / 2, (by1 + by2) / 2,
-            text=btn_label, fill=btn_fg, font=("Segoe UI", 10, "bold"), tags="input_row",
-        )
+            draw_primary_button(self.canvas, bx1, by1, bx2, by2, "Run", state="disabled", t=t, tags="input_row")
 
     def _draw_footer(self) -> None:
-        t = self.theme
+        t = self.t
         self.canvas.delete("footer")
-        y_mid = 170
-        x = self.PAD_X
+        y_mid = 161
 
-        # Left key chips: Ctrl + Alt + F summon · Ctrl + D voice · Esc ×2 stop
-        items = (
-            ("chip", "Ctrl"), ("text", "+"), ("chip", "Alt"), ("text", "+"), ("chip", "F"), ("text", " summon · "),
-            ("chip", "Ctrl"), ("text", "+"), ("chip", "D"), ("text", " voice · "),
-            ("chip", "Esc"), ("text", " ×2 stop"),
+        # Plain 12px secondary text (no key chips)
+        self.canvas.create_text(
+            self.PAD_X, y_mid,
+            text="Ctrl+Alt+F summon · Ctrl+D voice · Esc×2 stop",
+            anchor="w", fill=t.text_secondary, font=(t.font_family, 9), tags="footer",
         )
-        for kind, val in items:
-            if kind == "chip":
-                cw = len(val) * 6 + 10
-                draw_rounded_rect(self.canvas, x, y_mid - 8, x + cw, y_mid + 10, 5, fill=t.chip_border_bottom, outline="", tags="footer")
-                draw_rounded_rect(self.canvas, x, y_mid - 9, x + cw, y_mid + 9, 5, fill=t.chip_bg, outline="", tags="footer")
-                self.canvas.create_text(x + cw / 2, y_mid, text=val, fill=t.text, font=("Segoe UI", 8, "bold"), tags="footer")
-                x += cw + 3
-            else:
-                self.canvas.create_text(x + 1, y_mid, text=val, anchor="w", fill=t.text_muted, font=("Segoe UI", 8), tags="footer")
-                x += len(val) * 5 + (4 if "·" in val else 2)
 
-        # Right side pills: Safe, Fastest, Tasks: N
         rx = self.WIDTH - self.PAD_X
         safe_on = bool(self.safe_checks.get())
-        safe_txt = "Safe: ON" if safe_on else "Safe: OFF"
-        sw = 68
+        safe_txt = "Safe: On" if safe_on else "Safe: Off"
+        sw = 70
         self._safe_box = (rx - sw, y_mid - 12, rx, y_mid + 12)
-        draw_rounded_rect(
-            self.canvas, rx - sw, y_mid - 12, rx, y_mid + 12, 12,
-            fill=t.pill_active_bg if safe_on else t.pill_bg, outline="", tags="footer",
-        )
-        self.canvas.create_text(
-            rx - sw / 2, y_mid, text=safe_txt,
-            fill=t.pill_active_fg if safe_on else t.pill_fg,
-            font=("Segoe UI", 8, "bold"), tags="footer",
+        draw_small_toggle(
+            self.canvas, rx - sw, y_mid - 12, rx, y_mid + 12,
+            safe_txt, active=safe_on, hovered=(self._hovered_id == "safe"), t=t, tags="footer",
         )
         rx -= sw + 6
 
         fast_on = self.speed_mode.get() == "fastest"
-        fast_txt = "⚡ Fastest" if fast_on else "Normal"
-        fw = 70 if fast_on else 58
+        fast_txt = "Fastest" if fast_on else "Normal"
+        fw = 64
         self._speed_box = (rx - fw, y_mid - 12, rx, y_mid + 12)
-        draw_rounded_rect(
-            self.canvas, rx - fw, y_mid - 12, rx, y_mid + 12, 12,
-            fill=t.pill_active_bg if fast_on else t.pill_bg, outline="", tags="footer",
-        )
-        self.canvas.create_text(
-            rx - fw / 2, y_mid, text=fast_txt,
-            fill=t.pill_active_fg if fast_on else t.pill_fg,
-            font=("Segoe UI", 8, "bold"), tags="footer",
+        draw_small_toggle(
+            self.canvas, rx - fw, y_mid - 12, rx, y_mid + 12,
+            fast_txt, active=fast_on, hovered=(self._hovered_id == "speed"), t=t, tags="footer",
         )
         rx -= fw + 10
 
         count = int(self.settings.get("tasks_count", 0))
         self.canvas.create_text(
             rx, y_mid, text=f"Tasks: {count}", anchor="e",
-            fill=t.text_muted, font=("Segoe UI", 8, "bold"), tags="footer",
+            fill=t.text_secondary, font=(t.font_family, 9), tags="footer",
         )
 
     def _reply_height(self) -> int:
         if not self._reply_text:
             return 0
         lines = max(1, (len(self._reply_text) // 76) + 1)
-        return min(96, 18 + lines * 16) + 10
+        return min(92, 16 + lines * 16) + 8
 
     def _draw_reply(self) -> None:
         self.canvas.delete("reply")
         rh = self._reply_height()
         if rh <= 0:
             return
-        t = self.theme
+        t = self.t
         x1, y1 = self.PAD_X, self.BASE_HEIGHT - 2
-        x2, y2 = self.WIDTH - self.PAD_X, self.BASE_HEIGHT + rh - 10
-        draw_rounded_rect(self.canvas, x1, y1, x2, y2, 12, fill=t.reply_bg, outline="", tags="reply")
+        x2, y2 = self.WIDTH - self.PAD_X, self.BASE_HEIGHT + rh - 8
+        draw_rounded_rect(self.canvas, x1, y1, x2, y2, t.radius_control, fill=t.card_bg, outline=t.border_card, width=1, tags="reply")
         self.canvas.create_text(
-            x1 + 10, (y1 + y2) / 2,
+            x1 + 10, (y1 + y2) / 2.0,
             text=self._reply_text,
             anchor="w",
             width=x2 - x1 - 20,
-            fill=t.text,
-            font=("Segoe UI", 9),
+            fill=t.text_primary,
+            font=(t.font_family, 9),
             tags="reply",
         )
-
-    def _set_hovered_icon(self, key: Optional[str]) -> None:
-        if key != self._hovered_icon:
-            self._hovered_icon = key
-            self._draw_header()
 
     def _hit(self, box: tuple[float, float, float, float], x: float, y: float) -> bool:
         return box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
+    def _set_hovered(self, hit_id: Optional[str]) -> None:
+        if hit_id == self._hovered_id:
+            return
+        self._hovered_id = hit_id
+        self._run_state = "hover" if hit_id == "run" else "normal"
+        self._draw_header()
+        self._draw_mode_group()
+        self._draw_input_row()
+        self._draw_footer()
+        self.canvas.configure(cursor="hand2" if hit_id else "")
+
     def _on_canvas_motion(self, event: tk.Event) -> None:
-        hit_icon = None
+        x, y = event.x, event.y
+        hit: Optional[str] = None
         for key, box in self._icon_boxes.items():
-            if self._hit(box, event.x, event.y):
-                hit_icon = key
+            if self._hit(box, x, y):
+                hit = key
                 break
-        self._set_hovered_icon(hit_icon)
-        over_interactive = bool(hit_icon) or self._hit(self._mic_box, event.x, event.y) or self._hit(self._run_box, event.x, event.y) or self._hit(self._speed_box, event.x, event.y) or self._hit(self._safe_box, event.x, event.y) or any(self._hit(b, event.x, event.y) for b in self._mode_boxes.values())
-        self.canvas.configure(cursor="hand2" if over_interactive else "")
+        if hit is None:
+            for mval, box in self._mode_boxes.items():
+                if self._hit(box, x, y):
+                    hit = f"mode:{mval}"
+                    break
+        if hit is None and self._hit(self._mic_box, x, y):
+            hit = "mic"
+        if hit is None and self._hit(self._run_box, x, y) and (self.running or self._has_user_text()):
+            hit = "run"
+        if hit is None and self._hit(self._speed_box, x, y):
+            hit = "speed"
+        if hit is None and self._hit(self._safe_box, x, y):
+            hit = "safe"
+        self._set_hovered(hit)
 
     def _on_canvas_press(self, event: tk.Event) -> None:
         x, y = event.x, event.y
@@ -1234,8 +1216,8 @@ class FreefallHUD:
         if self._hit(self._mic_box, x, y):
             self._toggle_voice()
             return
-        if self._hit(self._run_box, x, y):
-            self._run_pressed = True
+        if self._hit(self._run_box, x, y) and (self.running or self._has_user_text()):
+            self._run_state = "pressed"
             self._draw_input_row()
             return
         if self._hit(self._speed_box, x, y):
@@ -1244,12 +1226,12 @@ class FreefallHUD:
         if self._hit(self._safe_box, x, y):
             self._toggle_safe()
             return
-        if y < 54:
+        if y < 48:
             self._start_drag(event)
 
     def _on_canvas_release(self, event: tk.Event) -> None:
-        if self._run_pressed:
-            self._run_pressed = False
+        if self._run_state == "pressed":
+            self._run_state = "hover" if self._hit(self._run_box, event.x, event.y) else "normal"
             self._draw_input_row()
             if self._hit(self._run_box, event.x, event.y):
                 self._on_action_btn()
@@ -1267,7 +1249,7 @@ class FreefallHUD:
         self._drag_y = event.y_root - self.root.winfo_y()
 
     def _on_drag(self, event: tk.Event) -> None:
-        if event.y < 54:
+        if event.y < 48:
             self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
 
     def _minimize(self) -> None:
@@ -1280,7 +1262,7 @@ class FreefallHUD:
             self.root.unbind("<Map>")
             self.root.overrideredirect(True)
             self.root.attributes("-topmost", True)
-            self._apply_window_glass()
+            apply_windows_rounded_corners(self.root)
             exclude_from_capture(self.root)
 
     def _quit(self) -> None:
@@ -1292,32 +1274,7 @@ class FreefallHUD:
 
     def _set_mode(self, mode: str) -> None:
         self.mode.set(mode)
-        target = float(self._mode_index(mode))
-        if self._thumb_anim_job is not None:
-            self.root.after_cancel(self._thumb_anim_job)
-            self._thumb_anim_job = None
-        start = self._thumb_pos
-        if abs(target - start) < 0.01:
-            self._thumb_pos = target
-            self._draw_segmented()
-            return
-
-        duration_ms = 320.0
-        t0 = time.monotonic()
-
-        def step() -> None:
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            frac = min(1.0, elapsed_ms / duration_ms)
-            eased = cubic_bezier(frac, 0.32, 0.72, 0.24, 1.0)
-            self._thumb_pos = start + (target - start) * eased
-            self._draw_segmented()
-            if frac < 1.0:
-                self._thumb_anim_job = self.root.after(16, step)
-            else:
-                self._thumb_pos = target
-                self._thumb_anim_job = None
-
-        step()
+        self._draw_mode_group()
 
     def _toggle_speed(self) -> None:
         nxt = "normal" if self.speed_mode.get() == "fastest" else "fastest"
@@ -1336,14 +1293,14 @@ class FreefallHUD:
     def _toggle_voice(self) -> None:
         if self.voice.listening:
             self.voice.stop()
-            self._set_status("Ready", self.theme.dot_ready)
+            self._set_status("Ready")
             self._draw_input_row()
             return
         if not self.settings.get("mic_access", True):
-            self._show_reply("Microphone permission is disabled. Enable it in ⚙ Settings.")
+            self._show_reply("Microphone permission is disabled. Enable it in Settings.")
             return
         if self.voice.start():
-            self._set_status("Listening…", self.theme.dot_mic)
+            self._set_status("Listening…")
             self._draw_input_row()
             self._show_reply("Listening — speak naturally (Ctrl+D to mute).")
 
@@ -1382,19 +1339,17 @@ class FreefallHUD:
     def _on_permissions_saved(self, new_settings: dict) -> None:
         self._prefs_dialog = None
         self.settings = new_settings
-        self.theme = get_theme(str(new_settings.get("theme", "light")))
-        self._apply_window_glass()
         if not new_settings.get("input_access", True):
             self._set_mode("dry-run")
         self._refresh_footer_hint()
         if load_openrouter_key() or load_deepseek_key() or load_openai_key():
-            self._set_status("Ready", self.theme.dot_ready)
+            self._set_status("Ready")
             self._show_reply(
                 f"Setup complete · Default browser: {new_settings.get('default_browser', 'chrome').title()}"
             )
         else:
-            self._set_status("No API key", self.theme.dot_err)
-            self._show_reply("No API key configured. Click ⚙ to add one.")
+            self._set_status("No API key")
+            self._show_reply("No API key configured. Open Settings to add one.")
 
     def _running_status_text(self) -> str:
         return {"live": "Acting…", "dry-run": "Dry-running…", "guide": "Guiding…"}.get(self.mode.get(), "Acting…")
@@ -1632,7 +1587,7 @@ class FreefallHUD:
         self.overlay.clear()
         self.running = False
         self._draw_input_row()
-        self._set_status("Ready", self.theme.dot_ready)
+        self._set_status("Ready")
 
     def _poll_events(self) -> None:
         while True:
@@ -1684,7 +1639,7 @@ class FreefallHUD:
             self._has_placeholder = False
             self.entry.delete(0, tk.END)
             self.entry.insert(0, phrase)
-            self.entry.configure(fg=self.theme.text)
+            self.entry.configure(fg=self.t.text_primary)
             self._draw_input_row()
             if phrase.lower() in {"stop", "stop freefall", "cancel"}:
                 self._pending_restart_task = None
@@ -1735,7 +1690,7 @@ class FreefallHUD:
             self._draw_input_row()
             if code == 0:
                 self._clear_entry()
-                self._set_status("Ready", self.theme.dot_ready)
+                self._set_status("Ready")
             else:
                 if self.last_error:
                     self._show_reply(self.last_error)
