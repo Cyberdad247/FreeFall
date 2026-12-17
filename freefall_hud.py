@@ -540,162 +540,425 @@ class AnnotationOverlay:
 
 
 class PermissionsDialog:
-    """First-run onboarding, permissions, speed, custom instructions, and memory reset dialog."""
+    """Native Windows 11 Fluent Setup & Permissions window reusing shared TOKENS."""
+
+    WIDTH = 560
+    PAD_X = 28
 
     def __init__(self, master: tk.Tk, settings: dict, on_done) -> None:
         self.master = master
         self.on_done = on_done
         self.settings = dict(settings)
+        self.t = TOKENS
+
         self.win = tk.Toplevel(master)
         self.win.title("Freefall Setup & Permissions")
-        self.win.configure(bg=BG)
+        self.win.overrideredirect(True)
+        self.win.configure(bg=self.t.window_bg)
         self.win.attributes("-topmost", True)
-        self.win.resizable(False, False)
         exclude_from_capture(self.win)
+        apply_windows_rounded_corners(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self._allow_and_close)
-
-        frame = tk.Frame(self.win, bg=BG, padx=22, pady=18)
-        frame.pack(fill="both", expand=True)
-
-        tk.Label(
-            frame, text="Freefall Setup & Permissions", bg=BG, fg=FG,
-            font=("Segoe UI", 13, "bold"), anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            frame,
-            text="Grant PC permissions and configure how Freefall behaves.",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 9), anchor="w",
-        ).pack(fill="x", pady=(3, 10))
 
         self.screen_var = tk.BooleanVar(value=bool(settings.get("screen_access", True)))
         self.input_var = tk.BooleanVar(value=bool(settings.get("input_access", True)))
         self.mic_var = tk.BooleanVar(value=bool(settings.get("mic_access", True)))
         self.browser_var = tk.StringVar(value=str(settings.get("default_browser", "chrome")))
         self.action_speed_var = tk.StringVar(value=str(settings.get("action_speed", "fast")))
-        self.theme_var = tk.StringVar(value=str(settings.get("theme", "light")))
 
-        for var, label in (
-            (self.screen_var, "Allow Screen Capture (capture-excluded Freefall UI)"),
-            (self.input_var, "Allow Keyboard & Mouse Control (Act mode)"),
-            (self.mic_var, "Allow Microphone Voice Commands (Ctrl+D)"),
-        ):
-            tk.Checkbutton(
-                frame, text=label, variable=var,
-                bg=BG, fg=FG, selectcolor=BG_INPUT,
-                activebackground=BG, activeforeground=FG,
-                font=("Segoe UI", 9), anchor="w",
-            ).pack(fill="x", pady=2)
+        self._drag_x = 0
+        self._drag_y = 0
+        self._maximized = False
+        self._hovered_cap: Optional[str] = None
+        self._hovered_toggle: Optional[str] = None
+        self._btn_state: dict[str, str] = {"reset": "normal", "allow": "normal"}
+        self._focused_field: Optional[str] = None
+        self._field_boxes: dict[str, tuple[float, float, float, float]] = {}
 
-        row2 = tk.Frame(frame, bg=BG)
-        row2.pack(fill="x", pady=(10, 0))
-        left_col = tk.Frame(row2, bg=BG)
-        left_col.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        right_col = tk.Frame(row2, bg=BG)
-        right_col.pack(side="right", fill="x", expand=True, padx=(6, 0))
+        # Title bar + scrollable content frame inside 1px #D6D6D6 border
+        outer = tk.Frame(self.win, bg=self.t.border_window, padx=1, pady=1)
+        outer.pack(fill="both", expand=True)
+        shell = tk.Frame(outer, bg=self.t.window_bg)
+        shell.pack(fill="both", expand=True)
 
-        tk.Label(left_col, text="Default browser:", bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
-        tk.OptionMenu(left_col, self.browser_var, "chrome", "edge", "firefox").pack(fill="x")
-
-        tk.Label(right_col, text="Action speed:", bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
-        tk.OptionMenu(right_col, self.action_speed_var, "deliberate", "balanced", "fast").pack(fill="x")
-
-        theme_col = tk.Frame(row2, bg=BG)
-        theme_col.pack(side="right", fill="x", expand=True, padx=(6, 0))
-        tk.Label(theme_col, text="Glass theme:", bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
-        tk.OptionMenu(theme_col, self.theme_var, "light", "dark").pack(fill="x")
-
-        tk.Label(
-            frame, text="Active Planner Model ('auto' = smart router, or explicit vendor:model):",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(10, 3))
-        self.provider_entry = tk.Entry(
-            frame, bg=BG_INPUT, fg=FG, insertbackground=FG,
-            relief="flat", bd=6, font=("Segoe UI", 9),
+        self.title_canvas = tk.Canvas(
+            shell, width=self.WIDTH - 2, height=32, bg=self.t.window_bg, highlightthickness=0, bd=0,
         )
-        self.provider_entry.insert(0, str(settings.get("provider", "auto")))
-        self.provider_entry.pack(fill="x")
+        self.title_canvas.pack(fill="x")
+        self.title_canvas.bind("<ButtonPress-1>", self._on_title_press)
+        self.title_canvas.bind("<B1-Motion>", self._on_title_drag)
+        self.title_canvas.bind("<Motion>", self._on_title_motion)
+        self.title_canvas.bind("<Leave>", lambda _e: self._set_hovered_cap(None))
 
-        tk.Label(
-            frame, text="Custom Instructions (applied to every task):",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(10, 3))
-        self.custom_entry = tk.Entry(
-            frame, bg=BG_INPUT, fg=FG, insertbackground=FG,
-            relief="flat", bd=6, font=("Segoe UI", 9),
-        )
-        self.custom_entry.insert(0, str(settings.get("custom_instructions", "")))
-        self.custom_entry.pack(fill="x")
-
-        tk.Label(
-            frame, text="OpenRouter API Key (saved to Windows User environment):",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(10, 3))
-        self.key_entry = tk.Entry(
-            frame, bg=BG_INPUT, fg=FG, insertbackground=FG,
-            relief="flat", bd=6, show="•", font=("Segoe UI", 10),
-        )
-        self.key_entry.pack(fill="x")
-        if load_openrouter_key():
-            tk.Label(
-                frame, text="✓ OpenRouter API key configured (leave blank to keep).",
-                bg=BG, fg=GREEN, font=("Segoe UI", 8), anchor="w",
-            ).pack(fill="x", pady=(2, 0))
-
-        tk.Label(
-            frame, text="OpenAI API Key (optional, enables gpt-6-luna safety/decisions):",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(8, 3))
-        self.openai_key_entry = tk.Entry(
-            frame, bg=BG_INPUT, fg=FG, insertbackground=FG,
-            relief="flat", bd=6, show="•", font=("Segoe UI", 10),
-        )
-        self.openai_key_entry.pack(fill="x")
-        if load_openai_key():
-            tk.Label(
-                frame, text="✓ OpenAI API key configured (enables OpenAI STT voice).",
-                bg=BG, fg=GREEN, font=("Segoe UI", 8), anchor="w",
-            ).pack(fill="x", pady=(2, 0))
-
-        tk.Label(
-            frame, text="DeepSeek API Key (optional, coding/reasoning fallback):",
-            bg=BG, fg=FG_MUTED, font=("Segoe UI", 8, "bold"), anchor="w",
-        ).pack(fill="x", pady=(8, 3))
-        self.deepseek_key_entry = tk.Entry(
-            frame, bg=BG_INPUT, fg=FG, insertbackground=FG,
-            relief="flat", bd=6, show="•", font=("Segoe UI", 10),
-        )
-        self.deepseek_key_entry.pack(fill="x")
-        if load_deepseek_key():
-            tk.Label(
-                frame, text="✓ DeepSeek API key configured.",
-                bg=BG, fg=GREEN, font=("Segoe UI", 8), anchor="w",
-            ).pack(fill="x", pady=(2, 0))
-
-        tk.Label(
-            frame,
-            text="Privacy: Close password managers or private apps while Freefall is running.",
-            bg=BG_INPUT, fg=AMBER, font=("Segoe UI", 8),
-            anchor="w", justify="left", wraplength=390, padx=8, pady=6,
-        ).pack(fill="x", pady=(10, 0))
-
-        btn_row = tk.Frame(frame, bg=BG)
-        btn_row.pack(fill="x", pady=(14, 0))
-        tk.Button(
-            btn_row, text="Reset Memory", command=self._reset_memory,
-            bg=BG_PILL, fg=FG_MUTED, activebackground=BORDER, activeforeground=FG,
-            relief="flat", bd=0, padx=10, pady=7, font=("Segoe UI", 8, "bold"), cursor="hand2",
-        ).pack(side="left")
-
-        tk.Button(
-            btn_row, text="Allow & Start Freefall", command=self._allow_and_close,
-            bg=ACCENT, fg="white", activebackground="#1d4ed8", activeforeground="white",
-            relief="flat", bd=0, padx=16, pady=8, font=("Segoe UI", 9, "bold"), cursor="hand2",
-        ).pack(side="right")
-
-        self.win.update_idletasks()
+        # Body area (scrollable if screen height < content height)
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
-        ww, wh = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
-        self.win.geometry(f"+{(sw - ww) // 2}+{(sh - wh) // 2}")
+        max_h = min(980, sh - 40)
+        body_wrap = tk.Frame(shell, bg=self.t.window_bg)
+        body_wrap.pack(fill="both", expand=True)
+
+        self.body_canvas = tk.Canvas(
+            body_wrap, width=self.WIDTH - 2, height=max_h - 34,
+            bg=self.t.window_bg, highlightthickness=0, bd=0,
+        )
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+        self.body_canvas.bind("<ButtonPress-1>", self._on_body_press)
+        self.body_canvas.bind("<ButtonRelease-1>", self._on_body_release)
+        self.body_canvas.bind("<Motion>", self._on_body_motion)
+        self.body_canvas.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+
+        self._create_inputs()
+        self._draw_titlebar()
+        self._draw_body()
+
+        ww = self.WIDTH
+        wh = min(self._content_h + 34, max_h)
+        self.body_canvas.configure(scrollregion=(0, 0, ww - 2, self._content_h))
+        self.win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
+
+    def _create_inputs(self) -> None:
+        t = self.t
+        bc = self.body_canvas
+
+        def make_entry(initial: str = "", placeholder: str = "", is_password: bool = False) -> tuple[tk.Entry, dict]:
+            state = {"placeholder": placeholder, "is_ph": bool(placeholder and not initial), "pw": is_password}
+            e = tk.Entry(
+                bc, bg=t.card_bg, fg=t.text_placeholder if state["is_ph"] else t.text_primary,
+                insertbackground=t.text_primary, relief="flat", bd=0,
+                font=(t.font_family, 10), highlightthickness=0,
+                show="" if state["is_ph"] else ("•" if is_password else ""),
+            )
+            if initial:
+                e.insert(0, initial)
+            elif placeholder:
+                e.insert(0, placeholder)
+            return e, state
+
+        self.provider_entry, self._prov_ph = make_entry(str(self.settings.get("provider", "auto")))
+        self.key_entry, self._or_ph = make_entry("", "Paste a new key to replace the saved one", True)
+        self.openai_key_entry, self._oa_ph = make_entry("", "Paste a new key to replace the saved one", True)
+        self.deepseek_key_entry, self._ds_ph = make_entry("", "Paste a new key to replace the saved one", True)
+
+        for name, entry, ph in (
+            ("provider", self.provider_entry, self._prov_ph),
+            ("or_key", self.key_entry, self._or_ph),
+            ("oa_key", self.openai_key_entry, self._oa_ph),
+            ("ds_key", self.deepseek_key_entry, self._ds_ph),
+        ):
+            entry.bind("<FocusIn>", lambda _e, n=name, w=entry, p=ph: self._entry_in(n, w, p))
+            entry.bind("<FocusOut>", lambda _e, n=name, w=entry, p=ph: self._entry_out(n, w, p))
+
+        # Custom instructions textarea
+        self._custom_ph = "e.g. Always ask before sending email"
+        init_custom = str(self.settings.get("custom_instructions", ""))
+        self._custom_is_ph = not bool(init_custom)
+        self.custom_text = tk.Text(
+            bc, bg=t.card_bg, fg=t.text_placeholder if self._custom_is_ph else t.text_primary,
+            insertbackground=t.text_primary, relief="flat", bd=0,
+            font=(t.font_family, 10), highlightthickness=0, wrap="word", height=3,
+        )
+        self.custom_text.insert("1.0", init_custom or self._custom_ph)
+        self.custom_text.bind("<FocusIn>", self._custom_in)
+        self.custom_text.bind("<FocusOut>", self._custom_out)
+
+        # Native Fluent-styled OptionMenus
+        def make_menu(var: tk.StringVar, *opts: str) -> tk.OptionMenu:
+            m = tk.OptionMenu(bc, var, *opts)
+            m.configure(
+                bg=t.card_bg, fg=t.text_primary, activebackground=t.secondary_hover,
+                activeforeground=t.text_primary, relief="flat", bd=0,
+                highlightthickness=0, font=(t.font_family, 10), anchor="w",
+            )
+            m["menu"].configure(bg=t.card_bg, fg=t.text_primary, font=(t.font_family, 10))
+            return m
+
+        self.browser_menu = make_menu(self.browser_var, "chrome", "edge", "firefox")
+        self.speed_menu = make_menu(self.action_speed_var, "deliberate", "balanced", "fast")
+
+    def _entry_in(self, name: str, w: tk.Entry, ph: dict) -> None:
+        self._focused_field = name
+        if ph["is_ph"]:
+            ph["is_ph"] = False
+            w.delete(0, tk.END)
+            w.configure(fg=self.t.text_primary, show="•" if ph["pw"] else "")
+        self._redraw_field_borders()
+
+    def _entry_out(self, name: str, w: tk.Entry, ph: dict) -> None:
+        if self._focused_field == name:
+            self._focused_field = None
+        if not w.get().strip() and ph["placeholder"]:
+            ph["is_ph"] = True
+            w.configure(show="", fg=self.t.text_placeholder)
+            w.delete(0, tk.END)
+            w.insert(0, ph["placeholder"])
+        self._redraw_field_borders()
+
+    def _custom_in(self, _e: tk.Event) -> None:
+        self._focused_field = "custom"
+        if self._custom_is_ph:
+            self._custom_is_ph = False
+            self.custom_text.delete("1.0", tk.END)
+            self.custom_text.configure(fg=self.t.text_primary)
+        self._redraw_field_borders()
+
+    def _custom_out(self, _e: tk.Event) -> None:
+        if self._focused_field == "custom":
+            self._focused_field = None
+        if not self.custom_text.get("1.0", tk.END).strip():
+            self._custom_is_ph = True
+            self.custom_text.delete("1.0", tk.END)
+            self.custom_text.insert("1.0", self._custom_ph)
+            self.custom_text.configure(fg=self.t.text_placeholder)
+        self._redraw_field_borders()
+
+    def _redraw_field_borders(self) -> None:
+        self.body_canvas.delete("field_box")
+        for name, box in self._field_boxes.items():
+            draw_text_field(
+                self.body_canvas, *box,
+                focused=(self._focused_field == name),
+                t=self.t, tags="field_box",
+            )
+        self.body_canvas.tag_lower("field_box")
+
+    def _draw_titlebar(self) -> None:
+        t = self.t
+        c = self.title_canvas
+        c.delete("all")
+        draw_app_icon(c, 12, 7, 18, t=t)
+        c.create_text(
+            38, 16, text="Freefall Setup & Permissions", anchor="w",
+            fill=t.text_primary, font=(t.font_family, 9),
+        )
+        rx = self.WIDTH - 2
+        self._cap_boxes: dict[str, tuple[int, int, int, int]] = {}
+        for key, glyph in (("close", "×"), ("max", "□"), ("min", "–")):
+            x1, y1, x2, y2 = rx - 42, 2, rx, 30
+            self._cap_boxes[key] = (x1, y1, x2, y2)
+            hovered = self._hovered_cap == key
+            if hovered:
+                bg = t.danger if key == "close" else t.ghost_hover
+                fg = "#FFFFFF" if key == "close" else t.text_primary
+                c.create_rectangle(x1, y1, x2, y2, fill=bg, outline="")
+            else:
+                fg = t.text_primary
+            c.create_text((x1 + x2) / 2, 16, text=glyph, fill=fg, font=(t.font_family, 10))
+            rx -= 42
+
+    def _draw_body(self) -> None:
+        t = self.t
+        c = self.body_canvas
+        c.delete("all")
+        self._field_boxes.clear()
+        self._toggle_boxes: dict[str, tuple[float, float, float, float]] = {}
+
+        x1 = self.PAD_X
+        x2 = self.WIDTH - self.PAD_X - 2
+        cw = x2 - x1
+        y = 8
+
+        # Page header
+        c.create_text(x1, y, text="Setup & Permissions", anchor="nw", fill=t.text_primary, font=(t.font_family, 18, "bold"))
+        y += 32
+        c.create_text(
+            x1, y, text="Grant PC permissions and configure how Freefall behaves.",
+            anchor="nw", fill=t.text_secondary, font=(t.font_family, 10),
+        )
+        y += 38
+
+        # Section: Permissions
+        c.create_text(x1, y, text="Permissions", anchor="nw", fill=t.text_primary, font=(t.font_family, 10, "bold"))
+        y += 24
+        perm_rows = (
+            ("screen", self.screen_var, "Screen capture", "Freefall's own window is excluded from captures"),
+            ("input", self.input_var, "Keyboard and mouse control", "Required for Act mode"),
+            ("mic", self.mic_var, "Microphone voice commands", "Press Ctrl+D to talk to Freefall"),
+        )
+        row_h = 54
+        card_h = row_h * len(perm_rows)
+        draw_rounded_rect(c, x1, y, x2, y + card_h, t.radius_card, fill=t.card_bg, outline=t.border_card, width=1)
+        for idx, (key, var, title, desc) in enumerate(perm_rows):
+            ry = y + idx * row_h
+            if idx > 0:
+                c.create_line(x1 + 1, ry, x2 - 1, ry, fill=t.divider_row, width=1)
+            c.create_text(x1 + 18, ry + 10, text=title, anchor="nw", fill=t.text_primary, font=(t.font_family, 10))
+            c.create_text(x1 + 18, ry + 30, text=desc, anchor="nw", fill=t.text_secondary, font=(t.font_family, 9))
+            tx, ty = x2 - 58, ry + 17
+            self._toggle_boxes[key] = (tx - 4, ty - 4, tx + 44, ty + 24)
+            draw_fluent_toggle(c, tx, ty, bool(var.get()), hovered=(self._hovered_toggle == key), t=t)
+        y += card_h + 20
+
+        # Section: Behavior
+        c.create_text(x1, y, text="Behavior", anchor="nw", fill=t.text_primary, font=(t.font_family, 10, "bold"))
+        y += 24
+
+        col_w = (cw - 14) / 2.0
+        c.create_text(x1, y, text="Default browser", anchor="nw", fill=t.text_primary, font=(t.font_family, 10))
+        c.create_text(x1 + col_w + 14, y, text="Action speed", anchor="nw", fill=t.text_primary, font=(t.font_family, 10))
+        y += 22
+        self._field_boxes["browser"] = (x1, y, x1 + col_w, y + 32)
+        self._field_boxes["speed"] = (x1 + col_w + 14, y, x2, y + 32)
+        c.create_window(x1 + 4, y + 16, width=col_w - 8, height=26, anchor="w", window=self.browser_menu)
+        c.create_window(x1 + col_w + 18, y + 16, width=col_w - 8, height=26, anchor="w", window=self.speed_menu)
+        y += 44
+
+        c.create_text(
+            x1, y,
+            text='Active planner model ("auto" uses the smart router, or enter vendor:model)',
+            anchor="nw", fill=t.text_primary, font=(t.font_family, 10),
+        )
+        y += 22
+        self._field_boxes["provider"] = (x1, y, x2, y + 34)
+        c.create_window(x1 + 10, y + 17, width=cw - 20, height=24, anchor="w", window=self.provider_entry)
+        y += 46
+
+        c.create_text(x1, y, text="Custom instructions (applied to every task)", anchor="nw", fill=t.text_primary, font=(t.font_family, 10))
+        y += 22
+        self._field_boxes["custom"] = (x1, y, x2, y + 62)
+        c.create_window(x1 + 10, y + 31, width=cw - 20, height=50, anchor="w", window=self.custom_text)
+        y += 84
+
+        # Section: API keys
+        c.create_text(x1, y, text="API keys", anchor="nw", fill=t.text_primary, font=(t.font_family, 10, "bold"))
+        y += 24
+
+        key_specs = (
+            ("or_key", self.key_entry, "OpenRouter (saved to your Windows user environment)",
+             bool(load_openrouter_key()), "A key is already configured. Leave this blank to keep it."),
+            ("oa_key", self.openai_key_entry, "OpenAI (optional — enables gpt-6-luna safety checks and decisions)",
+             bool(load_openai_key()), "A key is already configured. Voice uses OpenAI speech-to-text."),
+            ("ds_key", self.deepseek_key_entry, "DeepSeek (optional — coding and reasoning fallback)",
+             bool(load_deepseek_key()), "A key is already configured."),
+        )
+        for fname, widget, label, is_set, ok_msg in key_specs:
+            c.create_text(x1, y, text=label, anchor="nw", fill=t.text_primary, font=(t.font_family, 10))
+            y += 22
+            self._field_boxes[fname] = (x1, y, x2, y + 34)
+            c.create_window(x1 + 10, y + 17, width=cw - 20, height=24, anchor="w", window=widget)
+            y += 38
+            if is_set:
+                c.create_text(x1 + 2, y, text=f"✓  {ok_msg}", anchor="nw", fill=t.success, font=(t.font_family, 9))
+                y += 22
+            else:
+                y += 6
+
+        # Privacy InfoBar (margin-top 18px)
+        y += 12
+        info_h = 56
+        draw_rounded_rect(c, x1, y, x2, y + info_h, t.radius_mode_group, fill=t.infobar_bg, outline=t.infobar_border, width=1)
+        # Warning triangle icon
+        ix, iy = x1 + 20, y + info_h / 2.0
+        c.create_polygon(ix, iy - 7, ix - 8, iy + 7, ix + 8, iy + 7, fill=t.infobar_icon, outline="")
+        c.create_text(ix, iy + 1, text="!", fill="#FFFFFF", font=(t.font_family, 8, "bold"))
+        c.create_text(
+            x1 + 38, y + info_h / 2.0,
+            text="Privacy: close password managers and other private apps while Freefall is running. Anything visible on screen may be captured during a task.",
+            anchor="w", width=cw - 52, fill=t.text_primary, font=(t.font_family, 9),
+        )
+        y += info_h + 24
+
+        # Footer buttons
+        self._reset_box = (x1, y, x1 + 126, y + 34)
+        self._allow_box = (x2 - 178, y, x2, y + 34)
+        draw_secondary_button(c, *self._reset_box, "Reset memory", state=self._btn_state["reset"], t=t)
+        draw_primary_button(c, *self._allow_box, "Allow & start Freefall", state=self._btn_state["allow"], t=t)
+
+        self._content_h = y + 48
+        self._redraw_field_borders()
+
+    def _hit(self, box: tuple[float, float, float, float], x: float, y: float) -> bool:
+        return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+    def _set_hovered_cap(self, key: Optional[str]) -> None:
+        if key != self._hovered_cap:
+            self._hovered_cap = key
+            self._draw_titlebar()
+
+    def _on_title_motion(self, event: tk.Event) -> None:
+        hit = None
+        for k, b in self._cap_boxes.items():
+            if self._hit(b, event.x, event.y):
+                hit = k
+                break
+        self._set_hovered_cap(hit)
+
+    def _on_title_press(self, event: tk.Event) -> None:
+        for k, b in self._cap_boxes.items():
+            if self._hit(b, event.x, event.y):
+                if k == "close":
+                    self._allow_and_close()
+                elif k == "min":
+                    self.win.overrideredirect(False)
+                    self.win.iconify()
+                elif k == "max":
+                    self._maximized = not self._maximized
+                    if self._maximized:
+                        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+                        self.win.geometry(f"{self.WIDTH}x{min(self._content_h + 34, sh - 20)}+{(sw - self.WIDTH) // 2}+10")
+                    else:
+                        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+                        wh = min(self._content_h + 34, sh - 60)
+                        self.win.geometry(f"{self.WIDTH}x{wh}+{(sw - self.WIDTH) // 2}+{(sh - wh) // 2}")
+                return
+        self._drag_x = event.x_root - self.win.winfo_x()
+        self._drag_y = event.y_root - self.win.winfo_y()
+
+    def _on_title_drag(self, event: tk.Event) -> None:
+        self.win.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
+
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        try:
+            if self.win.winfo_exists():
+                self.body_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        except tk.TclError:
+            pass
+
+    def _on_body_motion(self, event: tk.Event) -> None:
+        x, y = self.body_canvas.canvasx(event.x), self.body_canvas.canvasy(event.y)
+        tog = None
+        for k, b in self._toggle_boxes.items():
+            if self._hit(b, x, y):
+                tog = k
+                break
+        if tog != self._hovered_toggle:
+            self._hovered_toggle = tog
+            self._draw_body()
+
+        new_r = "hover" if self._hit(self._reset_box, x, y) else "normal"
+        new_a = "hover" if self._hit(self._allow_box, x, y) else "normal"
+        if new_r != self._btn_state["reset"] or new_a != self._btn_state["allow"]:
+            self._btn_state["reset"], self._btn_state["allow"] = new_r, new_a
+            self._draw_body()
+        self.body_canvas.configure(cursor="hand2" if (tog or new_r == "hover" or new_a == "hover") else "")
+
+    def _on_body_press(self, event: tk.Event) -> None:
+        x, y = self.body_canvas.canvasx(event.x), self.body_canvas.canvasy(event.y)
+        mapping = {"screen": self.screen_var, "input": self.input_var, "mic": self.mic_var}
+        for k, b in self._toggle_boxes.items():
+            if self._hit(b, x, y):
+                mapping[k].set(not mapping[k].get())
+                self._draw_body()
+                return
+        if self._hit(self._reset_box, x, y):
+            self._btn_state["reset"] = "pressed"
+            self._draw_body()
+            return
+        if self._hit(self._allow_box, x, y):
+            self._btn_state["allow"] = "pressed"
+            self._draw_body()
+            return
+
+    def _on_body_release(self, event: tk.Event) -> None:
+        x, y = self.body_canvas.canvasx(event.x), self.body_canvas.canvasy(event.y)
+        if self._btn_state["reset"] == "pressed":
+            self._btn_state["reset"] = "normal"
+            self._draw_body()
+            if self._hit(self._reset_box, x, y):
+                self._reset_memory()
+        if self._btn_state["allow"] == "pressed":
+            self._btn_state["allow"] = "normal"
+            self._draw_body()
+            if self._hit(self._allow_box, x, y):
+                self._allow_and_close()
 
     def _reset_memory(self) -> None:
         rows, logs = reset_freefall_memory(runs_dir=RUNS_DIR)
@@ -707,15 +970,17 @@ class PermissionsDialog:
         )
 
     def _allow_and_close(self) -> None:
-        entered_key = self.key_entry.get().strip()
+        entered_key = "" if self._or_ph["is_ph"] else self.key_entry.get().strip()
         if entered_key:
             save_openrouter_key(entered_key)
-        entered_openai = self.openai_key_entry.get().strip()
+        entered_openai = "" if self._oa_ph["is_ph"] else self.openai_key_entry.get().strip()
         if entered_openai:
             save_env_key("OPENAI_API_KEY", entered_openai)
-        entered_deepseek = self.deepseek_key_entry.get().strip()
+        entered_deepseek = "" if self._ds_ph["is_ph"] else self.deepseek_key_entry.get().strip()
         if entered_deepseek:
             save_env_key("DEEPSEEK_API_KEY", entered_deepseek)
+        custom_val = "" if self._custom_is_ph else self.custom_text.get("1.0", tk.END).strip()
+        prov_val = "" if self._prov_ph["is_ph"] else self.provider_entry.get().strip()
         self.settings.update({
             "permissions_granted": True,
             "default_browser": self.browser_var.get() or "chrome",
@@ -723,9 +988,8 @@ class PermissionsDialog:
             "screen_access": bool(self.screen_var.get()),
             "input_access": bool(self.input_var.get()),
             "mic_access": bool(self.mic_var.get()),
-            "provider": self.provider_entry.get().strip() or "auto",
-            "theme": self.theme_var.get() or "light",
-            "custom_instructions": self.custom_entry.get().strip(),
+            "provider": prov_val or "auto",
+            "custom_instructions": custom_val,
         })
         save_settings(self.settings)
         self.win.destroy()
