@@ -1483,9 +1483,9 @@ class FreefallHUD:
             has_openai=bool(openai_key),
             preferred_provider=preferred_provider,
             unhealthy_vendors=self.unhealthy_vendors,
+            safe_checks=bool(self.safe_checks.get()),
         )
         if not self._candidate_models:
-            # Reset session unhealthy cache if all providers were temporarily flagged and retry.
             self.unhealthy_vendors.clear()
             self._candidate_models = select_models_for_task(
                 task,
@@ -1493,6 +1493,7 @@ class FreefallHUD:
                 has_deepseek=bool(deepseek_key),
                 has_openai=bool(openai_key),
                 preferred_provider=preferred_provider,
+                safe_checks=bool(self.safe_checks.get()),
             )
 
         planner_task = task
@@ -1532,6 +1533,7 @@ class FreefallHUD:
             )
         self._enriched_task = enriched_task
         self._active_mode = mode
+        self._dispatched_any = False
 
         if delay_ms > 0:
             self._launch_job = self.root.after(delay_ms, self._launch_next_candidate)
@@ -1656,6 +1658,7 @@ class FreefallHUD:
             self.frame_w = ev["frame_w"]
             self.frame_h = ev["frame_h"]
         elif kind == "cmd":
+            self._dispatched_any = True
             self._set_status(self._running_status_text(), CYAN)
             if "overlay" in ev:
                 self.overlay.show_annotation(ev["overlay"], self.frame_w, self.frame_h)
@@ -1711,8 +1714,8 @@ class FreefallHUD:
                 self._pending_restart_task = None
                 self._start_task(nxt)
                 return
-            # Auto-fallback to next healthy model if current provider errored mid-run.
-            if code != 0 and not self._user_stopped and self._candidate_models:
+            # Auto-fallback to next healthy model if current provider errored before acting.
+            if code != 0 and not self._user_stopped and not getattr(self, "_dispatched_any", False) and self._candidate_models:
                 err_l = self.last_error.lower()
                 failed_provider = self._active_pair[0].split(":", 1)[0].lower()
                 if any(tok in err_l for tok in ("402", "insufficient balance", "no credits", "429", "providererror")):

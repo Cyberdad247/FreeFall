@@ -152,9 +152,9 @@ def focus_window(hwnd: int) -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
-        sw_restore = 9
+        user32.AllowSetForegroundWindow(-1)
         if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, sw_restore)
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         user32.SetForegroundWindow(hwnd)
         return True
     except Exception:
@@ -281,8 +281,20 @@ def open_url_in_chrome(url: str, profile_dir: Optional[str] = None) -> tuple[boo
     return False, f"Could not find Google Chrome to open {url}."
 
 
+USER_FOLDERS: dict[str, str] = {
+    "downloads": "Downloads",
+    "downloads folder": "Downloads",
+    "documents": "Documents",
+    "documents folder": "Documents",
+    "desktop": "Desktop",
+    "pictures": "Pictures",
+    "music": "Music",
+    "videos": "Videos",
+}
+
+
 def try_fast_open(task: str, default_browser: str = "chrome") -> Optional[str]:
-    """Execute simple open-app/open-site/open-profile tasks instantly without duplicates."""
+    """Execute simple open-app/open-site/open-profile/open-folder tasks without duplicates."""
     # Fast-path: "open <name> chrome profile" with no follow-up email/action
     if (
         default_browser.lower() == "chrome"
@@ -295,6 +307,16 @@ def try_fast_open(task: str, default_browser: str = "chrome") -> Optional[str]:
                 subprocess.Popen([chrome, f"--profile-directory={prof.directory}"], close_fds=True)
                 return f"Opened Google Chrome profile '{prof.name}' ({prof.email or prof.directory})."
 
+    # Fast-path: "open downloads" / "open documents folder"
+    m_folder = OPEN_CMD_RE.match(task.strip())
+    if m_folder:
+        folder_key = m_folder.group(1).strip().lower()
+        if folder_key in USER_FOLDERS and sys.platform == "win32":
+            folder_path = Path.home() / USER_FOLDERS[folder_key]
+            if folder_path.exists():
+                os.startfile(str(folder_path))  # type: ignore[attr-defined]
+                return f"Opened {folder_path.name} folder."
+
     intent = parse_open_intent(task)
     if intent is None:
         return None
@@ -303,13 +325,13 @@ def try_fast_open(task: str, default_browser: str = "chrome") -> Optional[str]:
     if intent["kind"] == "url":
         if default_browser.lower() != "chrome":
             return None
-        # Focus existing Chrome window if present so it opens cleanly in the front window.
-        chrome_win = find_matching_window(windows, ("google chrome", "chrome"))
         target_l = intent["target"].lower()
-        existing_site = find_matching_window(windows, (target_l,))
-        if existing_site is not None and chrome_win is not None:
-            focus_window(existing_site.hwnd)
-            return f"Switched to already-open '{existing_site.title}' (no duplicate opened)."
+        # Focus an already-open native app or tab matching the target first (e.g. WhatsApp, ChatGPT)
+        existing_any = find_matching_window(windows, (target_l,))
+        if existing_any is not None:
+            focus_window(existing_any.hwnd)
+            return f"Switched to already-open '{existing_any.title}' (no duplicate opened)."
+        chrome_win = find_matching_window(windows, ("google chrome", "chrome"))
         ok, msg = open_url_in_chrome(intent["url"])
         if chrome_win is not None:
             focus_window(chrome_win.hwnd)
@@ -571,11 +593,13 @@ def select_models_for_task(
     has_openai: bool,
     preferred_provider: str = "auto",
     unhealthy_vendors: Optional[set[str]] = None,
+    safe_checks: bool = False,
 ) -> list[tuple[str, str]]:
     """Return an ordered list of (provider, decider) pairs suited for `task`.
 
-    Automatically skips vendors marked unhealthy (e.g., HTTP 402 / 429) and
-    always appends a safe fallback so tasks complete without stopping mid-run.
+    Uses fast `local` decider when `safe_checks` is False so multi-step UI
+    batches never get interrupted by `needs_replan` or `step_done` false-negatives,
+    and uses `structured:openrouter:...` when `safe_checks` is True.
     """
     bad = {v.lower() for v in (unhealthy_vendors or set())}
     candidates: list[tuple[str, str]] = []
@@ -589,17 +613,19 @@ def select_models_for_task(
             candidates.append(pair)
 
     or_planner = "openrouter:google/gemini-3.1-flash-lite"
-    or_decider = "structured:openrouter:google/gemini-3.1-flash-lite"
+    or_decider = (
+        "structured:openrouter:google/gemini-3.1-flash-lite"
+        if (safe_checks and has_openrouter and "openrouter" not in bad)
+        else "local"
+    )
 
     pref = (preferred_provider or "auto").strip()
     if pref and pref.lower() != "auto":
-        dec = or_decider if has_openrouter and "openrouter" not in bad else "local"
-        add(pref, dec)
+        add(pref, or_decider)
 
     is_coding = bool(CODING_TASK_RE.search(task))
     if is_coding and has_deepseek and "deepseek" not in bad:
-        dec = or_decider if has_openrouter and "openrouter" not in bad else "local"
-        add("deepseek:deepseek-flash", dec)
+        add("deepseek:deepseek-flash", or_decider)
 
     if has_openrouter and "openrouter" not in bad:
         add(or_planner, or_decider)

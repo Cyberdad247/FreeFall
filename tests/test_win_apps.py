@@ -214,14 +214,25 @@ def test_select_models_for_task_and_fallback() -> None:
     assert after_402[0][0] == "openrouter:google/gemini-3.1-flash-lite"
     assert all(p.split(":")[0] != "deepseek" for p, _ in after_402)
 
-    # Visual/browser task defaults to fast OpenRouter vision model
+    # Visual/browser task defaults to fast OpenRouter vision model + local decider when safe_checks=False
     ui_task = select_models_for_task(
         "open youtube and click first video",
         has_openrouter=True,
         has_deepseek=True,
         has_openai=True,
+        safe_checks=False,
     )
-    assert ui_task[0] == (
+    assert ui_task[0] == ("openrouter:google/gemini-3.1-flash-lite", "local")
+
+    # With safe_checks=True, uses structured OpenRouter verifier first
+    safe_task = select_models_for_task(
+        "send email to boss",
+        has_openrouter=True,
+        has_deepseek=True,
+        has_openai=True,
+        safe_checks=True,
+    )
+    assert safe_task[0] == (
         "openrouter:google/gemini-3.1-flash-lite",
         "structured:openrouter:google/gemini-3.1-flash-lite",
     )
