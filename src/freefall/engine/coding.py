@@ -355,6 +355,7 @@ class CodingEngine:
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=os.name != "nt",
         )
         mp = ManagedProcess(pid_key=pid_key, command=redact_secrets(cmd), proc=proc)
         self._processes[pid_key] = mp
@@ -380,15 +381,21 @@ class CodingEngine:
         return {"pid_key": pid_key, "running": rc is None, "exit_code": rc, "output": "\n".join(lines)}
 
     def stop_background_process(self, pid_key: str) -> dict[str, Any]:
-        mp = self._processes.pop(pid_key, None)
+        mp = self._processes.get(pid_key)
         if mp is None:
             return {"stopped": False, "reason": "not_found"}
         if mp.proc.poll() is None:
-            mp.proc.terminate()
             try:
-                mp.proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                mp.proc.kill()
+                if os.name == "nt":
+                    killed = subprocess.run(["taskkill", "/PID", str(mp.proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                    if killed.returncode != 0:
+                        return {"stopped": False, "reason": "tree_termination_failed"}
+                else:
+                    os.killpg(mp.proc.pid, signal.SIGKILL)
+                mp.proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                return {"stopped": False, "reason": f"tree_termination_failed: {error}"}
+        self._processes.pop(pid_key, None)
         return {"stopped": True, "exit_code": mp.proc.poll()}
 
     def cleanup_processes(self) -> None:
