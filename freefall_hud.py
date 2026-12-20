@@ -209,6 +209,13 @@ def default_decider() -> str:
     return f"structured:{DEFAULT_PROVIDER}" if load_openrouter_key() else "local"
 
 
+def build_child_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def build_run_command(
     task_text: str,
     mode: str,
@@ -317,6 +324,7 @@ def parse_stream_line(line: str) -> Optional[dict]:
     if (
         lower.startswith("aborted:")
         or lower.startswith("error:")
+        or re.match(r"^(?:[A-Za-z_]\w*\.)*(?:[A-Za-z_]\w*(?:Error|Exception)|Exception|SystemExit|KeyboardInterrupt)(?::|$)", text)
         or "traceback" in lower
         or "could not" in lower
         or "requires the esc" in lower
@@ -1778,7 +1786,7 @@ class FreefallHUD:
             provider=provider,
             decider=decider,
         )
-        env = os.environ.copy()
+        env = build_child_env()
         openrouter_key = load_openrouter_key()
         openai_key = load_openai_key()
         deepseek_key = load_deepseek_key()
@@ -1788,7 +1796,6 @@ class FreefallHUD:
             env["OPENAI_API_KEY"] = openai_key
         if deepseek_key:
             env["DEEPSEEK_API_KEY"] = deepseek_key
-        env["PYTHONUNBUFFERED"] = "1"
         try:
             self.proc = subprocess.Popen(
                 cmd,

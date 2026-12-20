@@ -116,3 +116,37 @@ def test_parse_arrow_clear_and_confirm() -> None:
         "kind": "error",
         "text": "ProviderError: HTTP 402 from api.deepseek.com: Insufficient Balance",
     }
+
+def test_parse_python_exception_line() -> None:
+    line = "RuntimeError: provider unavailable"
+    assert hud.parse_stream_line(line) == {"kind": "error", "text": line}
+    assert hud.parse_stream_line("ordinary output: no error") is None
+    for line in ("package.ConnectionError: offline", "Exception: no model", "SystemExit"):
+        assert hud.parse_stream_line(line) == {"kind": "error", "text": line}
+
+def test_reader_surfaces_traceback_cause() -> None:
+    from io import StringIO
+    from queue import Queue
+    from types import SimpleNamespace
+
+    reader = hud.FreefallHUD.__new__(hud.FreefallHUD)
+    reader.events = Queue()
+    stream = "Traceback (most recent call last):\nRuntimeError: provider unavailable\n"
+    proc = SimpleNamespace(stdout=StringIO(stream), wait=lambda: 1)
+    reader._reader_loop(proc)
+    assert reader.events.get_nowait()["text"] == "Traceback (most recent call last):"
+    assert reader.events.get_nowait() == {"kind": "error", "text": "RuntimeError: provider unavailable"}
+    assert reader.events.get_nowait() == {"kind": "exit", "code": 1}
+
+def test_child_env_unicode_output(monkeypatch) -> None:
+    import os
+    import subprocess
+    import sys
+
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    env = hud.build_child_env()
+    assert env["PYTHONIOENCODING"] == "utf-8"
+    assert os.environ["PYTHONIOENCODING"] == "cp1252"
+    proc = subprocess.run([sys.executable, "-c", "print('\\u25cf')"], env=env, capture_output=True)
+    assert proc.returncode == 0
+    assert proc.stdout.decode("utf-8").strip() == "\u25cf"

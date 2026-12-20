@@ -6,6 +6,7 @@ import ast
 import json
 import os
 import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,44 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .security import AuthorizationGuard, redact_secrets
+
+
+def _run_command(cmd, **kwargs):
+    """Run a shell command and terminate its process tree on timeout."""
+    stdin_text = kwargs.pop("input", None)
+    timeout = kwargs.pop("timeout")
+    kwargs.pop("capture_output", None)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else None,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=os.name != "nt", **kwargs)
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        cleanup_error = ""
+        try:
+            if os.name == "nt":
+                killed = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                if killed.returncode != 0:
+                    cleanup_error = "Process tree termination failed"
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            cleanup_error = f"Process tree termination failed: {error}"
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = exc.stdout, exc.stderr
+            cleanup_error = "Process tree cleanup did not close the pipes"
+        if cleanup_error:
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            stderr = (stderr or "") + "\n" + cleanup_error
+        raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr) from exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 SKIP_DIRS = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "runs", "target", "dist", "build"})
 CODE_EXTS = frozenset({
@@ -268,7 +307,7 @@ class CodingEngine:
         safe.write_text(text, encoding="utf-8")
         return safe
 
-    def run_terminal(self, command: str, timeout_s: float = 120.0) -> TerminalResult:
+    def run_terminal(self, command: str, timeout_s: float = 120.0, stdin_text: str | None = None) -> TerminalResult:
         cmd = self.guard.check_terminal_command(command)
         # Avoid Windows Microsoft Store stub 'python.exe' when bare python/python3/pytest is invoked
         if re.match(r"^(?:python3?|py)\s+", cmd):
@@ -276,10 +315,11 @@ class CodingEngine:
         elif re.match(r"^pytest(?:\s+|$)", cmd):
             cmd = re.sub(r"^pytest(?:\s+|$)", lambda _m: f'"{sys.executable}" -m pytest ', cmd, count=1).strip()
         try:
-            proc = subprocess.run(
+            proc = _run_command(
                 cmd,
                 cwd=str(self.root),
                 shell=True,
+                input=stdin_text,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -293,11 +333,13 @@ class CodingEngine:
                 stderr=redact_secrets(proc.stderr or ""),
             )
         except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
             return TerminalResult(
                 command=redact_secrets(cmd),
                 exit_code=124,
-                stdout=redact_secrets(str(exc.stdout or "")),
-                stderr=f"Command timed out after {timeout_s}s",
+                stdout=redact_secrets(stdout),
+                stderr=redact_secrets((stderr + "\n" if stderr else "") + f"Command timed out after {timeout_s}s"),
                 timed_out=True,
             )
 
