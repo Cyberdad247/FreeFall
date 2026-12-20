@@ -72,10 +72,11 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
 
     async def run():
         ready = asyncio.get_running_loop().create_future()
+        listen = server.listen
 
         @asynccontextmanager
         async def capture_port(*args, **kwargs):
-            async with server.listen(*args, **kwargs) as listener:
+            async with listen(*args, **kwargs) as listener:
                 ready.set_result(listener.sockets[0].getsockname()[1])
                 yield listener
 
@@ -91,9 +92,18 @@ def test_windows_serve_and_bridge_end_to_end(monkeypatch, tmp_path):
                     break
                 await asyncio.sleep(0.01)
             bridge = Bridge()
+            assert control.exists()
+            original_open = bridge._open_windows
+            connected = []
+            async def tracked_open(path):
+                conn = await original_open(path)
+                connected.append(conn is not None)
+                return conn
+            monkeypatch.setattr(bridge, "_open_windows", tracked_open)
             # No app connected: the brain answers offline and the bridge uses
             # its local dry-run session.
             assert isinstance(await bridge.call("tasks"), list)
+            assert connected == [True]
             await bridge.close()
         finally:
             task.cancel()

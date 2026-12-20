@@ -61,8 +61,6 @@ WINDOWS_KNOWN_FAILURES: dict[str, str] = {
     "tests/test_instant.py::test_spoken_click_lands_at_the_pointer_from_push_to_talk": LOOPBACK,
     # tests/test_safety_tasks_capture.py
     "tests/test_safety_tasks_capture.py::test_run_logs_are_owner_only": POSIX_MODES,
-    # tests/test_windows_control.py
-    "tests/test_windows_control.py::test_windows_serve_and_bridge_end_to_end": "known gap: times out on the hosted Windows runner; needs a real Windows machine",
 }
 
 
