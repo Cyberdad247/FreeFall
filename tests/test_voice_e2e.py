@@ -27,7 +27,10 @@ from brain_host import as_brain_host
 from test_voice_local import offline, whisper  # noqa: F401  (fixtures)
 
 FIX = Path(__file__).parent / "fixtures" / "voice"
-SCRIPT = 'click 100 50\ntype "hello"\nsay "I typed hello"\ndone "typed hello"\n'
+SCRIPT = [
+    'click 100 50\ntype "hello"\nsay "I typed hello"\n',
+    'done "typed hello"\n',
+]
 FIRST = "click 100 50"
 
 # What whisper.cpp v1.9.5 with ggml-base.bin wrote for each fixture, language set.

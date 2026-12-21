@@ -110,6 +110,9 @@ class OpenAICompatibleProvider:
                 if text:
                     self.timing.mark_token()
                     yield text
+                fr = choice.get("finish_reason")
+                if fr:
+                    self.timing.finish_reason = str(fr)
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")

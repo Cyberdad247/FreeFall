@@ -59,6 +59,7 @@ async def replay(
     delay_s=0.0,
     fail_after_refusal=False,
     until_ran=None,
+    max_turns=None,
     platform="macos",
 ):
     """Run a task; the fake planner writes `script` (a list: one entry per
@@ -72,6 +73,8 @@ async def replay(
     ran, asked = [], []
     as_brain_host(monkeypatch, platform)
     async with client(decider="fake", platform=platform) as (ws, s):
+        if max_turns is not None:
+            s.cfg.max_turns = max_turns
         if elements:
             await send(ws, "ax.elements", **payload(*elements))
         if focus is not None:

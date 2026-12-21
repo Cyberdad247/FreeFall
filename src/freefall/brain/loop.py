@@ -73,11 +73,18 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+# Mutating verbs that materially change application/screen state and must
+# settle + be inspected on a fresh screenshot before `done` may be accepted.
+SAME_TURN_DONE_BLOCKING_VERBS = frozenset(
+    {"click", "double", "type", "paste", "press", "drag", "el_press", "el_type"}
+)
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
     v, a = cmd.verb, cmd.args
-    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type"):
+    if v in ("el_focus", "el_type", "el_press", "click", "double", "drag", "open", "type", "paste"):
         return True
     if v in ("hold", "release"):
         # Any key but a lone modifier: arrows, Escape, letters with a held
@@ -92,12 +99,12 @@ def moves_focus(cmd: Command) -> bool:
 class BrainConfig:
     max_turns: int = 6
     max_seconds: float = 120.0
-    max_tokens: int = 600
+    max_tokens: int = 2048
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
     verify_done: bool = True
-    done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
+    done_threshold: float = 0.7  # step_done below this: keep going, or report unverified
     # After a turn that acted but did not say done, ask step_done about the
     # whole task while the next planner turn starts; at or above this the task
     # ends verified and that turn's commands never run. None disables it.
@@ -318,6 +325,7 @@ class Brain:
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        self._turn_done_blocked_by_action = False
         self._model_failed = False  # the last turn ended because the model call failed
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
@@ -683,7 +691,7 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or (v in ("type", "paste") and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
         targets = [e for e in out if e]
         # Planned state after this line.
@@ -702,14 +710,14 @@ class Brain:
             self._planned_held.discard(a["key"])
         if moves_focus(cmd):
             self._client_stale = True
-            if v in ("el_type", "type") and leaves_field_at(a["text"]) >= 0:
+            if v in ("el_type", "type", "paste") and leaves_field_at(a["text"]) >= 0:
                 # A typed Tab, backtab or Escape (any control character but a
                 # line break) can move focus to a control the brain cannot
                 # name: the next Space, Return or spaced text asks.
                 self._focus = None
             elif v in ("el_focus", "el_type"):
                 self._focus = a.get("element")
-            elif v == "type":
+            elif v in ("type", "paste"):
                 pass  # typing stays in the focused element
             elif v in ("el_press", "click", "double") or focus_key:
                 # A text field keeps focus once clicked; a button may open a
@@ -911,7 +919,7 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             timing.extra["verdict"] = "deny"
             timing.extra["repeat_skipped"] = True
-            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
+            self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "paste", "el_type") else cmd.as_written)
             self.confirmed.append(f"{cmd.as_written} (skipped: the same action already ran in the last two turns)")
             self.print(f"  SKIPPED {cmd.raw}: repeated")
             self._log("repeat_skipped", line=cmd.raw)
@@ -1329,6 +1337,8 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
+                    if cmd.verb in SAME_TURN_DONE_BLOCKING_VERBS:
+                        self._turn_done_blocked_by_action = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
@@ -1796,6 +1806,7 @@ class Brain:
                 self._hold = asyncio.Event()
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
+            self._turn_done_blocked_by_action = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
@@ -1851,7 +1862,7 @@ class Brain:
             if self._done_summary is not None:
                 summary = self._done_summary
                 acted = self._last_mutating_cmd is not None
-                if (self.cfg.verify_done or acted) and await self._settle():
+                if (self.cfg.verify_done or acted or (not self.cfg.dry_run and self._turn_done_blocked_by_action)) and await self._settle():
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
@@ -1869,14 +1880,48 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
+                if not self.cfg.dry_run and self._turn_done_blocked_by_action:
+                    self.print("done ignored: mutating action ran on the same turn")
+                    self._log("done_check", ok=False, reason="mutating_same_turn")
+                    self.feedback.append(
+                        "Do not write done on the same turn as click, double, type, paste, press, or drag. "
+                        "Inspect the fresh screenshot and emit done alone only if the goal is visibly verified."
+                    )
+                    if self._after_repeat(changes0, result):
+                        break
+                    if turn < self.cfg.max_turns:
+                        self._done_summary = None
+                        continue
+                    result.status, result.summary = "unverified", summary
+                    result.error = "model said done on the same turn as a mutating action (no turns left)"
+                    break
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
+                decider_name = getattr(self.decider, "name", None)
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
-                    # The action may have succeeded. A missing verdict is no reason to repeat it.
-                    result.status, result.summary = "unverified", summary
-                    result.error = "model said done but step_done returned no verdict"
-                    break
-                if p is not None and p < self.cfg.done_threshold:
+                    if decider_name == "local":
+                        # LocalDecider cannot inspect screenshots (returns None for step_done).
+                        # Require any mutating turn (e.g. open/scroll/hold) to inspect a fresh frame
+                        # first; accept only a clean post-action turn emitting done without mutations.
+                        if (self._turn_verbs & MUTATING) and turn < self.cfg.max_turns:
+                            self.print("done deferred: local decider requires follow-up visual confirmation")
+                            self._log("done_check", ok=False, reason="local_needs_followup_turn")
+                            self.feedback.append(
+                                "Inspect the fresh screenshot and emit done alone once the outcome is visibly confirmed."
+                            )
+                            self._done_summary = None
+                            continue
+                        if self._turn_verbs & MUTATING:
+                            result.status, result.summary = "unverified", summary
+                            result.error = "local decider cannot verify done on a mutating turn (no turns left)"
+                            break
+                        self._log("done_check", ok=True, reason="local_followup_verified")
+                    else:
+                        # The action may have succeeded. A missing verdict is no reason to repeat it.
+                        result.status, result.summary = "unverified", summary
+                        result.error = "model said done but step_done returned no verdict"
+                        break
+                if p is not None and (p < self.cfg.done_threshold or (decider_name == "local" and p <= 0.5)):
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):

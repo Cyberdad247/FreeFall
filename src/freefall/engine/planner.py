@@ -37,6 +37,8 @@ class IntentAnalysis:
     suggested_budget_profile: str
     inferred_artifacts: list[str] = field(default_factory=list)
     ambiguities: list[str] = field(default_factory=list)
+    capabilities: list[str] = field(default_factory=list)
+    intent_kind: str = "general"  # conversation | programming_qa | algorithm | code_generation | repo_modification | fullstack | debugging_testing | browser_automation | computer_control | research | document_file | multi_domain
 
 
 def _slug(text: str) -> str:
@@ -58,7 +60,7 @@ def resolve_task_workspace(
 
     low = objective.lower()
     if install_repo_dir is not None and any(
-        k in low for k in ("freefall", "this repo", "this repository", "existing repository", "existing project")
+        k in low for k in ("freefall", "this repo", "this repository")
     ):
         return install_repo_dir.resolve()
 
@@ -82,49 +84,230 @@ def extract_requirements(objective: str) -> list[str]:
         reqs.append("Authentication logic (password hashing / validation) must be implemented and tested.")
     if any(k in low for k in ("api", "server", "backend", "full-stack", "fullstack", "endpoint")):
         reqs.append("Server/API endpoints must respond cleanly and pass integration tests.")
+    if any(k in low for k in ("browser", "chrome", "open it in", "verify in browser", "playwright", "dom")) and any(
+        k in low for k in ("react", "website", "frontend", "html", "web app", "full-stack", "fullstack")
+    ):
+        reqs.append("Frontend/local server must be verified in a real browser (DOM/render/console/network checks).")
     if any(k in low for k in ("test", "pytest", "calculator", "build", "fix", "bug", "debug", "python", "app", "application")):
         reqs.append("Automated tests and build/syntax checks must execute after the final code edit and exit with code 0.")
     return reqs
 
 
+_SCREEN_TARGET_RE = re.compile(
+    r"\b(?:on\s+(?:my\s+|the\s+)?screen|on[- ]screen|in\s+(?:the\s+)?browser|"
+    r"in\s+chrome|in\s+edge|in\s+firefox|in\s+vs\s*code|in\s+vscode|"
+    r"leetcode|hackerrank|nxtwave|codechef|codeforces|codesandbox|replit|codepen)\b",
+    re.I,
+)
+_DEICTIC_SCREEN_WORK_RE = re.compile(
+    r"\b(?:this|the|current)\s+(?:coding\s+)?(?:question|problem|challenge|exercise|"
+    r"assessment|quiz|code|snippet|program|editor|tab|page)\b",
+    re.I,
+)
+_LOCAL_REPO_OR_BUILD_RE = re.compile(
+    r"\b(?:this\s+(?:repo|repository|project|codebase|app|application)|"
+    r"existing\s+(?:repo|repository|project|codebase)|freefall|"
+    r"create|build|scaffold|make\s+a\b|write\s+a\b)\b|"
+    r"\.(?:py|js|ts|jsx|tsx|java|cpp|c|cs|go|rs|html|css|sql)\b|[/\\]",
+    re.I,
+)
+
+
+def is_on_screen_coding_task(objective: str) -> bool:
+    """True when the objective refers to a coding task visible on screen (browser/IDE)
+    rather than building or modifying a local workspace/repository."""
+    low = objective.lower()
+    is_local_build = any(
+        w in low
+        for w in ("this repo", "this repository", "existing project", "freefall", "build ", "create ", "generate ", "scaffold ", "develop ")
+    )
+    if _SCREEN_TARGET_RE.search(low) and not is_local_build:
+        return True
+    if _DEICTIC_SCREEN_WORK_RE.search(low) and not _LOCAL_REPO_OR_BUILD_RE.search(low):
+        return True
+    return False
+
+
+_CONVERSATION_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks?|thank\s+you|who\s+are\s+you|what\s+can\s+you\s+do)\b[!?. ]*$",
+    re.I,
+)
+_QA_EXPLAIN_RE = re.compile(
+    r"^\s*(?:explain|what\s+(?:is|are)|how\s+(?:does|do|to)|compare|describe|why\s+(?:does|is)|"
+    r"show\s+(?:an?\s+)?example|give\s+(?:an?\s+)?example|demonstrate|walk\s+through)\b",
+    re.I,
+)
+
+
 def analyze_intent(objective: str, repo: RepoDiscovery | None = None) -> IntentAnalysis:
     low = objective.lower()
+    if _CONVERSATION_RE.search(low):
+        return IntentAnalysis(
+            "research", False, False, False, "interactive",
+            capabilities=["research"], intent_kind="conversation",
+        )
+    if is_on_screen_coding_task(objective):
+        is_web = any(
+            k in low
+            for k in (
+                "browser", "chrome", "edge", "firefox", "tab", "page",
+                "leetcode", "hackerrank", "nxtwave", "codechef", "codeforces",
+                "codesandbox", "replit", "codepen", "url", "http",
+            )
+        )
+        return IntentAnalysis(
+            "browser" if is_web else "desktop",
+            False,
+            False,
+            False,
+            "interactive",
+            capabilities=["browser", "desktop"] if is_web else ["desktop"],
+            intent_kind="browser_automation" if is_web else "computer_control",
+        )
     has_coding = any(k in low for k in (
-        "application", "app", "website", "portfolio", "full-stack", "fullstack", "frontend", "backend",
-        "api", "database", "auth", "python", "javascript", "typescript", "react", "calculator", "expense tracker",
-        "bug", "fix", "refactor", "test", "pytest", "build", "compile", "script", "code", "repository", "repo", "server",
-    ))
+        "application", "app", "portfolio", "full-stack", "fullstack", "frontend", "backend",
+        "api", "database", "auth", "python", "javascript", "typescript", "react", "next.js", "nextjs",
+        "calculator", "expense tracker", "java", "c++", "csharp", "rust", "golang", "sql",
+        "recursion", "factorial", "algorithm", "code", "coding", "bug", "fix", "refactor",
+        "test", "pytest", "build", "compile", "script", "repository", "repo", "server",
+    )) or bool(re.search(r"\b\w+\.(?:py|js|ts|jsx|tsx|java|cpp|c|cs|rs|go)\b", low))
     has_data = any(k in low for k in ("csv", "analyze", "analysis", "report", "dataset", "spreadsheet", "json"))
-    has_browser = any(k in low for k in ("open website", "browser", "chrome", "navigate", "url", "http", "gmail", "email"))
+    has_browser = any(k in low for k in ("open website", "browser", "chrome", "edge", "navigate", "url", "http", "gmail", "email", "open it in"))
     has_desktop = any(k in low for k in ("notepad", "editor", "window", "click", "desktop")) or ("open " in low and not has_browser)
     has_research = any(k in low for k in ("research", "documentation", "docs", "compare", "lookup"))
     has_parallel = any(k in low for k in ("simultaneously", "while ", "at the same time", "concurrently"))
 
     if has_research and has_coding and has_parallel:
-        return IntentAnalysis("hybrid_parallel", True, True, False, "extended_coding")
-    if has_browser and (has_desktop or any(k in low for k in ("filesystem", "file", "editor"))):
-        return IntentAnalysis("multi_app", False, False, False, "medium")
+        return IntentAnalysis(
+            "hybrid_parallel", True, True, False, "extended_coding",
+            capabilities=["research", "coding", "terminal"], intent_kind="multi_domain",
+        )
     if any(k in low for k in ("full-stack", "fullstack", "database", "authentication")):
-        return IntentAnalysis("fullstack", bool(repo and repo.file_count > 0), True, True, "extended_coding")
-    if any(k in low for k in ("portfolio", "responsive", "website", "frontend", "react", "html", "contact form")) and not has_browser:
-        return IntentAnalysis("website", bool(repo and repo.file_count > 0), True, True, "extended_coding")
+        caps = ["coding", "terminal"] + (["browser"] if has_browser else [])
+        return IntentAnalysis(
+            "fullstack", bool(repo and repo.file_count > 0), True, True, "extended_coding",
+            capabilities=caps, intent_kind="multi_domain" if has_browser else "fullstack",
+        )
+    if any(k in low for k in ("portfolio", "responsive", "website", "frontend", "react", "next.js", "nextjs", "html", "contact form")) and (
+        not has_browser or any(v in low for v in ("build", "create", "make", "write", "generate", "implement", "develop", "design", "scaffold"))
+    ):
+        caps = ["coding", "terminal"] + (["browser"] if has_browser else [])
+        return IntentAnalysis(
+            "website", bool(repo and repo.file_count > 0), True, True, "extended_coding",
+            capabilities=caps, intent_kind="multi_domain" if has_browser else "code_generation",
+        )
+    if has_browser and has_coding:
+        return IntentAnalysis(
+            "coding", True, True, any(k in low for k in ("build", "compile", "app", "server")), "extended_coding",
+            capabilities=["coding", "terminal", "browser"], intent_kind="multi_domain",
+        )
+    if has_browser and (has_desktop or any(k in low for k in ("filesystem", "file", "editor"))):
+        return IntentAnalysis(
+            "multi_app", False, False, False, "medium",
+            capabilities=["browser", "desktop"], intent_kind="multi_domain",
+        )
     if has_data and not any(k in low for k in ("full-stack", "portfolio", "website", "react")):
-        return IntentAnalysis("data", bool(repo and repo.file_count > 0), True, False, "medium")
+        return IntentAnalysis(
+            "data", bool(repo and repo.file_count > 0), True, False, "medium",
+            capabilities=["data", "coding"], intent_kind="research",
+        )
     if has_coding and not has_browser:
+        is_qa = bool(_QA_EXPLAIN_RE.search(low) and not any(w in low for w in ("create", "build", "fix", "repo", "file", "app", "pytest")))
+        is_algo = any(w in low for w in ("algorithm", "leetcode", "intervals", "palindrome", "dynamic programming", "binary search", "graph"))
+        is_debug = any(w in low for w in ("bug", "fix", "broken", "repair", "debug", "failing"))
+        is_repo = bool(repo and repo.file_count > 0) or any(w in low for w in ("repository", "repo", "existing", "this project", "multi-file"))
+        kind = "programming_qa" if is_qa else ("algorithm" if is_algo else ("debugging_testing" if is_debug else ("repo_modification" if is_repo else "code_generation")))
         return IntentAnalysis(
             "coding",
-            True,
-            True,
+            not is_qa,
+            not is_qa,
             any(k in low for k in ("build", "compile", "app", "website", "full-stack", "react")),
-            "extended_coding" if any(k in low for k in ("long-running", "full-stack", "build", "create", "react")) else "medium",
+            "interactive" if is_qa else ("extended_coding" if any(k in low for k in ("long-running", "full-stack", "build", "create", "react")) else "medium"),
+            capabilities=["coding"] if is_qa else ["coding", "terminal"],
+            intent_kind=kind,
         )
     if any(k in low for k in ("file", "folder", "directory", "organize", "rename", "move", "create", "read")):
-        return IntentAnalysis("filesystem", False, False, False, "medium")
+        return IntentAnalysis(
+            "filesystem", False, False, False, "medium",
+            capabilities=["filesystem"], intent_kind="document_file",
+        )
     if has_browser:
-        return IntentAnalysis("browser", False, False, False, "interactive")
+        return IntentAnalysis(
+            "browser", False, False, False, "interactive",
+            capabilities=["browser"], intent_kind="browser_automation",
+        )
     if has_research:
-        return IntentAnalysis("research", False, False, False, "medium")
-    return IntentAnalysis("desktop", False, False, False, "interactive")
+        return IntentAnalysis(
+            "research", False, False, False, "medium",
+            capabilities=["research"], intent_kind="research",
+        )
+    return IntentAnalysis(
+        "desktop", False, False, False, "interactive",
+        capabilities=["desktop"], intent_kind="computer_control",
+    )
+
+
+_VALID_DOMAINS = frozenset({
+    "coding", "fullstack", "website", "data", "filesystem",
+    "browser", "desktop", "research", "multi_app", "hybrid_parallel",
+})
+
+
+def classify_intent_with_router(
+    objective: str,
+    router: Any | None = None,
+    repo: RepoDiscovery | None = None,
+) -> IntentAnalysis:
+    """Context-aware, model-assisted intent classification with deterministic fallback."""
+    base = analyze_intent(objective, repo=repo)
+    if router is None:
+        return base
+    # Fast deterministic path for unambiguous greetings or explicit screen tasks
+    if base.intent_kind == "conversation" or is_on_screen_coding_task(objective):
+        return base
+    try:
+        repo_hint = f"Repo files={repo.file_count}, langs={repo.languages}" if repo else "No pre-inspected repo"
+        prompt = (
+            "Classify the user request into a structured JSON intent object.\n"
+            f"Request: {sanitize_untrusted_text(objective)}\n"
+            f"Context: {repo_hint}\n"
+            "Return ONLY JSON: "
+            '{"primary_domain":"coding|fullstack|website|data|filesystem|browser|desktop|research|multi_app|hybrid_parallel",'
+            '"intent_kind":"conversation|programming_qa|algorithm|code_generation|repo_modification|fullstack|debugging_testing|browser_automation|computer_control|research|document_file|multi_domain",'
+            '"capabilities":["coding|terminal|browser|desktop|filesystem|research|data"],'
+            '"requires_tests":true|false,"requires_build":true|false}'
+        )
+        ok, parsed, _resp = router.call_json(
+            "intent",
+            [("system", "Return ONLY valid JSON classifying the request."), ("user", prompt)],
+            max_tokens=300,
+        )
+        if ok and isinstance(parsed, dict):
+            dom = str(parsed.get("primary_domain") or base.primary_domain)
+            if dom not in _VALID_DOMAINS:
+                dom = base.primary_domain
+            caps = [str(c) for c in (parsed.get("capabilities") or base.capabilities) if isinstance(c, str)]
+            # Preserve multi-domain coding+browser capability if prompt combines both
+            if "coding" in base.capabilities and "browser" in base.capabilities:
+                for req_cap in ("coding", "terminal", "browser"):
+                    if req_cap not in caps:
+                        caps.append(req_cap)
+                if dom in ("browser", "desktop"):
+                    dom = base.primary_domain
+            return IntentAnalysis(
+                primary_domain=dom,
+                requires_repo_inspection=base.requires_repo_inspection or dom in ("coding", "fullstack", "website"),
+                requires_tests=bool(parsed.get("requires_tests", base.requires_tests)),
+                requires_build=bool(parsed.get("requires_build", base.requires_build)),
+                suggested_budget_profile=base.suggested_budget_profile,
+                inferred_artifacts=base.inferred_artifacts,
+                ambiguities=base.ambiguities,
+                capabilities=caps or base.capabilities,
+                intent_kind=str(parsed.get("intent_kind") or base.intent_kind),
+            )
+    except Exception:
+        pass
+    return base
 
 
 class HierarchicalPlanner:

@@ -430,3 +430,19 @@ def test_swift_codable_fields_agree_with_the_spec():
         if schema["x-direction"] == C2B:
             always = {f for f, (_, opt) in fields.items() if not opt}
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
+
+def test_protocol_scanner_separates_wire_emit_from_local_record(tmp_path, monkeypatch):
+    sample = tmp_path / "sample.py"
+    sample.write_text('client.emit("wire_event", task_id="x")\ntracer.record("trace_event")\n', encoding="utf-8")
+    monkeypatch.setitem(emitted_by_brain.__globals__, "PKG", tmp_path)
+    assert emitted_by_brain() == {"wire_event": [("sample.py:1", {"task_id"})]}
+
+def test_trace_record_and_legacy_emit_write_local_records(tmp_path):
+    from freefall.engine.trace import ExecutionTracer
+
+    tracer = ExecutionTracer("task", trace_dir=tmp_path)
+    first = tracer.record("trace_event", detail="ok")
+    second = tracer.emit("legacy_event", detail="ok")
+    assert [first["event"], second["event"]] == ["trace_event", "legacy_event"]
+    assert tracer.events == [first, second]
+    assert [json.loads(line)["event"] for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()] == ["trace_event", "legacy_event"]

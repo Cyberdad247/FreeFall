@@ -580,7 +580,9 @@ def reset_freefall_memory(
 
 
 CODING_TASK_RE = re.compile(
-    r"\b(?:code|coding|script|python|javascript|typescript|debug|bug|error|terminal|powershell|git|formula|excel|sheets|calculate|analyze)\b",
+    r"\b(?:code|coding|script|python|javascript|typescript|java|c\+\+|algorithm|program|compile|function|recursion|factorial|"
+    r"leetcode|hackerrank|nxtwave|codechef|codeforces|debug|bug|error|terminal|powershell|git|formula|excel|sheets|calculate|analyze)\b|"
+    r"\b(?:solve|complete)\s+(?:this|the|current)?\s*(?:coding\s+)?(?:question|problem|challenge|exercise)\b",
     re.IGNORECASE,
 )
 
@@ -597,10 +599,12 @@ def select_models_for_task(
 ) -> list[tuple[str, str]]:
     """Return an ordered list of (provider, decider) pairs suited for `task`.
 
-    Uses fast `local` decider when `safe_checks` is False so multi-step UI
-    batches never get interrupted by `needs_replan` or `step_done` false-negatives,
-    and uses `structured:openrouter:...` when `safe_checks` is True.
+    Always prefers a vision-capable structured decider when OpenRouter or OpenAI
+    is configured (even when ``safe_checks`` is False, since ``--no-confirm``
+    already separates confirmation prompts from visual completion checks), and
+    uses strong vision+coding models for on-screen coding tasks.
     """
+    del safe_checks  # Confirmation prompts are controlled separately via --no-confirm.
     bad = {v.lower() for v in (unhealthy_vendors or set())}
     candidates: list[tuple[str, str]] = []
 
@@ -613,30 +617,38 @@ def select_models_for_task(
             candidates.append(pair)
 
     or_planner = "openrouter:google/gemini-3.1-flash-lite"
-    or_decider = (
-        "structured:openrouter:google/gemini-3.1-flash-lite"
-        if (safe_checks and has_openrouter and "openrouter" not in bad)
-        else "local"
-    )
+    if has_openrouter and "openrouter" not in bad:
+        vision_decider = f"structured:{or_planner}"
+    elif has_openai and "openai" not in bad:
+        vision_decider = "structured:openai:gpt-4o"
+    else:
+        vision_decider = "local"
 
     pref = (preferred_provider or "auto").strip()
     if pref and pref.lower() != "auto":
-        add(pref, or_decider)
+        add(pref, vision_decider)
 
     is_coding = bool(CODING_TASK_RE.search(task))
-    if is_coding and has_deepseek and "deepseek" not in bad:
-        add("deepseek:deepseek-flash", or_decider)
+    if is_coding:
+        if has_openrouter and "openrouter" not in bad:
+            add("openrouter:anthropic/claude-sonnet-4", vision_decider)
+            add("openrouter:openai/gpt-4o", vision_decider)
+        if has_openai and "openai" not in bad:
+            add("openai:gpt-4o", vision_decider)
+        if has_deepseek and "deepseek" not in bad:
+            add("deepseek:deepseek-chat", vision_decider)
 
     if has_openrouter and "openrouter" not in bad:
-        add(or_planner, or_decider)
+        add(or_planner, vision_decider)
         add(or_planner, "local")
 
-    if has_deepseek and "deepseek" not in bad:
-        add("deepseek:deepseek-flash", "local")
-
     if has_openai and "openai" not in bad:
-        add("openai:gpt-6-luna", "local")
+        add("openai:gpt-4o", vision_decider)
+        add("openai:gpt-4o", "local")
+
+    if has_deepseek and "deepseek" not in bad:
+        add("deepseek:deepseek-chat", "local")
 
     if not candidates and has_openrouter:
-        candidates.append((or_planner, "local"))
+        candidates.append((or_planner, vision_decider))
     return candidates

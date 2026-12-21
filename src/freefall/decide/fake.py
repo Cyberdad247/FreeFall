@@ -29,7 +29,10 @@ class FakeDecider:
             v = self.answers.get(q.name)
             a = Answer(q.name, q.kind, backend=self.name)
             if q.kind == "predicate":
-                a.probability = 0.5 if v is None else float(v)
+                if v is None:
+                    a.probability = 0.7 if q.name == "step_done" else 0.5
+                else:
+                    a.probability = float(v)
             elif q.kind == "choice":
                 a.choice = v if v is not None else (q.options or [None])[0]
             else:

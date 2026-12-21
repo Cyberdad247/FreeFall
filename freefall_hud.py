@@ -21,7 +21,15 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import Optional
 
-from freefall.engine import DurableAgentRunner, PermissionPolicy, TaskManager, analyze_intent, resolve_task_workspace
+from freefall.engine import (
+    DurableAgentRunner,
+    PermissionPolicy,
+    TaskManager,
+    TaskStateStore,
+    analyze_intent,
+    is_on_screen_coding_task,
+    resolve_task_workspace,
+)
 from freefall.hud_theme import (
     TOKENS,
     apply_windows_rounded_corners,
@@ -35,6 +43,7 @@ from freefall.hud_theme import (
     draw_text_field,
 )
 from freefall.win_apps import (
+    CODING_TASK_RE,
     clear_stale_tasks,
     format_open_windows_hint,
     list_open_windows,
@@ -228,6 +237,7 @@ def build_run_command(
     """Construct the `freefall run` command line for the selected mode and speed."""
     fps = "6" if speed_mode == "fastest" else "4"
     max_turns = "25" if mode == "live" else "8"
+    max_tokens = "4096" if (CODING_TASK_RE.search(task_text) or is_on_screen_coding_task(task_text)) else "2048"
     chosen_decider = decider if decider is not None else default_decider()
     cmd = [
         str(freefall_exe),
@@ -236,6 +246,7 @@ def build_run_command(
         "--decider", chosen_decider,
         "--fps", fps,
         "--max-turns", max_turns,
+        "--max-tokens", max_tokens,
         "--text", task_text,
     ]
     if mode == "live":
@@ -1068,6 +1079,26 @@ class WindowsVoiceListener:
         self.proc = None
 
 
+def should_use_durable_engine(task: str) -> bool:
+    """Route local coding/Q&A/file tasks to DurableAgentRunner and on-screen UI/browser coding to vision."""
+    low = task.lower()
+    ui_terms = ("open chrome", "chrome profile", "youtube", "gmail", "click ", "screenshot")
+    if any(t in low for t in ui_terms):
+        return False
+    if is_on_screen_coding_task(task):
+        return False
+    intent = analyze_intent(task)
+    return intent.primary_domain in {
+        "coding",
+        "fullstack",
+        "website",
+        "data",
+        "filesystem",
+        "research",
+        "hybrid_parallel",
+    }
+
+
 class FreefallHUD:
     """Native Windows 11 Fluent main bar controlling Freefall."""
 
@@ -1117,6 +1148,7 @@ class FreefallHUD:
         self._entry_focused = False
         self._run_state = "normal"  # normal | hover | pressed
         self._hovered_id: Optional[str] = None
+        self._pulse_phase: float = 0.0
 
         self.overlay = AnnotationOverlay(root)
         self.voice = WindowsVoiceListener(
@@ -1170,6 +1202,29 @@ class FreefallHUD:
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<Motion>", self._on_canvas_motion)
         self.canvas.bind("<Leave>", lambda _e: self._set_hovered(None))
+
+        self.reply_box = tk.Text(
+            self.canvas,
+            bg=t.card_bg,
+            fg=t.text_primary,
+            insertbackground=t.text_primary,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            wrap="word",
+            font=(t.font_family, 9),
+            padx=4,
+            pady=2,
+            cursor="xterm",
+        )
+        self.reply_box.bind("<Key>", self._on_reply_key)
+        self.reply_scroll = tk.Scrollbar(
+            self.canvas,
+            orient="vertical",
+            command=self.reply_box.yview,
+            width=10,
+        )
+        self.reply_box.configure(yscrollcommand=self.reply_scroll.set)
 
         self._redraw_all()
 
@@ -1410,28 +1465,53 @@ class FreefallHUD:
             fill=t.text_secondary, font=(t.font_family, 9), tags="footer",
         )
 
+    def _on_reply_key(self, event: tk.Event) -> Optional[str]:
+        ctrl = bool(event.state & 0x4)
+        if ctrl and event.keysym.lower() in ("c", "a"):
+            return None
+        if event.keysym in ("Left", "Right", "Up", "Down", "Home", "End", "Prior", "Next"):
+            return None
+        return "break"
+
     def _reply_height(self) -> int:
         if not self._reply_text:
             return 0
-        lines = max(1, (len(self._reply_text) // 76) + 1)
-        return min(92, 16 + lines * 16) + 8
+        visual_lines = 0
+        for raw_line in self._reply_text.splitlines() or [""]:
+            visual_lines += max(1, (len(raw_line) // 72) + 1)
+        return min(260, 14 + visual_lines * 16) + 8
 
     def _draw_reply(self) -> None:
         self.canvas.delete("reply")
         rh = self._reply_height()
         if rh <= 0:
+            self.reply_box.delete("1.0", tk.END)
             return
         t = self.t
         x1, y1 = self.PAD_X, self.BASE_HEIGHT - 2
         x2, y2 = self.WIDTH - self.PAD_X, self.BASE_HEIGHT + rh - 8
         draw_rounded_rect(self.canvas, x1, y1, x2, y2, t.radius_control, fill=t.card_bg, outline=t.border_card, width=1, tags="reply")
-        self.canvas.create_text(
-            x1 + 10, (y1 + y2) / 2.0,
-            text=self._reply_text,
-            anchor="w",
-            width=x2 - x1 - 20,
-            fill=t.text_primary,
-            font=(t.font_family, 9),
+        cur_txt = self.reply_box.get("1.0", "end-1c")
+        if cur_txt != self._reply_text:
+            self.reply_box.delete("1.0", tk.END)
+            self.reply_box.insert("1.0", self._reply_text)
+        self.reply_box.configure(bg=t.card_bg, fg=t.text_primary)
+        box_w = (x2 - x1) - 24
+        box_h = max(20, (y2 - y1) - 8)
+        self.canvas.create_window(
+            x1 + 8, y1 + 4,
+            width=box_w,
+            height=box_h,
+            anchor="nw",
+            window=self.reply_box,
+            tags="reply",
+        )
+        self.canvas.create_window(
+            x2 - 14, y1 + 4,
+            width=10,
+            height=box_h,
+            anchor="nw",
+            window=self.reply_scroll,
             tags="reply",
         )
 
@@ -1648,6 +1728,13 @@ class FreefallHUD:
         if not task:
             return
         if self.running:
+            if getattr(self, "_active_durable_tasks", None) and self.proc is None and should_use_durable_engine(task):
+                low = task.lower()
+                is_steer = low.startswith(("actually", "instead", "also ", "wait,", "stop and", "fix that"))
+                if not is_steer:
+                    self._clear_entry()
+                    self._start_durable_engine_task(task)
+                    return
             steered = f"Original goal: {self.current_task} | User correction: {task}"
             self._pending_restart_task = steered
             self._stop_task()
@@ -1696,6 +1783,16 @@ class FreefallHUD:
         if not FREEFALL_EXE.exists():
             self._set_status("CLI missing", RED)
             self._show_reply(f"Could not find {FREEFALL_EXE}")
+            return
+
+        if mode == "live" and task.strip().lower() in {"resume", "resume task", "continue last task"}:
+            resumable = TaskStateStore().list_resumable(user_id="local")
+            if not resumable:
+                self._set_status("Ready")
+                self._show_reply("No paused or incomplete tasks available to resume.")
+                return
+            st = resumable[0]
+            self._start_durable_engine_task(st.objective, resume_task_id=st.task_id)
             return
 
         if self._should_use_durable_engine(task) and mode == "live":
@@ -1847,22 +1944,9 @@ class FreefallHUD:
         self.events.put({"kind": "exit", "code": code})
 
     def _should_use_durable_engine(self, task: str) -> bool:
-        low = task.lower()
-        ui_terms = ("open chrome", "chrome profile", "youtube", "gmail", "click ", "screenshot")
-        if any(t in low for t in ui_terms):
-            return False
-        intent = analyze_intent(task)
-        return intent.primary_domain in {
-            "coding",
-            "fullstack",
-            "website",
-            "data",
-            "filesystem",
-            "research",
-            "hybrid_parallel",
-        }
+        return should_use_durable_engine(task)
 
-    def _start_durable_engine_task(self, task: str) -> None:
+    def _start_durable_engine_task(self, task: str, resume_task_id: str | None = None) -> None:
         self.overlay.clear()
         self.current_task = task
         self._user_stopped = False
@@ -1871,10 +1955,11 @@ class FreefallHUD:
         self.last_error = ""
         self._draw_input_row()
         self._set_status(self._running_status_text(), AMBER)
-        self._show_reply(f"Planning & executing: {task}")
 
         if not hasattr(self, "_task_manager"):
             self._task_manager = TaskManager(max_workers=4)
+        if not hasattr(self, "_active_durable_tasks"):
+            self._active_durable_tasks = {}
 
         workspace = resolve_task_workspace(task, install_repo_dir=REPO_DIR)
         openrouter_key = load_openrouter_key()
@@ -1904,40 +1989,87 @@ class FreefallHUD:
             preferred_model=pref_model,
             desktop_lease=self._task_manager.desktop_lease,
         )
+        job_id = f"job_{int(time.monotonic() * 1000)}_{len(self._active_durable_tasks) + 1}"
+        job_rec: dict[str, Any] = {
+            "runner": runner,
+            "task_id": resume_task_id,
+            "objective": task,
+            "cancelled": False,
+        }
+        self._active_durable_tasks[job_id] = job_rec
         self._active_engine_runner = runner
-        self._active_engine_task_id = None
+        self._active_engine_task_id = resume_task_id
 
-        def _worker() -> None:
-            def _on_progress(kind: str, data: dict) -> None:
-                if kind == "planned":
-                    self._active_engine_task_id = data.get("task_id")
-                    self.events.put({"kind": "plan", "text": f"Planned {data.get('subtasks', 0)} steps in {workspace}"})
-                elif kind == "model_call":
-                    self.events.put({"kind": "thought", "text": f"AI reasoning turn {data.get('turn', 1)} ({data.get('workload', 'coding')})…"})
-                elif kind == "subtask_start":
-                    self.events.put({"kind": "thought", "text": f"Running: {data.get('title', '')}"})
+        n_active = len(self._active_durable_tasks)
+        prefix = f"Task #{n_active} " if n_active > 1 else ""
+        self._show_reply(f"{prefix}{'Resuming' if resume_task_id else 'Planning & executing'}: {task}")
 
+        def _on_progress(kind: str, data: dict) -> None:
+            if kind == "planned":
+                tid = data.get("task_id")
+                job_rec["task_id"] = tid
+                if self._active_engine_runner is runner:
+                    self._active_engine_task_id = tid
+                self.events.put({"kind": "plan", "text": f"Planned {data.get('subtasks', 0)} steps in {workspace}"})
+            elif kind == "status":
+                self.events.put({"kind": "phase", "phase": str(data.get("phase", ""))})
+            elif kind == "model_call":
+                self.events.put({"kind": "thought", "text": f"AI reasoning turn {data.get('turn', 1)} ({data.get('workload', 'coding')})…"})
+            elif kind == "subtask_start":
+                self.events.put({"kind": "thought", "text": f"Running: {data.get('title', '')}"})
+
+        def _run_job() -> None:
             try:
-                outcome = runner.run(task, on_progress=_on_progress)
-                if outcome.verified:
-                    models = ", ".join(outcome.models_invoked) or "auto"
-                    self.events.put({"kind": "done", "text": f"{outcome.summary} [Models: {models}]"})
-                    self.events.put({"kind": "exit", "code": 0})
+                if resume_task_id:
+                    outcome = runner.resume(resume_task_id, on_progress=_on_progress)
                 else:
-                    self.events.put({"kind": "error", "text": outcome.summary})
-                    self.events.put({"kind": "exit", "code": 1})
+                    outcome = runner.run(task, on_progress=_on_progress)
+                if job_rec["cancelled"] or self._user_stopped or outcome.status == "cancelled":
+                    self.events.put({"kind": "cancelled"})
+                    self.events.put({"kind": "exit", "code": 1, "job_id": job_id})
+                elif outcome.verified:
+                    answer_text = (outcome.answer or "").strip()
+                    if answer_text:
+                        self.events.put({"kind": "result", "text": outcome.answer})
+                        self.events.put({"kind": "exit", "code": 0, "job_id": job_id})
+                    else:
+                        self.events.put({"kind": "error", "text": "Task completed without returning a user-facing answer."})
+                        self.events.put({"kind": "exit", "code": 1, "job_id": job_id})
+                elif outcome.status == "incomplete":
+                    rem = ", ".join(outcome.pending_subtasks or outcome.unmet_criteria)
+                    msg = outcome.termination_explanation or outcome.summary or f"Incomplete (remaining: {rem})"
+                    self.events.put({"kind": "incomplete", "text": msg})
+                    self.events.put({"kind": "exit", "code": 1, "job_id": job_id})
+                else:
+                    self.events.put({"kind": "error", "text": outcome.summary or "Task failed."})
+                    self.events.put({"kind": "exit", "code": 1, "job_id": job_id})
             except Exception as exc:
-                self.events.put({"kind": "error", "text": f"Engine error: {exc}"})
-                self.events.put({"kind": "exit", "code": 1})
+                if job_rec["cancelled"] or self._user_stopped:
+                    self.events.put({"kind": "cancelled"})
+                else:
+                    self.events.put({"kind": "error", "text": f"Engine error: {exc}"})
+                self.events.put({"kind": "exit", "code": 1, "job_id": job_id})
             finally:
-                self._active_engine_runner = None
-                self._active_engine_task_id = None
+                self._active_durable_tasks.pop(job_id, None)
+                if self._active_engine_runner is runner:
+                    self._active_engine_runner = None
+                    self._active_engine_task_id = None
 
-        threading.Thread(target=_worker, daemon=True).start()
+        job_rec["future"] = self._task_manager._pool.submit(_run_job)
 
     def _stop_task(self) -> None:
         self._user_stopped = True
         self._candidate_models.clear()
+        self.last_error = ""
+        for rec in list(getattr(self, "_active_durable_tasks", {}).values()):
+            rec["cancelled"] = True
+            r = rec.get("runner")
+            tid = rec.get("task_id")
+            if r is not None and tid:
+                try:
+                    r.cancel(tid)
+                except Exception:
+                    pass
         engine_runner = getattr(self, "_active_engine_runner", None)
         engine_task_id = getattr(self, "_active_engine_task_id", None)
         if engine_runner is not None and engine_task_id:
@@ -1958,7 +2090,7 @@ class FreefallHUD:
                 pass
         self.overlay.clear()
         self.running = False
-        self._draw_input_row()
+        self._show_reply("")
         self._set_status("Ready")
 
     def _poll_events(self) -> None:
@@ -1992,6 +2124,10 @@ class FreefallHUD:
             self._show_reply(ev.get("text") or ev["cmd"])
         elif kind == "say" or kind == "result":
             self._show_reply(ev["text"])
+        elif kind in ("plan", "thought"):
+            msg = str(ev.get("text") or "").strip()
+            if msg:
+                self._show_reply(msg)
         elif kind == "confirm":
             allow = messagebox.askyesno(
                 "Freefall Safety Check",
@@ -2021,6 +2157,24 @@ class FreefallHUD:
                 self._stop_task()
             else:
                 self._start_task(phrase)
+        elif kind == "phase":
+            phase = ev.get("phase", "")
+            label = {
+                "planning": "Planning…",
+                "running": "Running…",
+                "verifying": "Verifying…",
+                "repairing": "Repairing…",
+            }.get(phase)
+            if label:
+                self._set_status(label, AMBER)
+        elif kind == "incomplete":
+            self.last_error = ev["text"]
+            self._show_reply(ev["text"])
+            self._set_status("Incomplete", AMBER)
+        elif kind == "cancelled":
+            self.last_error = ""
+            self._show_reply("")
+            self._set_status("Ready")
         elif kind == "error":
             self.last_error = ev["text"]
             self._show_reply(ev["text"])
@@ -2058,10 +2212,19 @@ class FreefallHUD:
                     self._show_reply(f"Recovering via fallback model ({nxt_p})…")
                     self._launch_next_candidate()
                     return
+            still_active = len(getattr(self, "_active_durable_tasks", {}))
+            if still_active > 0 and not self._user_stopped:
+                self.running = True
+                self._draw_input_row()
+                self._set_status(f"Running ({still_active} tasks)…", AMBER)
+                return
             self.running = False
             self._draw_input_row()
-            if code == 0:
+            if code == 0 and not self._user_stopped:
                 self._clear_entry()
+                self._set_status("Ready")
+            elif self._user_stopped:
+                self._show_reply("")
                 self._set_status("Ready")
             else:
                 if self.last_error:

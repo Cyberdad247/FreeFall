@@ -24,8 +24,8 @@ def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
 
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
-    """Typing is outside the no-change check: the verifier refuses the done."""
-    brain, provider, backend, _ = _live('type "video"\ndone "opened"\n', max_turns=6)
+    """Actions outside the no-change check still hit the verifier: it refuses the done."""
+    brain, provider, backend, _ = _live('scroll 640 400 0 1\ndone "opened"\n', max_turns=6)
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
     feedback = provider.calls[2]["messages"][1].content

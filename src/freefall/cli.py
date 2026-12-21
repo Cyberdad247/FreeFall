@@ -39,6 +39,7 @@ def _config_from_args(args) -> Config:
         "provider": getattr(args, "provider", None),
         "decider": getattr(args, "decider", None),
         "max_turns": getattr(args, "max_turns", None),
+        "max_tokens": getattr(args, "max_tokens", None),
         "fps": getattr(args, "fps", None),
         "display": getattr(args, "display", None),
         "stt": getattr(args, "stt", None),
@@ -1264,6 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
     r.add_argument("--max-turns", type=int, help="turn limit (default: 10 with --live, 6 in dry-run)")
+    r.add_argument("--max-tokens", type=int, help="max output tokens per planner turn")
     r.add_argument("--fps", type=float)
     r.add_argument("--runs-dir")
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")

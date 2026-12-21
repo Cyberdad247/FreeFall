@@ -66,12 +66,12 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_ten_turns_and_other_modes_keep_six():
+def test_default_turn_budgets_by_mode():
     cfg = Config()
-    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 10)
-    assert cfg.turns_for("drive") == 10
+    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (24, 40)
+    assert cfg.turns_for("drive") == 40
     for mode in ("dry-run", "background", "guide"):
-        assert cfg.turns_for(mode) == 6
+        assert cfg.turns_for(mode) == 24
 
 
 @pytest.mark.parametrize("turns", [1, 4, 6, 25])
@@ -109,9 +109,9 @@ def _session(mode, **cfg):
 @pytest.mark.parametrize(
     "mode, cfg, turns",
     [
-        ("drive", {}, 10),
-        ("background", {}, 6),
-        ("dry-run", {}, 6),
+        ("drive", {}, 40),
+        ("background", {}, 24),
+        ("dry-run", {}, 24),
         ("drive", {"max_turns": 5}, 5),
         ("background", {"max_turns": 12}, 12),
     ],
@@ -127,24 +127,24 @@ def test_the_app_session_gives_the_brain_the_modes_turn_limit(mode, cfg, turns):
     assert asyncio.run(run()) == turns
 
 
-# ----------------------------------------- runaway runs still stop at 10 turns
+# Runaway runs stop at the configured limit.
 
 
-def test_the_repeat_detector_still_stops_a_ten_turn_run_at_turn_three():
+def test_repeat_detector_stops_before_drive_limit():
     brain, provider, backend, _ = _live("click 746 519\n", max_turns=DRIVE_MAX_TURNS)
     result = asyncio.run(brain.run("open the video"))
     assert result.status == "stuck" and result.turns == 3
     assert len(provider.calls) == 3 and _clicks(backend) == 2
 
 
-def test_a_run_that_keeps_changing_the_screen_stops_at_ten_turns():
+def test_a_run_that_keeps_changing_the_screen_stops_at_drive_limit():
     brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("finish the setup wizard"))
-    assert result.status == "max_turns" and result.turns == 10 and _clicks(backend) == 10
+    assert result.status == "max_turns" and result.turns == 40 and _clicks(backend) == 40
 
 
-def test_esc_twice_stops_a_ten_turn_run():
+def test_esc_twice_stops_a_drive_run():
     brain, _, backend, _ = _live("click 900 700\n", max_turns=DRIVE_MAX_TURNS)
     _screen_moves_after_each_action(brain)
 

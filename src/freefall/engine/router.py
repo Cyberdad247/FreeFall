@@ -76,6 +76,34 @@ DEFAULT_MODEL_CATALOG: tuple[ModelCandidate, ...] = (
         "coding",
     ),
     ModelCandidate(
+        "openrouter:google/gemma-4-31b-it:free",
+        "openrouter",
+        "google/gemma-4-31b-it:free",
+        frozenset({"intent", "planning", "coding", "vision", "tool_calling", "verification", "diagnosis", "reasoning"}),
+        "coding",
+    ),
+    ModelCandidate(
+        "openrouter:z-ai/glm-5.3:free",
+        "openrouter",
+        "z-ai/glm-5.3:free",
+        frozenset({"intent", "planning", "coding", "tool_calling", "verification", "diagnosis", "reasoning"}),
+        "coding",
+    ),
+    ModelCandidate(
+        "openrouter:google/gemma-4-26b-a4b-it:free",
+        "openrouter",
+        "google/gemma-4-26b-a4b-it:free",
+        frozenset({"intent", "planning", "coding", "vision", "tool_calling", "verification", "diagnosis"}),
+        "fast",
+    ),
+    ModelCandidate(
+        "openrouter:nvidia/nemotron-3.5-super-vl:free",
+        "openrouter",
+        "nvidia/nemotron-3.5-super-vl:free",
+        frozenset({"intent", "planning", "coding", "vision", "tool_calling", "verification", "diagnosis"}),
+        "fast",
+    ),
+    ModelCandidate(
         "openrouter:deepseek/deepseek-chat",
         "openrouter",
         "deepseek/deepseek-chat",
@@ -157,6 +185,11 @@ class ModelResponse:
     output_tokens: int | None = None
     latency_ms: float = 0.0
     error: str = ""
+    finish_reason: str = "stop"
+    continuations: int = 0
+
+
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 
 
 def _run_coro_sync(coro: Any) -> Any:
@@ -181,24 +214,117 @@ def _run_coro_sync(coro: Any) -> Any:
     return result_box.get("value")
 
 
+MAX_MODEL_RESPONSE_BYTES = 262_144
+
+
+def _repair_truncated_json(raw: str) -> dict[str, Any] | None:
+    """Best-effort deterministic closing of truncated JSON objects (unclosed strings/brackets)."""
+    s = (raw or "").strip()
+    start = s.find("{")
+    if start == -1:
+        return None
+    s = s[start:]
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_str:
+            esc = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+    candidate = s
+    if in_str:
+        candidate += '"'
+    candidate = re.sub(r",\s*$", "", candidate)
+    candidate += "".join(reversed(stack))
+    candidate = re.sub(r",(\s*[}\]])", r"\1", candidate)
+    try:
+        obj = json.loads(candidate)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
 def _extract_json_object(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     if not text:
         raise ValueError("Empty model response")
-    fenced = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        text = fenced.group(1).strip()
+    if len(text.encode("utf-8", errors="replace")) > MAX_MODEL_RESPONSE_BYTES:
+        raise ValueError(f"Model response exceeded {MAX_MODEL_RESPONSE_BYTES} byte limit")
+    if text.startswith("```"):
+        fenced = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", text, re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced.group(1).strip()
     start = text.find("{")
     end = text.rfind("}")
     candidate = text[start : end + 1] if (start != -1 and end > start) else text
-    for attempt_str in (candidate, re.sub(r",(\s*[}\]])", r"\1", candidate)):
+    for attempt_str in (text, candidate, re.sub(r",(\s*[}\]])", r"\1", candidate)):
         try:
             obj = json.loads(attempt_str)
             if isinstance(obj, dict):
                 return obj
         except ValueError:
             continue
+    repaired = _repair_truncated_json(text)
+    if repaired is not None:
+        return repaired
     raise ValueError("Response did not contain a valid JSON object")
+
+
+def validate_agent_response_schema(obj: dict[str, Any]) -> dict[str, Any]:
+    """Validate strict typed schema for autonomous agent JSON responses."""
+    if not isinstance(obj, dict):
+        raise ValueError("Agent response must be a JSON object")
+    out = dict(obj)
+    if "status" in out and out["status"] is not None:
+        st = str(out["status"]).strip().lower()
+        if st in ("complete", "completed", "done"):
+            st = "continue"
+        if st not in ("continue", "blocked"):
+            raise ValueError(f"Invalid response status {st!r}; expected 'continue' or 'blocked'")
+        out["status"] = st
+    if "plan_steps" in out and out["plan_steps"] is not None:
+        if not isinstance(out["plan_steps"], list):
+            raise ValueError("'plan_steps' must be a list")
+        for idx, step in enumerate(out["plan_steps"]):
+            if not isinstance(step, dict):
+                raise ValueError(f"plan_steps[{idx}] must be an object")
+    if "tool_calls" in out and out["tool_calls"] is not None:
+        if not isinstance(out["tool_calls"], list):
+            raise ValueError("'tool_calls' must be a list")
+        cleaned_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(out["tool_calls"]):
+            if not isinstance(tc, dict):
+                raise ValueError(f"tool_calls[{idx}] must be an object")
+            tool_name = tc.get("tool")
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                raise ValueError(f"tool_calls[{idx}].tool must be a non-empty string")
+            args = tc.get("args", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError as exc:
+                    raise ValueError(f"tool_calls[{idx}].args JSON string invalid: {exc}") from exc
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise ValueError(f"tool_calls[{idx}].args must be an object")
+            cleaned_calls.append({"tool": tool_name.strip(), "args": args})
+        out["tool_calls"] = cleaned_calls
+    return out
 
 
 class ModelRouter:
@@ -210,12 +336,14 @@ class ModelRouter:
         cooldown_s: float = 60.0,
         config: Config | None = None,
         hydrate_env: bool = True,
+        retry_backoff_s: float = 0.25,
     ) -> None:
         if hydrate_env and available_vendors is None:
             hydrate_env_keys()
         self.config = config or Config()
         self.available_vendors = available_vendors if available_vendors is not None else self._detect_configured_vendors()
         self.cooldown_s = cooldown_s
+        self.retry_backoff_s = retry_backoff_s
         self._health: dict[str, ProviderHealth] = {}
         self._spec_health: dict[str, ProviderHealth] = {}
 
@@ -319,9 +447,10 @@ class ModelRouter:
         *,
         max_tokens: int = 4096,
         preferred_spec: str | None = None,
-        custom_caller: Callable[[ModelCandidate, list[Message], int], str] | None = None,
+        custom_caller: Callable[[ModelCandidate, list[Message], int], Any] | None = None,
+        max_continuations: int = 4,
     ) -> ModelResponse:
-        """Actually invoke a live configured AI provider with automatic fallback."""
+        """Actually invoke a live configured AI provider with automatic fallback and truncation continuation."""
         cands = self.select(workload, preferred_spec=preferred_spec)
         if not cands:
             return ModelResponse(
@@ -343,52 +472,113 @@ class ModelRouter:
         for cand in cands:
             t0 = time.perf_counter()
             eff_tokens = max_tokens
-            for _budget_retry in range(2):
-                try:
-                    if custom_caller is not None:
-                        text = custom_caller(cand, msg_objs, eff_tokens)
-                        in_tok, out_tok = None, None
-                    else:
-                        provider = get_provider(cand.spec, self.config)
+            cur_msgs = list(msg_objs)
+            stitched = ""
+            total_in: int | None = None
+            total_out: int | None = None
+            last_fr = "stop"
+            cont_count = 0
+            failed_cand = False
 
-                        async def _consume() -> tuple[str, int | None, int | None]:
-                            from ..providers._http import aclose_all
-                            buf: list[str] = []
-                            try:
-                                async for chunk in provider.stream(msg_objs, max_tokens=eff_tokens):
-                                    buf.append(str(chunk))
-                                t = getattr(provider, "timing", None)
-                                return "".join(buf), getattr(t, "input_tokens", None), getattr(t, "output_tokens", None)
-                            finally:
+            for cont in range(max_continuations + 1):
+                chunk_text = ""
+                fr = "stop"
+                in_tok: int | None = None
+                out_tok: int | None = None
+                for _budget_retry in range(3):
+                    try:
+                        if custom_caller is not None:
+                            raw_ret = custom_caller(cand, cur_msgs, eff_tokens)
+                            if isinstance(raw_ret, dict):
+                                chunk_text = str(raw_ret.get("text") or "")
+                                fr = str(raw_ret.get("finish_reason") or "stop")
+                            else:
+                                chunk_text = str(raw_ret or "")
+                                fr = "stop"
+                        else:
+                            provider = get_provider(cand.spec, self.config)
+
+                            async def _consume() -> tuple[str, int | None, int | None, str]:
+                                from ..providers._http import aclose_all
+                                buf: list[str] = []
                                 try:
-                                    await aclose_all()
-                                except Exception:
-                                    pass
+                                    async for chunk in provider.stream(cur_msgs, max_tokens=eff_tokens):
+                                        buf.append(str(chunk))
+                                    t = getattr(provider, "timing", None)
+                                    return (
+                                        "".join(buf),
+                                        getattr(t, "input_tokens", None),
+                                        getattr(t, "output_tokens", None),
+                                        str(getattr(t, "finish_reason", None) or "stop"),
+                                    )
+                                finally:
+                                    try:
+                                        await aclose_all()
+                                    except Exception:
+                                        pass
 
-                        text, in_tok, out_tok = _run_coro_sync(_consume())
+                            chunk_text, in_tok, out_tok, fr = _run_coro_sync(_consume())
 
-                    if not (text or "").strip():
-                        raise RuntimeError(f"Empty response from {cand.spec}")
-                    self.record_success(cand.spec)
-                    return ModelResponse(
-                        ok=True,
-                        spec=cand.spec,
-                        text=text,
-                        input_tokens=in_tok,
-                        output_tokens=out_tok,
-                        latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    )
-                except Exception as exc:
-                    clean_err = redact_secrets(str(exc))
-                    m_aff = re.search(r"can only afford (\d+)", clean_err, re.IGNORECASE)
-                    if m_aff and _budget_retry == 0:
-                        afford = int(m_aff.group(1))
-                        if afford >= 400 and afford < eff_tokens:
-                            eff_tokens = afford - 32
+                        if not (chunk_text or "").strip():
+                            raise RuntimeError(f"Empty response from {cand.spec}")
+                        break
+                    except Exception as exc:
+                        clean_err = redact_secrets(str(exc))
+                        m_aff = re.search(r"can only afford (\d+)", clean_err, re.IGNORECASE)
+                        if m_aff and _budget_retry == 0:
+                            afford = int(m_aff.group(1))
+                            if afford >= 400 and afford < eff_tokens:
+                                eff_tokens = afford - 32
+                                continue
+                        err_l = clean_err.lower()
+                        is_transient = any(
+                            tok in err_l
+                            for tok in ("429", "502", "503", "504", "timeout", "timed out", "connection", "econnreset", "temporarily unavailable")
+                        )
+                        if is_transient and _budget_retry < 2 and self.retry_backoff_s > 0 and custom_caller is None:
+                            time.sleep(self.retry_backoff_s * (2 ** _budget_retry))
                             continue
-                    self.record_failure(cand.spec, clean_err)
-                    errors.append(f"{cand.spec}: {clean_err[:160]}")
+                        self.record_failure(cand.spec, clean_err)
+                        errors.append(f"{cand.spec}: {clean_err[:160]}")
+                        failed_cand = True
+                        break
+
+                if failed_cand:
                     break
+
+                stitched += chunk_text
+                if in_tok is not None:
+                    total_in = (total_in or 0) + in_tok
+                if out_tok is not None:
+                    total_out = (total_out or 0) + out_tok
+                last_fr = fr or "stop"
+
+                if last_fr.lower() in _TRUNCATED_FINISH_REASONS and cont < max_continuations:
+                    cont_count += 1
+                    cur_msgs = list(msg_objs) + [
+                        Message("assistant", stitched),
+                        Message(
+                            "user",
+                            "Your previous output was truncated (finish_reason=length). Continue EXACTLY from the next character with zero preamble and zero repetition.",
+                        ),
+                    ]
+                    continue
+                break
+
+            if failed_cand:
+                continue
+
+            self.record_success(cand.spec)
+            return ModelResponse(
+                ok=True,
+                spec=cand.spec,
+                text=stitched,
+                input_tokens=total_in,
+                output_tokens=total_out,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                finish_reason=last_fr,
+                continuations=cont_count,
+            )
 
         return ModelResponse(
             ok=False,
@@ -403,9 +593,9 @@ class ModelRouter:
         *,
         max_tokens: int = 4096,
         preferred_spec: str | None = None,
-        custom_caller: Callable[[ModelCandidate, list[Message], int], str] | None = None,
+        custom_caller: Callable[[ModelCandidate, list[Message], int], Any] | None = None,
     ) -> tuple[bool, dict[str, Any], ModelResponse]:
-        """Invoke a live AI provider and parse a validated JSON object response (retrying once on malformed JSON)."""
+        """Invoke a live AI provider and parse a validated JSON object response."""
         resp = self.call_model(
             workload,
             messages,
@@ -416,12 +606,14 @@ class ModelRouter:
         if not resp.ok:
             return False, {}, resp
         try:
-            return True, _extract_json_object(resp.text), resp
+            return True, validate_agent_response_schema(_extract_json_object(resp.text)), resp
         except ValueError as first_err:
-            # Repair attempt with the active model
+            # Plain-text conversational reply (no JSON object, e.g. premature "I'm done"): let runner inject continue nudge
+            if "{" not in resp.text and "}" not in resp.text:
+                return True, {"_plain_text_reply": resp.text, "thought": resp.text, "tool_calls": []}, resp
             repair_msgs = list(messages) + [
                 Message("assistant", resp.text[:1500]),
-                Message("user", f"Your response was not valid JSON ({first_err}). Reply ONLY with a valid JSON object matching the schema, no markdown prose."),
+                Message("user", f"Your response failed schema/JSON validation ({first_err}). Reply ONLY with a valid JSON object matching the schema, no markdown prose."),
             ]
             resp2 = self.call_model(
                 workload,
@@ -433,9 +625,10 @@ class ModelRouter:
             if not resp2.ok:
                 return False, {}, resp2
             try:
-                return True, _extract_json_object(resp2.text), resp2
+                return True, validate_agent_response_schema(_extract_json_object(resp2.text)), resp2
             except ValueError as second_err:
-                # Fallback to next healthy candidate model if current spec emits malformed JSON twice
+                if "{" not in resp2.text and "}" not in resp2.text:
+                    return True, {"_plain_text_reply": resp2.text, "thought": resp2.text, "tool_calls": []}, resp2
                 if resp.spec and custom_caller is None:
                     self._spec_health[resp.spec] = ProviderHealth(failures=1, cooldown_until=time.time() + 120.0, last_error="malformed_json")
                     resp3 = self.call_model(
@@ -447,7 +640,7 @@ class ModelRouter:
                     )
                     if resp3.ok:
                         try:
-                            return True, _extract_json_object(resp3.text), resp3
+                            return True, validate_agent_response_schema(_extract_json_object(resp3.text)), resp3
                         except ValueError:
                             pass
                 resp2.ok = False

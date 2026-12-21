@@ -199,13 +199,13 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
 
 
 def test_early_step_done_below_threshold_lets_the_turn_act():
-    scripts = ["click 10 10\n", 'click 20 20\ndone "x"\n']
-    decider = FakeDecider({"risk": 0, "step_done": 0.6}, delay_s=0.05)
+    scripts = ["click 10 10\n", "click 20 20\n", 'done "x"\n']
+    decider = FakeDecider({"risk": 0, "step_done": 0.75}, delay_s=0.05)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
     brain.cfg.dry_run = False
     _screen_moves_after_each_action(brain)  # a click that changes nothing is not done (public #624)
     result = asyncio.run(brain.run("t"))
-    assert result.status == "done" and result.turns == 2 and result.summary == "x"
+    assert result.status == "done" and result.turns == 3 and result.summary == "x"
     assert len(clicks(backend)) == 2
 
 
@@ -263,16 +263,17 @@ def test_step_done_timeout_does_not_report_success_or_repeat_an_action():
             return await super().decide(questions, **kwargs)
 
     brain, provider, backend, _ = make(
-        'click 10 10\ndone "selected"\n',
+        ["click 10 10\n", 'done "selected"\n'],
         decider=TimeoutDecider({"risk": 0}),
         dry_run=False,
         app_response_timeout_s=0.01,
+        early_done_threshold=None,
     )
     _screen_moves_after_each_action(brain)  # the click selected the row
     result = asyncio.run(brain.run("select the row"))
     assert result.status == "unverified" and result.verified_p is None
     assert result.summary == "selected" and "step_done" in result.error
-    assert len(provider.calls) == 1 and len(clicks(backend)) == 1
+    assert len(provider.calls) == 2 and len(clicks(backend)) == 1
 
 
 def test_missing_step_done_probability_is_unverified():
@@ -511,8 +512,11 @@ def test_a_change_stamped_with_the_dispatch_time_still_counts_as_a_change():
     """A coarse clock (Windows) can give the frame that shows the click's effect
     the same time as the click: that is a change, not a no-op."""
     brain, provider, _, _ = _live(
-        ['click 746 519\ndone "submitted"\n'], decider=FakeDecider({"risk": 0, "step_done": 0.9})
+        ["click 746 519\n", 'done "submitted"\n'],
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
     )
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("submit the form"))
-    assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
+    assert result.status == "done" and result.turns == 2 and len(provider.calls) == 2
+    assert "No visible screen change" not in provider.calls[1]["messages"][1].content

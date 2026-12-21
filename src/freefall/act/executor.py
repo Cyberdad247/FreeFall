@@ -14,7 +14,7 @@ from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
-INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "paste", "press", "hold", "release", "wait"}
 
 
 @dataclass
@@ -77,7 +77,7 @@ class Executor:
 
     async def _post_events(self, res: ExecResult) -> None:
         prev: OSEvent | None = None
-        count = self.user_event_count if self.live and res.command.verb == "type" else None
+        count = self.user_event_count if self.live and res.command.verb in ("type", "paste") else None
         before = count() if count is not None else 0
         posted = 0
         for index, ev in enumerate(res.events, 1):

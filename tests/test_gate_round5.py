@@ -82,7 +82,7 @@ def test_a_refused_shortcut_in_the_last_turn_does_not_block_the_let_go(monkeypat
     # The planner repeats its last reply: every turn after the first is a
     # refused global shortcut, up to max turns.
     turns = ["move 10 72\nhold mouse\nmove 70 74\n", "press cmd+space\n"]
-    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0)
+    ran, asked = run(monkeypatch, [REPORT, DELETE], turns, step_done=0.0, max_turns=2)
     assert ran[:3] == ["move 10 72", "hold mouse", "move 70 74"]
     assert "press cmd+space" not in ran
     # Back to the press point before letting go: never released over Delete.

@@ -45,6 +45,45 @@ PROTECTED_DIR_NAMES = (
 )
 
 
+_SECRET_ENV_SUBSTRINGS = (
+    "API_KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE_KEY",
+    "AUTH_KEY",
+)
+
+_NETWORK_CMD_RE = re.compile(
+    r"\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|nc|ncat|ssh|scp|sftp)\b",
+    re.IGNORECASE,
+)
+_SHELL_ESCAPE_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=])(?:\.\.[/\\]\.\.|~[/\\]\.(?:ssh|aws|gnupg)|"
+    r"[A-Za-z]:[/\\](?:windows|program files(?:\s*\(x86\))?|users[/\\][^/\\]+[/\\]\.(?:ssh|aws|gnupg|freefall))|"
+    r"hkcu[/\\]environment|hklm[/\\])",
+    re.IGNORECASE,
+)
+
+
+def sanitize_subprocess_env(base_env: dict[str, str] | None = None, *, allow_network: bool = True) -> dict[str, str]:
+    """Return a child-process environment stripped of API keys, tokens, and secrets."""
+    src = dict(base_env if base_env is not None else os.environ)
+    clean: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if any(tok in ku for tok in _SECRET_ENV_SUBSTRINGS):
+            continue
+        clean[k] = v
+    if not allow_network:
+        clean["HTTP_PROXY"] = "http://127.0.0.1:0"
+        clean["HTTPS_PROXY"] = "http://127.0.0.1:0"
+        clean["NO_PROXY"] = ""
+    return clean
+
+
 class AuthorizationError(PermissionError):
     """Raised when an operation violates fail-closed authorization or sandbox rules."""
 
@@ -140,8 +179,12 @@ class AuthorizationGuard:
             f"Path '{candidate}' escapes authorized workspace '{self.workspace_root}'."
         )
 
+    def sanitized_env(self) -> dict[str, str]:
+        """Build an isolated child environment without host API keys or secret tokens."""
+        return sanitize_subprocess_env(allow_network=self.policy.allow_network)
+
     def check_terminal_command(self, command: str) -> str:
-        """Validate a terminal command against permissions and dangerous-command rules."""
+        """Validate a terminal command against permissions, sandbox boundaries, and dangerous-command rules."""
         if not self.policy.allow_terminal:
             raise AuthorizationError("Terminal execution permission is not granted.")
         cmd = command.strip()
@@ -150,6 +193,14 @@ class AuthorizationGuard:
         for pat in DANGEROUS_CMD_PATTERNS:
             if pat.search(cmd):
                 raise AuthorizationError(f"Blocked dangerous terminal command: {redact_secrets(cmd)}")
+        if not self.policy.allow_network and _NETWORK_CMD_RE.search(cmd):
+            raise AuthorizationError("Network access is disabled by session policy.")
+        if _SHELL_ESCAPE_PATH_RE.search(cmd):
+            raise AuthorizationError("Blocked terminal command referencing protected or outside-workspace path.")
+        if re.search(r"(?:^|\s)[A-Za-z0-9_]*\.env\b", cmd, re.IGNORECASE) and any(
+            op in cmd.lower() for op in ("type ", "cat ", "get-content", "more ", "head ", "tail ", "print(")
+        ):
+            raise AuthorizationError("Direct reading of .env secret files via terminal is denied.")
         if detect_prompt_injection(cmd):
             raise AuthorizationError("Blocked command containing prompt-injection pattern.")
         return cmd

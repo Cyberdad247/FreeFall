@@ -112,11 +112,12 @@ class GeminiProvider:
                             text = part.get("text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
-                                # Any output rules out retrying the first request.
-                                # Only a nonblank reply confirms the fallback.
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        fr = cand.get("finishReason")
+                        if fr:
+                            self.timing.finish_reason = str(fr)
                     usage = ev.get("usageMetadata")
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")

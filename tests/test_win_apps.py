@@ -192,7 +192,7 @@ def test_parse_email_request_and_compose_url() -> None:
 
 
 def test_select_models_for_task_and_fallback() -> None:
-    # Coding task prefers DeepSeek when healthy, then OpenRouter + local fallback
+    # Coding task prefers strong vision+coding OpenRouter models when healthy, then OpenAI/DeepSeek fallbacks
     coding = select_models_for_task(
         "debug this python script error",
         has_openrouter=True,
@@ -200,22 +200,24 @@ def test_select_models_for_task_and_fallback() -> None:
         has_openai=True,
         safe_checks=True,
     )
-    assert coding[0][0] == "deepseek:deepseek-flash"
-    assert ("openrouter:google/gemini-3.1-flash-lite", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
-    assert ("openrouter:google/gemini-3.1-flash-lite", "local") in coding
+    assert coding[0][0] == "openrouter:anthropic/claude-sonnet-4"
+    assert ("openrouter:openai/gpt-4o", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
+    assert ("deepseek:deepseek-chat", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
+    all_providers = {p for p, _ in coding}
+    assert "deepseek:deepseek-flash" not in all_providers
+    assert "openai:gpt-6-luna" not in all_providers
 
-    # When DeepSeek is marked unhealthy (e.g., HTTP 402), it routes straight to OpenRouter
-    after_402 = select_models_for_task(
+    # When OpenRouter and OpenAI are marked unhealthy, it routes straight to valid DeepSeek model
+    after_outage = select_models_for_task(
         "debug this python script error",
         has_openrouter=True,
         has_deepseek=True,
         has_openai=True,
-        unhealthy_vendors={"deepseek"},
+        unhealthy_vendors={"openrouter", "openai"},
     )
-    assert after_402[0][0] == "openrouter:google/gemini-3.1-flash-lite"
-    assert all(p.split(":")[0] != "deepseek" for p, _ in after_402)
+    assert after_outage[0] == ("deepseek:deepseek-chat", "local")
 
-    # Visual/browser task defaults to fast OpenRouter vision model + local decider when safe_checks=False
+    # Visual/browser task defaults to OpenRouter vision model and keeps structured verifier even with safe_checks=False
     ui_task = select_models_for_task(
         "open youtube and click first video",
         has_openrouter=True,
@@ -223,9 +225,12 @@ def test_select_models_for_task_and_fallback() -> None:
         has_openai=True,
         safe_checks=False,
     )
-    assert ui_task[0] == ("openrouter:google/gemini-3.1-flash-lite", "local")
+    assert ui_task[0] == (
+        "openrouter:google/gemini-3.1-flash-lite",
+        "structured:openrouter:google/gemini-3.1-flash-lite",
+    )
 
-    # With safe_checks=True, uses structured OpenRouter verifier first
+    # With safe_checks=True, also uses structured OpenRouter verifier first
     safe_task = select_models_for_task(
         "send email to boss",
         has_openrouter=True,

@@ -1,13 +1,15 @@
 """Freefall autonomous execution engine."""
 from freefall.engine.coding import CodingEngine, RepoDiscovery
-from freefall.engine.computer_use import BrowserDiagnostics, DesktopObservationGuard, ObservationSnapshot
+from freefall.engine.computer_use import BrowserAutomationDriver, BrowserDiagnostics, DesktopObservationGuard, ObservationSnapshot
 from freefall.engine.memory import WorkingMemory
 from freefall.engine.planner import (
     Capability,
     HierarchicalPlanner,
     IntentAnalysis,
     analyze_intent,
+    classify_intent_with_router,
     extract_requirements,
+    is_on_screen_coding_task,
     resolve_task_workspace,
 )
 from freefall.engine.recovery import (
@@ -50,6 +52,7 @@ __all__ = [
     "AuthorizationError",
     "AuthorizationGuard",
     "BUDGET_PROFILES",
+    "BrowserAutomationDriver",
     "BrowserDiagnostics",
     "Capability",
     "CheckpointRecord",
@@ -84,11 +87,13 @@ __all__ = [
     "VerificationEvidence",
     "WorkingMemory",
     "analyze_intent",
+    "classify_intent_with_router",
     "classify_failure",
     "detect_prompt_injection",
     "extract_requirements",
     "format_tools_for_prompt",
     "hydrate_env_keys",
+    "is_on_screen_coding_task",
     "redact_secrets",
     "resolve_budget",
     "resolve_task_workspace",

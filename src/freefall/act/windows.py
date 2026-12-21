@@ -32,6 +32,9 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
 WHEEL_DELTA = 120
 
 SM_XVIRTUALSCREEN = 76
@@ -185,6 +188,103 @@ class WindowsBackend:
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._configure_clipboard_api()
+
+    def _configure_clipboard_api(self) -> None:
+        self._user32.OpenClipboard.argtypes = [wintypes.HWND]
+        self._user32.OpenClipboard.restype = wintypes.BOOL
+        self._user32.CloseClipboard.argtypes = []
+        self._user32.CloseClipboard.restype = wintypes.BOOL
+        self._user32.EmptyClipboard.argtypes = []
+        self._user32.EmptyClipboard.restype = wintypes.BOOL
+        self._user32.GetClipboardData.argtypes = [wintypes.UINT]
+        self._user32.GetClipboardData.restype = wintypes.HANDLE
+        self._user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        self._user32.SetClipboardData.restype = wintypes.HANDLE
+        self._kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        self._kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        self._kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalLock.restype = ctypes.c_void_p
+        self._kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalUnlock.restype = wintypes.BOOL
+        self._kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        self._kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    def _open_clipboard_retry(self) -> None:
+        for _ in range(5):
+            if self._user32.OpenClipboard(None):
+                return
+            time.sleep(0.01)
+        raise OSError(ctypes.get_last_error() or 1, "OpenClipboard failed")
+
+    def _get_clipboard_unicode(self) -> str | None:
+        """Read current CF_UNICODETEXT string from clipboard, or None if unavailable."""
+        try:
+            self._open_clipboard_retry()
+        except OSError:
+            return None
+        try:
+            handle = self._user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return None
+            ptr = self._kernel32.GlobalLock(handle)
+            if not ptr:
+                return None
+            try:
+                return ctypes.wstring_at(ptr)
+            finally:
+                self._kernel32.GlobalUnlock(handle)
+        except Exception:
+            return None
+        finally:
+            self._user32.CloseClipboard()
+
+    def _set_clipboard_unicode(self, text: str) -> None:
+        """Write `text` to the Windows clipboard as CF_UNICODETEXT."""
+        raw = text.encode("utf-16-le") + b"\x00\x00"
+        self._open_clipboard_retry()
+        hmem = None
+        transferred = False
+        try:
+            if not self._user32.EmptyClipboard():
+                raise OSError(ctypes.get_last_error() or 1, "EmptyClipboard failed")
+            hmem = self._kernel32.GlobalAlloc(GMEM_MOVEABLE, len(raw))
+            if not hmem:
+                raise OSError(ctypes.get_last_error() or 1, "GlobalAlloc failed")
+            ptr = self._kernel32.GlobalLock(hmem)
+            if not ptr:
+                raise OSError(ctypes.get_last_error() or 1, "GlobalLock failed")
+            try:
+                ctypes.memmove(ptr, raw, len(raw))
+            finally:
+                self._kernel32.GlobalUnlock(hmem)
+            if not self._user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                raise OSError(ctypes.get_last_error() or 1, "SetClipboardData failed")
+            transferred = True
+        finally:
+            if hmem and not transferred:
+                self._kernel32.GlobalFree(hmem)
+            self._user32.CloseClipboard()
+
+    def _paste_text(self, text: str) -> None:
+        """Paste `text` via Win32 clipboard + Ctrl+V, restoring previous clipboard text."""
+        prev = self._get_clipboard_unicode()
+        self._set_clipboard_unicode(text)
+        ctrl = VK_NAMES["control"]
+        vk_v = VK_NAMES["v"]
+        self._dispatch(
+            self._vk_inputs(ctrl, up=False)
+            + self._vk_inputs(vk_v, up=False)
+            + self._vk_inputs(vk_v, up=True)
+            + self._vk_inputs(ctrl, up=True)
+        )
+        time.sleep(0.05)
+        if prev is not None and prev != text:
+            try:
+                self._set_clipboard_unicode(prev)
+            except Exception:
+                pass
 
     def _dispatch(self, inputs: list[INPUT]) -> None:
         if not inputs:
@@ -272,5 +372,8 @@ class WindowsBackend:
             self._dispatch(inputs)
             if inputs:
                 time.sleep(0.004)
+            return
+        if e.kind == "clipboard_paste":
+            self._paste_text(e.text or "")
             return
         raise ValueError(f"unknown event kind {e.kind}")

@@ -27,7 +27,7 @@ class ExecutionTracer:
         else:
             self.trace_path = None
 
-    def emit(self, event_type: str, **fields: Any) -> dict[str, Any]:
+    def record(self, event_type: str, **fields: Any) -> dict[str, Any]:
         clean_fields: dict[str, Any] = {}
         for k, v in fields.items():
             if isinstance(v, str):
@@ -46,7 +46,10 @@ class ExecutionTracer:
             with self.trace_path.open("a", encoding="utf-8") as fh:
                 fh.write(redact_secrets(json.dumps(record, ensure_ascii=False)) + "\n")
         return record
-
+    
+    # Compatibility alias; records are local diagnostics, not wire events.
+    emit = record
+    
     def summary(self) -> dict[str, Any]:
         failures: dict[str, int] = {}
         for ev in self.events:
@@ -55,6 +58,7 @@ class ExecutionTracer:
                 failures[fc] = failures.get(fc, 0) + 1
         return {
             "task_id": self.task_id,
+            "trace_path": str(self.trace_path) if self.trace_path else "",
             "event_count": len(self.events),
             "elapsed_ms": round((time.monotonic() - self._start_t) * 1000.0, 2),
             "failure_counts": failures,

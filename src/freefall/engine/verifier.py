@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import csv
 import json
+import re
 from typing import Any
 
 from .coding import CodingEngine
@@ -124,17 +125,87 @@ def verify_subtask(
     )
 
 
+_QA_INTENT_RE = re.compile(
+    r"^\s*(?:explain|what\s+(?:is|are)|how\s+(?:does|do|to)|compare|describe|why\s+(?:does|is)|"
+    r"show\s+(?:an?\s+)?example|give\s+(?:an?\s+)?example|"
+    r"write\s+(?:an?\s+)?(?:example|snippet|function|algorithm)\b|demonstrate|walk\s+through)\b",
+    re.I,
+)
+_WORKSPACE_WORK_RE = re.compile(
+    r"\b(?:create|build|scaffold|implement\s+(?:a|the)\s+(?:app|project|server|website|api|cli|tool|tracker)|"
+    r"fix\s+(?:the\s+)?(?:bug|issue|error|test)|edit|modify|update\s+(?:file|repo)|"
+    r"project|repository|repo|codebase|application|app|website|server|database|pytest|unit\s+tests?)\b|"
+    r"\.(?:py|js|ts|jsx|tsx|java|cpp|c|cs|go|rs|html|css|sql|json)\b",
+    re.I,
+)
+
+
+def _is_pure_qa_coding_question(low: str) -> bool:
+    no_edit = any(p in low for p in ("don't edit files", "do not edit files", "without editing files", "don't modify files", "do not modify files"))
+    no_cmd = any(p in low for p in ("don't run commands", "do not run commands", "without running commands"))
+    if no_edit or no_cmd:
+        return True
+    return bool(_QA_INTENT_RE.search(low) and not _WORKSPACE_WORK_RE.search(low))
+
+
+_TRIVIAL_SHELL_RE = re.compile(
+    r"^\s*(?:echo|pwd|ls|dir|cd|true|whoami|date|hostname|ver)\b",
+    re.I,
+)
+_REAL_VERIFY_CMD_RE = re.compile(
+    r"\b(?:pytest|unittest|npm\s+test|npm\s+run\s+build|node\s+--test|cargo\s+(?:test|build)|"
+    r"go\s+(?:test|build)|javac|java\b|gcc\b|g\+\+|dotnet\s+(?:test|build)|tsc\b|eslint\b|ruff\b|py_compile|make\b|python\b)\b",
+    re.I,
+)
+
+
+def _is_substantive_verification_command(rec: dict[str, Any]) -> bool:
+    if not rec.get("ok") or rec.get("exit_code") != 0:
+        return False
+    tool = rec.get("tool")
+    if tool in ("run_tests", "run_build"):
+        return True
+    if tool == "run_terminal":
+        cmd = str((rec.get("args_summary") or {}).get("command") or "")
+        if not cmd or _TRIVIAL_SHELL_RE.search(cmd):
+            return False
+        return bool(_REAL_VERIFY_CMD_RE.search(cmd))
+    return False
+
+
 def verify_requirements(
     objective: str,
     coding: CodingEngine,
     executed_tools: list[dict[str, Any]],
     *,
     dirty_since_last_verification: bool = False,
+    answer: str = "",
 ) -> tuple[bool, list[str], list[str]]:
     """Independently verify that a live AI coding session actually satisfies the user's requirements."""
     unmet: list[str] = []
     evidence: list[str] = []
     low = objective.lower()
+
+    no_edit = any(p in low for p in ("don't edit files", "do not edit files", "without editing files", "don't modify files", "do not modify files"))
+    no_cmd = any(p in low for p in ("don't run commands", "do not run commands", "without running commands"))
+    mutating_used = [t["tool"] for t in executed_tools if t.get("tool") in ("write_file", "apply_patch", "create_directory", "install_dependencies")]
+
+    if _is_pure_qa_coding_question(low) and (no_edit or no_cmd or not mutating_used):
+        cmd_used = [t["tool"] for t in executed_tools if t.get("tool") in ("run_terminal", "run_tests", "run_build", "start_server")]
+        if no_edit and mutating_used:
+            unmet.append(f"Forbidden file edits executed: {', '.join(mutating_used)}")
+        if no_cmd and cmd_used:
+            unmet.append(f"Forbidden terminal/command tools executed: {', '.join(cmd_used)}")
+        clean_ans = (answer or "").strip()
+        if not clean_ans or clean_ans.lower() in _GENERIC_ONLY_SUMMARIES or len(clean_ans) < 25:
+            unmet.append("Final user-facing answer is missing or only a generic placeholder.")
+        else:
+            evidence.append(f"Read-only technical answer provided ({len(clean_ans)} chars)")
+        return len(unmet) == 0, unmet, evidence
+
+    clean_ans = (answer or "").strip()
+    if clean_ans and clean_ans.lower() in _GENERIC_ONLY_SUMMARIES:
+        unmet.append("Final summary is generic; provide a meaningful user-facing answer summarizing verified results.")
 
     idx = coding.index_codebase()
     if not idx.files:
@@ -151,12 +222,12 @@ def verify_requirements(
         ok, syn_msg = coding.validate_syntax(p)
         if not ok:
             unmet.append(f"Syntax/validation error in {rel}: {syn_msg}")
-        elif len(text) >= 40 and "TODO: implement" not in text:
+        elif len(text) >= 20 and "TODO: implement" not in text:
             if p.suffix.lower() == ".py":
                 info = coding.inspect_ast(rel)
-                if info["symbols"] or len(text.splitlines()) >= 4:
+                if (info["symbols"] and "\n    pass\n" not in f"{text}\n") or len(text.splitlines()) >= 4:
                     meaningful_code = True
-            else:
+            elif len(text) >= 40:
                 meaningful_code = True
 
     if not meaningful_code:
@@ -165,14 +236,24 @@ def verify_requirements(
     if dirty_since_last_verification:
         unmet.append("Code was modified after the last test/build verification; run run_tests or run_build before finishing.")
 
-    passed_tests = [
-        t for t in executed_tools
-        if t.get("tool") in ("run_tests", "run_build", "run_terminal") and t.get("ok") and t.get("exit_code") == 0
-    ]
-    if not passed_tests and any(k in low for k in ("test", "pytest", "calculator", "build", "fix", "bug", "react", "full-stack", "fullstack", "app", "application", "solve")):
-        unmet.append("No passing run_tests or run_build (exit_code=0) has been observed yet.")
+    passed_tests = [t for t in executed_tools if _is_substantive_verification_command(t)]
+    if not passed_tests and any(k in low for k in ("test", "pytest", "calculator", "build", "fix", "bug", "react", "full-stack", "fullstack", "app", "application", "solve", "website", "algorithm")):
+        unmet.append("No passing run_tests, run_build, or substantive verification command (exit_code=0) has been observed yet.")
     elif passed_tests:
         evidence.append(f"{len(passed_tests)} passing test/build/command verification(s)")
+
+    wants_browser_check = any(
+        k in low for k in ("open it in chrome", "open in browser", "test in browser", "verify in browser", "playwright", "dom check")
+    ) and any(k in low for k in ("react", "website", "frontend", "html", "web app", "full-stack", "fullstack", "http"))
+    if wants_browser_check:
+        browser_ok = [
+            t for t in executed_tools
+            if t.get("tool") in ("browser_test", "browser_inspect", "browser_navigate") and t.get("ok")
+        ]
+        if not browser_ok:
+            unmet.append("Requested browser verification, but no passing browser_test/browser_inspect/browser_navigate check was observed.")
+        else:
+            evidence.append("Browser DOM/render verification passed")
 
     if any(k in low for k in ("react", "responsive", "frontend", "website", "portfolio")):
         has_web = any(f.endswith((".tsx", ".jsx", ".html", ".css", ".js")) for f in idx.files)

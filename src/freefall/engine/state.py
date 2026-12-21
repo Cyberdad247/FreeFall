@@ -34,6 +34,7 @@ class TaskStatus(str, Enum):
     WAITING_FOR_PERMISSION = "waiting_for_permission"
     PAUSED = "paused"
     RESUMABLE = "resumable"
+    INCOMPLETE = "incomplete"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -64,6 +65,7 @@ RESUMABLE_STATUSES = frozenset({
     TaskStatus.WAITING_FOR_PERMISSION.value,
     TaskStatus.PAUSED.value,
     TaskStatus.RESUMABLE.value,
+    TaskStatus.INCOMPLETE.value,
 })
 
 _NON_TERMINAL = set(RESUMABLE_STATUSES)

@@ -154,6 +154,16 @@ class QuartzBackend:
                 self._post(ev, e.flags)
             time.sleep(0.004)
             return
+        if e.kind == "clipboard_paste":
+            text = e.text or ""
+            for i in range(0, len(text), 20):
+                chunk = text[i : i + 20]
+                for down in (True, False):
+                    ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
+                    Q.CGEventKeyboardSetUnicodeString(ev, len(chunk.encode("utf-16-le")) // 2, chunk)
+                    self._post(ev, e.flags)
+                time.sleep(0.004)
+            return
         if e.kind == "scroll":
             ev = Q.CGEventCreateScrollWheelEvent(self.source, Q.kCGScrollEventUnitLine, 2, e.dy, e.dx)
             self._post(ev, e.flags)

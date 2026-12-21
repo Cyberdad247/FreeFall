@@ -3,6 +3,7 @@ what live mode would post."""
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 
 from ..commands import Command
@@ -12,7 +13,7 @@ from .mapping import Mapping
 
 @dataclass
 class OSEvent:
-    kind: str  # mouse_move | mouse_down | mouse_up | mouse_drag | key_down | key_up | scroll | unicode | sleep
+    kind: str  # mouse_move | mouse_down | mouse_up | mouse_drag | key_down | key_up | scroll | unicode | clipboard_paste | sleep
     x: float | None = None
     y: float | None = None
     button: str = "left"
@@ -40,6 +41,9 @@ class OSEvent:
         if self.kind == "unicode":
             t = self.text or ""
             return f"unicode({t[:40]!r}{'...' if len(t) > 40 else ''})"
+        if self.kind == "clipboard_paste":
+            t = self.text or ""
+            return f"clipboard_paste({t[:40]!r}{'...' if len(t) > 40 else ''})"
         if self.kind == "sleep":
             return f"sleep({self.ms}ms)"
         return self.kind
@@ -68,6 +72,11 @@ class HeldState:
 # Pixels per scroll "line" in the screenshot space the model sees.
 SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
+
+
+def is_multiline_or_code(text: str) -> bool:
+    """True when `text` contains newlines or brackets that editors auto-close/auto-indent."""
+    return "\n" in text or "\r" in text or any(c in text for c in "{}()")
 
 
 def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[OSEvent]:
@@ -117,8 +126,13 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
             lines_x = -1 if a["dx"] > 0 else 1
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
+    if v == "paste":
+        return [OSEvent("clipboard_paste", text=a["text"], flags=f)]
+
     if v == "type":
         text = a["text"]
+        if sys.platform == "win32" and is_multiline_or_code(text):
+            return [OSEvent("clipboard_paste", text=text, flags=f)]
         evs = []
         for i in range(0, len(text), TYPE_CHUNK):
             evs.append(OSEvent("unicode", text=text[i : i + TYPE_CHUNK], flags=f))
