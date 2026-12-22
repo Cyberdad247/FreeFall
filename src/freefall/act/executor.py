@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
@@ -49,7 +50,17 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the Freefall app client.
+            if sys.platform == "win32":
+                from ..win_apps import open_target_on_windows
+
+                ok, detail = open_target_on_windows(cmd.args.get("text", ""))
+                if ok:
+                    res.posted_t = self.clock.now()
+                    res.injected = True
+                else:
+                    res.error = detail
+                return res
+            # Opening apps and folders on macOS/Linux is handled by the Freefall app client.
             res.error = "open needs the Freefall app client"
             return res
         if cmd.verb == "copy" and self.live:

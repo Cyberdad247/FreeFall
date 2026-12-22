@@ -285,6 +285,12 @@ def system_prompt(
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
+    elif not guide and platform == "windows":
+        prompt = prompt.replace(
+            "wait MS ",
+            'open "Name"               (open or bring forward a Windows app, folder, or URL in Chrome)\nwait MS ',
+            1,
+        )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

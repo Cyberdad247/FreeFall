@@ -192,7 +192,7 @@ def test_parse_email_request_and_compose_url() -> None:
 
 
 def test_select_models_for_task_and_fallback() -> None:
-    # Coding task prefers strong vision+coding OpenRouter models when healthy, then OpenAI/DeepSeek fallbacks
+    # Coding & UI tasks prefer fast working OpenRouter vision model first, with free VL + coding fallbacks
     coding = select_models_for_task(
         "debug this python script error",
         has_openrouter=True,
@@ -200,8 +200,8 @@ def test_select_models_for_task_and_fallback() -> None:
         has_openai=True,
         safe_checks=True,
     )
-    assert coding[0][0] == "openrouter:anthropic/claude-sonnet-4"
-    assert ("openrouter:openai/gpt-4o", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
+    assert coding[0][0] == "openrouter:google/gemini-3.1-flash-lite"
+    assert ("openrouter:nvidia/nemotron-3.5-super-vl:free", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
     assert ("deepseek:deepseek-chat", "structured:openrouter:google/gemini-3.1-flash-lite") in coding
     all_providers = {p for p, _ in coding}
     assert "deepseek:deepseek-flash" not in all_providers
@@ -242,3 +242,19 @@ def test_select_models_for_task_and_fallback() -> None:
         "openrouter:google/gemini-3.1-flash-lite",
         "structured:openrouter:google/gemini-3.1-flash-lite",
     )
+
+
+def test_windows_open_app_routing_and_executor() -> None:
+    import asyncio
+    from freefall.act.executor import Executor
+    from freefall.act.quartz import DryRunBackend
+    from freefall.clock import SessionClock
+    from freefall.commands import parse_line
+    from freefall.engine.planner import is_on_screen_coding_task
+
+    assert is_on_screen_coding_task("open vs code and execute hello using javascript") is True
+    # Live Executor on Windows handles `open` instead of rejecting with "needs the Freefall app client"
+    ex = Executor(DryRunBackend(), SessionClock(), live=True)
+    with __import__("unittest.mock").mock.patch("freefall.win_apps.open_target_on_windows", return_value=(True, "focused 'VS Code'")):
+        res = asyncio.run(ex.execute(parse_line('open "VS Code"'), None))
+    assert res.error is None and res.injected is True

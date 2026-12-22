@@ -1134,6 +1134,7 @@ class FreefallHUD:
         self._launch_job: Optional[str] = None
         self._prefs_dialog: Optional[PermissionsDialog] = None
         self.unhealthy_vendors: set[str] = set()
+        self.unhealthy_specs: set[str] = set()
         self._candidate_models: list[tuple[str, str]] = []
         self._active_pair: tuple[str, str] = (DEFAULT_PROVIDER, "local")
         self._enriched_task: str = ""
@@ -1805,17 +1806,22 @@ class FreefallHUD:
         self._user_stopped = False
 
         preferred_provider = str(self.settings.get("provider", "auto") or "auto")
-        self._candidate_models = select_models_for_task(
-            task,
-            has_openrouter=bool(api_key),
-            has_deepseek=bool(deepseek_key),
-            has_openai=bool(openai_key),
-            preferred_provider=preferred_provider,
-            unhealthy_vendors=self.unhealthy_vendors,
-            safe_checks=bool(self.safe_checks.get()),
-        )
+        self._candidate_models = [
+            (p, d)
+            for (p, d) in select_models_for_task(
+                task,
+                has_openrouter=bool(api_key),
+                has_deepseek=bool(deepseek_key),
+                has_openai=bool(openai_key),
+                preferred_provider=preferred_provider,
+                unhealthy_vendors=self.unhealthy_vendors,
+                safe_checks=bool(self.safe_checks.get()),
+            )
+            if p not in getattr(self, "unhealthy_specs", set())
+        ]
         if not self._candidate_models:
             self.unhealthy_vendors.clear()
+            self.unhealthy_specs.clear()
             self._candidate_models = select_models_for_task(
                 task,
                 has_openrouter=bool(api_key),
@@ -2198,13 +2204,34 @@ class FreefallHUD:
             # Auto-fallback to next healthy model if current provider errored before acting.
             if code != 0 and not self._user_stopped and not getattr(self, "_dispatched_any", False) and self._candidate_models:
                 err_l = self.last_error.lower()
-                failed_provider = self._active_pair[0].split(":", 1)[0].lower()
-                if any(tok in err_l for tok in ("402", "insufficient balance", "no credits", "429", "providererror")):
-                    self.unhealthy_vendors.add(failed_provider)
-                    self._candidate_models = [
-                        (p, d) for (p, d) in self._candidate_models
-                        if p.split(":", 1)[0].lower() not in self.unhealthy_vendors
-                    ]
+                failed_spec = self._active_pair[0]
+                failed_provider = failed_spec.split(":", 1)[0].lower()
+                if any(tok in err_l for tok in ("402", "insufficient balance", "no credits", "can only afford", "429", "502", "503", "504", "timeout", "timed out", "providererror", "404", "400")):
+                    if failed_provider == "openrouter":
+                        self.unhealthy_specs.add(failed_spec)
+                        if "402" in err_l or "can only afford" in err_l or "no credits" in err_l:
+                            # Paid OpenRouter credits exhausted: drop other paid OpenRouter specs, keep :free models
+                            self._candidate_models = [
+                                (p, d) for (p, d) in self._candidate_models
+                                if p not in self.unhealthy_specs
+                                and (p.split(":", 1)[0].lower() != "openrouter" or p.endswith(":free") or p == "openrouter:openrouter/free")
+                            ]
+                            # Also switch structured paid decider to free/local decider if paid OpenRouter failed
+                            self._candidate_models = [
+                                (p, "local" if (d.startswith("structured:openrouter:") and not d.endswith(":free")) else d)
+                                for (p, d) in self._candidate_models
+                            ]
+                        else:
+                            self._candidate_models = [
+                                (p, d) for (p, d) in self._candidate_models
+                                if p != failed_spec
+                            ]
+                    else:
+                        self.unhealthy_vendors.add(failed_provider)
+                        self._candidate_models = [
+                            (p, d) for (p, d) in self._candidate_models
+                            if p.split(":", 1)[0].lower() not in self.unhealthy_vendors
+                        ]
                 if self._candidate_models:
                     nxt_p, _ = self._candidate_models[0]
                     self.last_error = ""

@@ -293,6 +293,72 @@ USER_FOLDERS: dict[str, str] = {
 }
 
 
+def open_target_on_windows(target: str) -> tuple[bool, str]:
+    """Open or bring forward a Windows application, folder, or URL."""
+    clean = (target or "").strip()
+    if not clean:
+        return False, "empty open target"
+    low = clean.lower()
+
+    # URLs open in Google Chrome by default on Windows
+    if re.match(r"^https?://", low) or low.startswith("mailto:"):
+        if open_url_in_chrome(clean):
+            return True, f"opened URL in Chrome: {clean}"
+        if sys.platform == "win32":
+            os.startfile(clean)
+            return True, f"opened URL: {clean}"
+        return False, f"cannot open URL on non-Windows host: {clean}"
+
+    if low in KNOWN_SITES:
+        url = KNOWN_SITES[low]
+        if open_url_in_chrome(url):
+            return True, f"opened {clean} in Chrome"
+
+    # Focus existing window or launch known Windows application
+    windows = list_open_windows() if sys.platform == "win32" else []
+    if low in KNOWN_APPS:
+        tokens, launch_cmd = KNOWN_APPS[low]
+        win = find_matching_window(windows, tokens)
+        if win is not None:
+            focus_window(win.hwnd)
+            return True, f"focused '{win.title}'"
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(launch_cmd, shell=True, close_fds=True)
+                return True, f"launched {launch_cmd}"
+            except OSError as exc:
+                return False, f"failed to launch {launch_cmd}: {exc}"
+
+    # Match by open window title substring
+    win = find_matching_window(windows, (low,))
+    if win is not None:
+        focus_window(win.hwnd)
+        return True, f"focused '{win.title}'"
+
+    # Common user folders
+    folder_map = {
+        "downloads": Path.home() / "Downloads",
+        "desktop": Path.home() / "Desktop",
+        "documents": Path.home() / "Documents",
+        "pictures": Path.home() / "Pictures",
+    }
+    if low in folder_map and folder_map[low].exists() and sys.platform == "win32":
+        os.startfile(str(folder_map[low]))
+        return True, f"opened folder {folder_map[low]}"
+
+    if sys.platform == "win32":
+        try:
+            os.startfile(clean)
+            return True, f"opened {clean}"
+        except OSError:
+            try:
+                subprocess.Popen(["cmd", "/c", "start", "", clean], close_fds=True)
+                return True, f"started {clean}"
+            except OSError as exc:
+                return False, f"failed to open '{clean}': {exc}"
+    return False, f"open '{clean}' requires Windows"
+
+
 def try_fast_open(task: str, default_browser: str = "chrome") -> Optional[str]:
     """Execute simple open-app/open-site/open-profile/open-folder tasks without duplicates."""
     # Fast-path: "open <name> chrome profile" with no follow-up email/action
@@ -514,14 +580,20 @@ def prepare_multitask_context(task: str, default_browser: str = "chrome") -> tup
         )
 
     # For general multitasking, pre-focus an already-open app mentioned in the task
-    # so we don't spawn duplicates or act on the wrong window.
+    # or launch it when the user explicitly says open/launch/start <app>.
     task_l = task.lower()
-    for alias, (tokens, _launch) in KNOWN_APPS.items():
+    for alias, (tokens, launch_cmd) in KNOWN_APPS.items():
         if re.search(rf"\b{re.escape(alias)}\b", task_l):
             win = find_matching_window(windows, tokens)
             if win is not None:
                 focus_window(win.hwnd)
                 return task, f"Focused '{win.title}'"
+            if re.search(rf"\b(?:open|launch|start)\s+(?:the\s+)?{re.escape(alias)}\b", task_l) and sys.platform == "win32":
+                try:
+                    subprocess.Popen(launch_cmd, shell=True, close_fds=True)
+                    return task, f"Launched '{alias}'…"
+                except OSError:
+                    pass
     for site in ("gmail", "youtube", "github", "chatgpt", "whatsapp", "spotify", "netflix", "notion"):
         if re.search(rf"\b{re.escape(site)}\b", task_l):
             win = find_matching_window(windows, (site,))
@@ -629,18 +701,27 @@ def select_models_for_task(
         add(pref, vision_decider)
 
     is_coding = bool(CODING_TASK_RE.search(task))
-    if is_coding:
-        if has_openrouter and "openrouter" not in bad:
+    if has_openrouter and "openrouter" not in bad:
+        add(or_planner, vision_decider)
+        if is_coding:
+            add("openrouter:nvidia/nemotron-3.5-super-vl:free", vision_decider)
+            add("openrouter:google/gemma-4-31b-it:free", vision_decider)
+            add("openrouter:google/gemma-4-26b-a4b-it:free", vision_decider)
+            add("openrouter:openrouter/free", "local")
             add("openrouter:anthropic/claude-sonnet-4", vision_decider)
             add("openrouter:openai/gpt-4o", vision_decider)
+        else:
+            add("openrouter:nvidia/nemotron-3.5-super-vl:free", vision_decider)
+            add("openrouter:google/gemma-4-26b-a4b-it:free", vision_decider)
+            add("openrouter:google/gemma-4-31b-it:free", vision_decider)
+            add("openrouter:openrouter/free", "local")
+        add(or_planner, "local")
+
+    if is_coding:
         if has_openai and "openai" not in bad:
             add("openai:gpt-4o", vision_decider)
         if has_deepseek and "deepseek" not in bad:
             add("deepseek:deepseek-chat", vision_decider)
-
-    if has_openrouter and "openrouter" not in bad:
-        add(or_planner, vision_decider)
-        add(or_planner, "local")
 
     if has_openai and "openai" not in bad:
         add("openai:gpt-4o", vision_decider)

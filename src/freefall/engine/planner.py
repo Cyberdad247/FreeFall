@@ -96,7 +96,8 @@ def extract_requirements(objective: str) -> list[str]:
 _SCREEN_TARGET_RE = re.compile(
     r"\b(?:on\s+(?:my\s+|the\s+)?screen|on[- ]screen|in\s+(?:the\s+)?browser|"
     r"in\s+chrome|in\s+edge|in\s+firefox|in\s+vs\s*code|in\s+vscode|"
-    r"leetcode|hackerrank|nxtwave|codechef|codeforces|codesandbox|replit|codepen)\b",
+    r"leetcode|hackerrank|nxtwave|codechef|codeforces|codesandbox|replit|codepen)\b|"
+    r"\b(?:open|launch|switch\s+to|focus)\s+(?:the\s+)?(?:vs\s*code|vscode|visual\s+studio\s+code|notepad|terminal|powershell|cmd|chrome|edge|firefox|calculator|paint|explorer|excel|word|figma|photoshop|spotify|discord|whatsapp)\b",
     re.I,
 )
 _DEICTIC_SCREEN_WORK_RE = re.compile(
